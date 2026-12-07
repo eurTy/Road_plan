@@ -1,0 +1,727 @@
+import React, { useState } from 'react'
+import {
+  ArrowUpDown,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  Edit3,
+  Flag,
+  GitMerge,
+  GripVertical,
+  Pencil,
+  Plus,
+  Redo2,
+  RotateCcw,
+  Route,
+  Sparkles,
+  Trash2,
+  Undo2,
+  X
+} from 'lucide-react'
+import { wgs84ToGcj02Coord } from '@shared/coords'
+import { CUE_TYPE_META, inferCueTypeFromText } from '@shared/opacity'
+import type { CuePoint, RoutingMode } from '@shared/types'
+import { useAppStore } from '../store/useAppStore'
+
+const MODE_LABELS: Record<RoutingMode, string> = {
+  'cycle-frontage': '骑行 · 辅路优先',
+  'cycle-main': '骑行 · 顺畅主路',
+  ferry: '渡轮 / 水上段',
+  freehand: '手绘折线 (Survey)'
+}
+
+export const PlannerSidebar: React.FC = () => {
+  const routeName = useAppStore((s) => s.routeName)
+  const setRouteName = useAppStore((s) => s.setRouteName)
+  const defaultRoutingMode = useAppStore((s) => s.defaultRoutingMode)
+  const setDefaultRoutingMode = useAppStore((s) => s.setDefaultRoutingMode)
+  const waypoints = useAppStore((s) => s.waypoints)
+  const legs = useAppStore((s) => s.legs)
+  const cuePoints = useAppStore((s) => s.cuePoints)
+  const isRouting = useAppStore((s) => s.isRouting)
+  const undoStack = useAppStore((s) => s.undoStack)
+  const redoStack = useAppStore((s) => s.redoStack)
+  const isDrawingFreehand = useAppStore((s) => s.isDrawingFreehand)
+
+  const setLegMode = useAppStore((s) => s.setLegMode)
+  const mergeLegs = useAppStore((s) => s.mergeLegs)
+  const removeWaypoint = useAppStore((s) => s.removeWaypoint)
+  const reorderWaypoints = useAppStore((s) => s.reorderWaypoints)
+  const insertWaypointAtLeg = useAppStore((s) => s.insertWaypointAtLeg)
+  const pendingInsertLegIndex = useAppStore((s) => s.pendingInsertLegIndex)
+  const setPendingInsertLegIndex = useAppStore((s) => s.setPendingInsertLegIndex)
+  const reverseRoute = useAppStore((s) => s.reverseRoute)
+  const clearRoute = useAppStore((s) => s.clearRoute)
+  const undoPlanner = useAppStore((s) => s.undoPlanner)
+  const redoPlanner = useAppStore((s) => s.redoPlanner)
+  const addCuePoint = useAppStore((s) => s.addCuePoint)
+  const updateCuePoint = useAppStore((s) => s.updateCuePoint)
+  const removeCuePoint = useAppStore((s) => s.removeCuePoint)
+  const getActiveBasemap = useAppStore((s) => s.getActiveBasemap)
+  const setDrawingFreehand = useAppStore((s) => s.setDrawingFreehand)
+  const getRoutePlan = useAppStore((s) => s.getRoutePlan)
+  const setProject = useAppStore((s) => s.setProject)
+  const pushToast = useAppStore((s) => s.pushToast)
+
+  const [cueName, setCueName] = useState('')
+  const [cueType, setCueType] = useState<CuePoint['type']>('water')
+  const [manualCueType, setManualCueType] = useState(false)
+  const [editingCueId, setEditingCueId] = useState<string | null>(null)
+  const [editCueName, setEditCueName] = useState('')
+  const [editCueType, setEditCueType] = useState<CuePoint['type']>('generic')
+  const [dragIndex, setDragIndex] = useState<number | null>(null)
+  const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
+  const [insertModeOpen, setInsertModeOpen] = useState(false)
+  const [mergeModeOpen, setMergeModeOpen] = useState(false)
+  const [selectedLegIndices, setSelectedLegIndices] = useState<number[]>([])
+
+  const plan = getRoutePlan()
+
+  const handleExport = async (format: 'gpx' | 'fit' | 'geojson') => {
+    if (plan.legs.length === 0) {
+      pushToast('请先在地图上规划一条路线', 'warning')
+      return
+    }
+    try {
+      const res = await window.roadplan.exportRoute(plan, format)
+      if (res) {
+        pushToast(`已导出 ${format.toUpperCase()} 至 ${res.savedPath}`, 'success')
+      }
+    } catch (err) {
+      pushToast(`导出失败: ${(err as Error).message}`, 'error')
+    }
+  }
+
+  const handleConvertToFootprintDraft = async () => {
+    if (plan.legs.length === 0) return
+    try {
+      let latest = null
+      for (const leg of plan.legs) {
+        const kind =
+          leg.mode === 'ferry'
+            ? 'ferry'
+            : leg.mode === 'freehand'
+              ? 'survey'
+              : 'cycling'
+        const roadRole =
+          leg.mode === 'cycle-frontage'
+            ? 'frontage'
+            : leg.mode === 'cycle-main'
+              ? 'main'
+              : 'unknown'
+        latest = await window.roadplan.addManualSegment({
+          coordinates: leg.coordinates,
+          kind,
+          roadRole,
+          notes: `从路书「${plan.name}」转入草线`
+        })
+      }
+      if (latest) {
+        setProject(latest)
+        pushToast('已将当前路书转入历史足迹“待核草线层”', 'success')
+      }
+    } catch (err) {
+      pushToast(`转入失败: ${(err as Error).message}`, 'error')
+    }
+  }
+
+  const handleAddCueAtLastWaypoint = () => {
+    if (waypoints.length === 0) {
+      pushToast('请先添加途经点再标记路点提示', 'warning')
+      return
+    }
+    const last = waypoints[waypoints.length - 1]
+    const name = cueName.trim()
+    addCuePoint({
+      name,
+      type: cueType,
+      lon: last.lon,
+      lat: last.lat
+    })
+    setCueName('')
+    setManualCueType(false)
+  }
+
+  const flyToCuePoint = (cp: CuePoint) => {
+    const map = (
+      window as unknown as {
+        __roadplanMap?: {
+          flyTo: (opts: { center: [number, number]; zoom: number; duration: number }) => void
+        }
+      }
+    ).__roadplanMap
+    if (!map) return
+    const crs = getActiveBasemap().crs
+    const disp = crs === 'GCJ02' ? wgs84ToGcj02Coord([cp.lon, cp.lat]) : [cp.lon, cp.lat]
+    map.flyTo({ center: [disp[0], disp[1]], zoom: 15, duration: 600 })
+  }
+
+  const flyToWaypoint = (wp: { lon: number; lat: number }) => {
+    const map = (
+      window as unknown as {
+        __roadplanMap?: {
+          flyTo: (opts: { center: [number, number]; zoom: number; duration: number }) => void
+          getZoom: () => number
+        }
+      }
+    ).__roadplanMap
+    if (!map) return
+    const crs = getActiveBasemap().crs
+    const disp = crs === 'GCJ02' ? wgs84ToGcj02Coord([wp.lon, wp.lat]) : [wp.lon, wp.lat]
+    map.flyTo({ center: [disp[0], disp[1]], zoom: Math.max(13, map.getZoom()), duration: 450 })
+  }
+
+  const toggleLegForMerge = (idx: number) => {
+    setSelectedLegIndices((prev) =>
+      prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx].sort((a, b) => a - b)
+    )
+  }
+
+  const handleMergeSelected = () => {
+    if (selectedLegIndices.length < 2) {
+      pushToast('请至少选择 2 段连续线路进行合并', 'warning')
+      return
+    }
+    const min = selectedLegIndices[0]
+    const max = selectedLegIndices[selectedLegIndices.length - 1]
+    if (max - min + 1 !== selectedLegIndices.length) {
+      pushToast('只能合并连续相邻的线路段，请调整勾选', 'warning')
+      return
+    }
+    mergeLegs(min, max)
+    setSelectedLegIndices([])
+    setMergeModeOpen(false)
+    pushToast(`已将第 ${min + 1}~${max + 1} 段合并为 1 段`, 'success')
+  }
+
+  return (
+    <div className="flex flex-col h-full text-xs">
+      {/* Route Name & Summary */}
+      <div className="p-3 border-b border-slate-800 space-y-2.5">
+        <div className="flex items-center gap-2">
+          <Route className="w-4 h-4 text-emerald-400 shrink-0" />
+          <input
+            value={routeName}
+            onChange={(e) => setRouteName(e.target.value)}
+            className="w-full bg-slate-900/80 border border-slate-700 rounded px-2 py-1 text-xs font-medium focus:outline-none focus:border-emerald-500"
+            placeholder="输入路书名称..."
+          />
+        </div>
+
+        <div className="grid grid-cols-3 gap-1.5 bg-slate-900/60 rounded-lg p-2 border border-slate-800/80">
+          <div>
+            <div className="text-[10px] text-slate-400">总里程</div>
+            <div className="text-sm font-semibold tabular-nums text-emerald-400">
+              {(plan.totalDistanceM / 1000).toFixed(2)} km
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] text-slate-400">累计爬升</div>
+            <div className="text-sm font-semibold tabular-nums text-amber-400">
+              +{plan.totalAscentM} m
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] text-slate-400">累计下降</div>
+            <div className="text-sm font-semibold tabular-nums text-sky-400">
+              -{plan.totalDescentM} m
+            </div>
+          </div>
+        </div>
+
+        {/* Default Mode & Tools */}
+        <div className="space-y-1.5">
+          <label className="text-[11px] text-slate-400 block">默认新路段算路策略</label>
+          <select
+            value={defaultRoutingMode}
+            onChange={(e) => setDefaultRoutingMode(e.target.value as RoutingMode)}
+            className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-xs focus:outline-none focus:border-emerald-500"
+          >
+            {(Object.keys(MODE_LABELS) as RoutingMode[]).map((m) => (
+              <option key={m} value={m}>
+                {MODE_LABELS[m]}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            onClick={undoPlanner}
+            disabled={undoStack.length === 0}
+            title="撤销 (Ctrl+Z)"
+            className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40"
+          >
+            <Undo2 className="w-3.5 h-3.5" /> 撤销
+          </button>
+          <button
+            onClick={redoPlanner}
+            disabled={redoStack.length === 0}
+            title="重做 (Ctrl+Y)"
+            className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40"
+          >
+            <Redo2 className="w-3.5 h-3.5" /> 重做
+          </button>
+          <button
+            onClick={() => void reverseRoute()}
+            disabled={waypoints.length < 2}
+            title="反转起终点"
+            className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40"
+          >
+            <ArrowUpDown className="w-3.5 h-3.5" /> 返程
+          </button>
+          <button
+            onClick={clearRoute}
+            disabled={waypoints.length === 0}
+            title="清空路线"
+            className="p-1.5 rounded bg-slate-800 hover:bg-rose-900/60 text-rose-400 disabled:opacity-40"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <button
+          onClick={() => setDrawingFreehand(!isDrawingFreehand)}
+          className={`w-full flex items-center justify-center gap-1.5 py-1.5 rounded font-medium border transition ${
+            isDrawingFreehand
+              ? 'bg-pink-600/20 border-pink-500 text-pink-300'
+              : 'bg-slate-800/80 border-slate-700 hover:bg-slate-700 text-slate-200'
+          }`}
+        >
+          <Pencil className="w-3.5 h-3.5" />
+          {isDrawingFreehand ? '正在手绘折线（双击结束）' : '地图手绘无路网折线 (Survey)'}
+        </button>
+      </div>
+
+      {/* Waypoints & Legs */}
+      <div className="flex-1 overflow-y-auto p-3 space-y-3">
+        <div>
+          <div className="flex items-center justify-between gap-1 mb-1.5">
+            <span className="font-semibold text-slate-300">途经点 ({waypoints.length})</span>
+            <div className="flex items-center gap-1">
+              {isRouting && <span className="text-[11px] text-emerald-400 animate-pulse mr-1">算路中...</span>}
+              {waypoints.length >= 2 && (
+                <button
+                  onClick={() => {
+                    const next = !insertModeOpen
+                    setInsertModeOpen(next)
+                    if (!next) setPendingInsertLegIndex(null)
+                    if (next) setMergeModeOpen(false)
+                  }}
+                  title="唤醒/隐藏分段插入途经点按钮"
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium flex items-center gap-0.5 transition ${
+                    insertModeOpen || pendingInsertLegIndex !== null
+                      ? 'bg-sky-600 text-white'
+                      : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+                  }`}
+                >
+                  <Plus className="w-2.5 h-2.5" /> 插入途经点
+                </button>
+              )}
+              {legs.length >= 2 && (
+                <button
+                  onClick={() => {
+                    const next = !mergeModeOpen
+                    setMergeModeOpen(next)
+                    setSelectedLegIndices([])
+                    if (next) {
+                      setInsertModeOpen(false)
+                      setPendingInsertLegIndex(null)
+                    }
+                  }}
+                  title="合并两段及以上连续路线"
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium flex items-center gap-0.5 transition ${
+                    mergeModeOpen
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+                  }`}
+                >
+                  <GitMerge className="w-2.5 h-2.5" /> 合并分段
+                </button>
+              )}
+            </div>
+          </div>
+
+          {mergeModeOpen && legs.length >= 2 && (
+            <div className="mb-2 p-2 rounded-lg bg-emerald-950/60 border border-emerald-600/60 text-[11px] text-emerald-200 space-y-1.5">
+              <div>勾选下方 2 个及以上连续分段，或直接全部合并：</div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={handleMergeSelected}
+                  disabled={selectedLegIndices.length < 2}
+                  className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium disabled:opacity-40"
+                >
+                  合并所选 ({selectedLegIndices.length})
+                </button>
+                <button
+                  onClick={() => {
+                    mergeLegs(0, legs.length - 1)
+                    setSelectedLegIndices([])
+                    setMergeModeOpen(false)
+                    pushToast(`已将全部 ${legs.length} 段合并为 1 段`, 'success')
+                  }}
+                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 font-medium"
+                >
+                  全部合并 ({legs.length}→1)
+                </button>
+                <button
+                  onClick={() => {
+                    setMergeModeOpen(false)
+                    setSelectedLegIndices([])
+                  }}
+                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 ml-auto"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
+
+          {pendingInsertLegIndex !== null && (
+            <div className="mb-2 p-2 rounded-lg bg-sky-950/70 border border-sky-500/70 text-[11px] text-sky-200 space-y-1.5">
+              <div>
+                正在向第 <span className="font-bold text-white">{pendingInsertLegIndex + 1}</span> 段插入途经点：点击地图或搜索框选点
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => {
+                    const leg = legs[pendingInsertLegIndex]
+                    if (leg && leg.coordinates.length >= 2) {
+                      const mid = leg.coordinates[Math.floor(leg.coordinates.length / 2)]
+                      void insertWaypointAtLeg(pendingInsertLegIndex, mid[0], mid[1])
+                    } else if (waypoints[pendingInsertLegIndex] && waypoints[pendingInsertLegIndex + 1]) {
+                      const a = waypoints[pendingInsertLegIndex]
+                      const b = waypoints[pendingInsertLegIndex + 1]
+                      void insertWaypointAtLeg(pendingInsertLegIndex, (a.lon + b.lon) / 2, (a.lat + b.lat) / 2)
+                    }
+                    setInsertModeOpen(false)
+                  }}
+                  className="px-2 py-0.5 rounded bg-sky-600 hover:bg-sky-500 text-white font-medium"
+                >
+                  中点插入
+                </button>
+                <button
+                  onClick={() => setPendingInsertLegIndex(null)}
+                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
+
+          {waypoints.length === 0 ? (
+            <div className="p-3 rounded-lg bg-slate-900/50 border border-dashed border-slate-700 text-slate-400 text-[11px] leading-relaxed">
+              在右侧地图上点击添加起点与途经点；拖拽节点可实时重算，点击已生成路线上任意位置可插入中间控制点。
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {waypoints.map((wp, idx) => (
+                <div key={wp.id} className="space-y-1">
+                  <div
+                    draggable
+                    onDragStart={() => setDragIndex(idx)}
+                    onDragOver={(e) => {
+                      e.preventDefault()
+                      if (dragOverIndex !== idx) setDragOverIndex(idx)
+                    }}
+                    onDrop={() => {
+                      if (dragIndex !== null && dragIndex !== idx) {
+                        void reorderWaypoints(dragIndex, idx)
+                      }
+                      setDragIndex(null)
+                      setDragOverIndex(null)
+                    }}
+                    onDragEnd={() => {
+                      setDragIndex(null)
+                      setDragOverIndex(null)
+                    }}
+                    className={`flex items-center justify-between bg-slate-900/80 border rounded px-2 py-1.5 transition ${
+                      dragOverIndex === idx && dragIndex !== idx
+                        ? 'border-sky-400 bg-sky-950/40'
+                        : 'border-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <GripVertical
+                        className="w-3.5 h-3.5 text-slate-500 hover:text-slate-300 cursor-grab shrink-0"
+                        aria-label="拖拽排序"
+                      />
+                      <span
+                        className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold text-white shrink-0 ${
+                          idx === 0
+                            ? 'bg-emerald-600'
+                            : idx === waypoints.length - 1
+                              ? 'bg-rose-600'
+                              : 'bg-blue-600'
+                        }`}
+                      >
+                        {idx === 0 ? '起' : idx === waypoints.length - 1 ? '终' : idx}
+                      </span>
+                      <div
+                        onClick={() => flyToWaypoint(wp)}
+                        title="点击定位到该途经点"
+                        className="min-w-0 cursor-pointer hover:text-sky-300"
+                      >
+                        {wp.label && (
+                          <div className="text-[11px] font-medium text-slate-200 truncate">{wp.label}</div>
+                        )}
+                        <div className="tabular-nums text-[10px] text-slate-400 truncate">
+                          {wp.lat.toFixed(5)}, {wp.lon.toFixed(5)}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        onClick={() => void reorderWaypoints(idx, idx - 1)}
+                        disabled={idx === 0}
+                        title="上移一位"
+                        className="text-slate-400 hover:text-sky-400 p-0.5 disabled:opacity-25"
+                      >
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        onClick={() => void reorderWaypoints(idx, idx + 1)}
+                        disabled={idx === waypoints.length - 1}
+                        title="下移一位"
+                        className="text-slate-400 hover:text-sky-400 p-0.5 disabled:opacity-25"
+                      >
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        onClick={() => void removeWaypoint(idx)}
+                        title="删除点位"
+                        className="text-slate-400 hover:text-rose-400 p-0.5"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {legs[idx] && (
+                    <div className="ml-3 pl-2.5 border-l-2 border-slate-700 flex items-center justify-between gap-1.5 py-0.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {mergeModeOpen && (
+                          <input
+                            type="checkbox"
+                            checked={selectedLegIndices.includes(idx)}
+                            onChange={() => toggleLegForMerge(idx)}
+                            title={`选择第 ${idx + 1} 段用于合并`}
+                            className="accent-emerald-500 shrink-0 cursor-pointer"
+                          />
+                        )}
+                        <select
+                          value={legs[idx].mode}
+                          onChange={(e) => void setLegMode(idx, e.target.value as RoutingMode)}
+                          className="bg-slate-900/90 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] text-slate-300 min-w-0"
+                        >
+                          {(Object.keys(MODE_LABELS) as RoutingMode[]).map((m) => (
+                            <option key={m} value={m}>
+                              {MODE_LABELS[m]}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {(insertModeOpen || pendingInsertLegIndex !== null) && (
+                          <button
+                            onClick={() =>
+                              setPendingInsertLegIndex(pendingInsertLegIndex === idx ? null : idx)
+                            }
+                            title="在此两节点之间插入途经点"
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium flex items-center gap-0.5 transition ${
+                              pendingInsertLegIndex === idx
+                                ? 'bg-sky-600 text-white'
+                                : 'bg-slate-800 hover:bg-slate-700 text-sky-400'
+                            }`}
+                          >
+                            <Plus className="w-2.5 h-2.5" /> 插入
+                          </button>
+                        )}
+                        <span className="tabular-nums text-[11px] text-slate-400">
+                          {(legs[idx].distanceM / 1000).toFixed(2)} km
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Cue Points */}
+        <div className="pt-2 border-t border-slate-800">
+          <div className="font-semibold text-slate-300 mb-1.5 flex items-center justify-between">
+            <span className="flex items-center gap-1">
+              <Flag className="w-3.5 h-3.5 text-amber-400" /> 码表路点提示 ({cuePoints.length})
+            </span>
+            <span className="text-[10px] font-normal text-slate-400">可右键点位/路线标注</span>
+          </div>
+          <div className="flex gap-1 mb-2">
+            <input
+              value={cueName}
+              onChange={(e) => {
+                const v = e.target.value
+                setCueName(v)
+                if (!manualCueType) {
+                  const inferred = inferCueTypeFromText(v)
+                  if (inferred) setCueType(inferred)
+                }
+              }}
+              placeholder="选填备注（留空仅显示标签）..."
+              className="flex-1 min-w-0 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-[11px]"
+            />
+            <select
+              value={cueType}
+              onChange={(e) => {
+                setCueType(e.target.value as CuePoint['type'])
+                setManualCueType(true)
+              }}
+              className="bg-slate-900 border border-slate-700 rounded px-1 py-1 text-[11px]"
+            >
+              {(Object.keys(CUE_TYPE_META) as CuePoint['type'][]).map((t) => (
+                <option key={t} value={t}>
+                  {CUE_TYPE_META[t].label}
+                </option>
+              ))}
+            </select>
+            <button
+              onClick={handleAddCueAtLastWaypoint}
+              className="px-2 py-1 rounded bg-amber-600 hover:bg-amber-500 text-slate-950 font-medium"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          {cuePoints.map((cp) => {
+            const meta = CUE_TYPE_META[cp.type] ?? CUE_TYPE_META.generic
+            if (editingCueId === cp.id) {
+              return (
+                <div
+                  key={cp.id}
+                  className="flex items-center gap-1 bg-slate-900 border border-sky-500/60 rounded px-1.5 py-1 mb-1 text-[11px]"
+                >
+                  <input
+                    value={editCueName}
+                    onChange={(e) => setEditCueName(e.target.value)}
+                    className="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-[11px]"
+                  />
+                  <select
+                    value={editCueType}
+                    onChange={(e) => setEditCueType(e.target.value as CuePoint['type'])}
+                    className="bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-[10px]"
+                  >
+                    {(Object.keys(CUE_TYPE_META) as CuePoint['type'][]).map((t) => (
+                      <option key={t} value={t}>
+                        {CUE_TYPE_META[t].label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    onClick={() => {
+                      updateCuePoint(cp.id, {
+                        name: editCueName.trim(),
+                        type: editCueType
+                      })
+                      setEditingCueId(null)
+                    }}
+                    className="p-0.5 text-emerald-400 hover:text-emerald-300"
+                    title="保存"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    onClick={() => setEditingCueId(null)}
+                    className="p-0.5 text-slate-400 hover:text-white"
+                    title="取消"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )
+            }
+            return (
+              <div
+                key={cp.id}
+                onClick={() => flyToCuePoint(cp)}
+                title="点击定位到地图位置"
+                className="flex items-center justify-between bg-slate-900/60 hover:bg-slate-800/80 border border-transparent hover:border-slate-700 rounded px-2 py-1 mb-1 text-[11px] cursor-pointer transition"
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span
+                    className="px-1.5 py-0.2 rounded text-[9px] font-semibold text-white shrink-0"
+                    style={{ backgroundColor: meta.color }}
+                  >
+                    {meta.label}
+                  </span>
+                  {cp.name.trim() && cp.name.trim() !== meta.label && (
+                    <span className="truncate text-slate-200">{cp.name}</span>
+                  )}
+                  <span className="text-slate-400 tabular-nums shrink-0">
+                    ({(cp.distanceM / 1000).toFixed(1)} km)
+                  </span>
+                </div>
+                <div className="flex items-center gap-0.5 shrink-0">
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      setEditingCueId(cp.id)
+                      setEditCueName(cp.name)
+                      setEditCueType(cp.type)
+                    }}
+                    title="编辑提示"
+                    className="text-slate-400 hover:text-sky-400 p-0.5"
+                  >
+                    <Edit3 className="w-3 h-3" />
+                  </button>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      removeCuePoint(cp.id)
+                    }}
+                    title="删除提示"
+                    className="text-slate-400 hover:text-rose-400 p-0.5"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      </div>
+
+      {/* Export Footer */}
+      <div className="p-3 border-t border-slate-800 space-y-2 bg-slate-900/40">
+        <div className="grid grid-cols-3 gap-1.5">
+          <button
+            onClick={() => void handleExport('fit')}
+            className="flex items-center justify-center gap-1 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium"
+          >
+            <Download className="w-3.5 h-3.5" /> FIT 路书
+          </button>
+          <button
+            onClick={() => void handleExport('gpx')}
+            className="flex items-center justify-center gap-1 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium"
+          >
+            <Download className="w-3.5 h-3.5" /> GPX
+          </button>
+          <button
+            onClick={() => void handleExport('geojson')}
+            className="flex items-center justify-center gap-1 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium"
+          >
+            <Download className="w-3.5 h-3.5" /> GeoJSON
+          </button>
+        </div>
+        <button
+          onClick={() => void handleConvertToFootprintDraft()}
+          disabled={legs.length === 0}
+          className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded bg-purple-600/20 hover:bg-purple-600/30 border border-purple-500/50 text-purple-300 font-medium disabled:opacity-40"
+        >
+          <Sparkles className="w-3.5 h-3.5" /> 转为历史足迹“待核草线”
+        </button>
+      </div>
+    </div>
+  )
+}

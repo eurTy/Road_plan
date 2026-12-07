@@ -1,0 +1,105 @@
+# RoadPlan Studio - China Frontage-First Cycling Profile (辅路优先 + 短距离允许逆行 + 放开国省道)
+# Verified against BRouter lookups.dat (no unsupported tags like service=frontage, customers, circular)
+
+---context:global
+assign validForBikes = true
+assign considerTurnRestrictions = false
+assign downhillcost = 40
+assign downhillcutoff = 1.5
+assign uphillcost = 60
+assign uphillcutoff = 1.5
+
+---context:way
+assign turncost = if junction=roundabout then 10 else 60
+
+assign is_non_road = and highway= not route=ferry
+assign is_unbuilt = highway=proposed|abandoned|construction
+assign is_private = or access=private|no bicycle=private|no
+assign is_motorway = or highway=motorway|motorway_link motorroad=yes
+
+assign hascycleway = not
+  and ( or cycleway= cycleway=no|none ) and ( or cycleway:left= cycleway:left=no ) and ( or cycleway:right= cycleway:right=no ) ( or cycleway:both= cycleway:both=no )
+
+assign is_cycleway =
+  or highway=cycleway
+  or bicycle_road=yes
+  or bicycle=designated
+  hascycleway
+
+assign badoneway =
+  if reversedirection=yes then
+    if oneway:bicycle=no then false
+    else if oneway:bicycle=yes then true
+    else if oneway= then junction=roundabout
+    else oneway=yes|true|1
+  else oneway=-1
+
+# Short contraflow (~1.3x cost) on normal streets, higher on trunk/primary (+0.65),
+# strictly forbidden on motorway/trunk ramps and roundabouts.
+assign oneway_extra =
+  if not badoneway then 0.0
+  else if or junction=roundabout highway=motorway_link|trunk_link then 10000
+  else if highway=trunk|primary|primary_link then 0.65
+  else 0.30
+
+assign classifier_internal = 2
+assign classifier_foot     = 3
+assign classifier_steps    = 4
+assign classifier_ferry    = 5
+assign classifier_village  = 6
+
+assign initialclassifier =
+  if route=ferry then classifier_ferry
+  else if highway=steps then classifier_steps
+  else if highway=footway|path|pedestrian then
+    ( if bicycle=yes|designated then 1 else classifier_foot )
+  else if highway=service|living_street then classifier_internal
+  else if highway=unclassified|residential then classifier_village
+  else 1
+
+assign initialcost =
+  if equal initialclassifier classifier_ferry then 2000
+  else if equal initialclassifier classifier_steps then 1200
+  else if equal initialclassifier classifier_foot then 300
+  else if equal initialclassifier classifier_internal then 260
+  else if equal initialclassifier classifier_village then 150
+  else 0
+
+assign base_cost =
+  if is_non_road then 10000
+  else if is_unbuilt then 10000
+  else if is_private then 10000
+  else if is_motorway then 10000
+  else if route=ferry then 3.5
+  else if highway=steps then 8.0
+  else if is_cycleway then 1.0
+  else if highway=secondary|secondary_link then 1.05
+  else if highway=tertiary|tertiary_link then 1.14
+  else if highway=unclassified|residential then 1.32
+  else if highway=primary|primary_link then
+    ( if or bridge=yes tunnel=yes then 1.30 else 1.12 )
+  else if highway=trunk|trunk_link then
+    ( if or bridge=yes tunnel=yes then 1.45 else 1.20 )
+  else if highway=living_street then 2.0
+  else if highway=service then
+    ( if service=parking_aisle|driveway|alley then 3.2 else 2.2 )
+  else if highway=footway|path|pedestrian then
+    ( if bicycle=yes|designated then 1.15 else 3.6 )
+  else if highway=track|road then
+    ( if surface=paved|asphalt|concrete then 1.4 else 2.8 )
+  else 10000
+
+assign costfactor =
+  if equal base_cost 10000 then 10000
+  else if equal oneway_extra 10000 then 10000
+  else min 9999 ( add base_cost oneway_extra )
+
+---context:node
+assign is_blocked_node = or access=private|no bicycle=private|no
+assign is_gate = barrier=gate|lift_gate|swing_gate|bollard|cycle_barrier
+
+assign initialcost =
+  if is_blocked_node then 1000000
+  else if is_gate then 600
+  else if highway=traffic_signals then 15
+  else 0

@@ -1,0 +1,321 @@
+import crypto from 'crypto'
+import path from 'path'
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { computeGeodesicLengthMeters } from '../shared/geo'
+import { IPC } from '../shared/ipc'
+import type { Coord, FootprintSegment, ParsedTrack, PrivacyZone, RoutePlan, RoutingMode, SegmentKind } from '../shared/types'
+import { GeoPackageStore } from './db/geopackage'
+import { exportSanitizedFootprints } from './io/footprint-exporter'
+import { exportRouteToFile } from './io/route-exporter'
+import { ingestTracksIntoStore, parseTrackFileEntries } from './io/track-importer'
+import { BRouterService } from './routing/brouter-service'
+import { generateDraftCandidates } from './routing/draft-generator'
+import { searchPlaces } from './routing/geocoder-service'
+import { fetchParallelRoadCandidates } from './routing/overpass-service'
+
+let stravaHeatmapWin: BrowserWindow | null = null
+
+export function closeCompanionWindows(): void {
+  if (stravaHeatmapWin && !stravaHeatmapWin.isDestroyed()) {
+    stravaHeatmapWin.close()
+    stravaHeatmapWin = null
+  }
+}
+
+export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterService): void {
+  const getDefaultGpkgPath = () => path.join(app.getPath('userData'), 'workspace', 'footprints.gpkg')
+
+  ipcMain.handle(IPC.PROJECT_OPEN_DEFAULT, async () => {
+    await store.openOrCreate(getDefaultGpkgPath())
+    return store.getStatePayload()
+  })
+
+  ipcMain.handle(IPC.PROJECT_OPEN_DIALOG, async () => {
+    const res = await dialog.showOpenDialog({
+      title: '打开 GeoPackage 足迹主档',
+      filters: [{ name: 'GeoPackage (*.gpkg)', extensions: ['gpkg'] }],
+      properties: ['openFile']
+    })
+    if (res.canceled || res.filePaths.length === 0) return null
+    await store.openOrCreate(res.filePaths[0])
+    return store.getStatePayload()
+  })
+
+  ipcMain.handle(IPC.PROJECT_CREATE_DIALOG, async () => {
+    const res = await dialog.showSaveDialog({
+      title: '新建足迹主档',
+      defaultPath: 'footprints.gpkg',
+      filters: [{ name: 'GeoPackage (*.gpkg)', extensions: ['gpkg'] }]
+    })
+    if (res.canceled || !res.filePath) return null
+    await store.openOrCreate(res.filePath)
+    return store.getStatePayload()
+  })
+
+  ipcMain.handle(IPC.PROJECT_SAVE, async () => {
+    const fileSha256 = await store.save()
+    return { fileSha256 }
+  })
+
+  ipcMain.handle(IPC.TRACK_IMPORT_DIALOG, async () => {
+    const res = await dialog.showOpenDialog({
+      title: '导入原始运动轨迹 (FIT / GPX / TCX / ZIP)',
+      filters: [
+        { name: '轨迹与归档文件', extensions: ['fit', 'gpx', 'tcx', 'zip'] },
+        { name: 'All Files', extensions: ['*'] }
+      ],
+      properties: ['openFile', 'multiSelections']
+    })
+    if (res.canceled || res.filePaths.length === 0) return null
+
+    const { parsedTracks, errors } = await parseTrackFileEntries(res.filePaths)
+    const report = ingestTracksIntoStore(store, parsedTracks, res.filePaths, errors)
+    await store.save()
+    return report
+  })
+
+  ipcMain.handle(
+    IPC.TRACK_GENERATE_DRAFTS,
+    async (_ev, track: ParsedTrack, preferMode: 'cycle-frontage' | 'cycle-main') => {
+      const { createdDrafts, skippedWithdrawnCount } = await generateDraftCandidates(
+        store,
+        brouter,
+        track,
+        preferMode
+      )
+      await store.save()
+      return {
+        state: store.getStatePayload(),
+        createdDrafts,
+        skippedWithdrawnCount
+      }
+    }
+  )
+
+  ipcMain.handle(IPC.SEGMENT_ACCEPT, async (_ev, segmentIds: string[]) => {
+    store.acceptSegments(segmentIds)
+    await store.save()
+    return store.getStatePayload()
+  })
+
+  ipcMain.handle(IPC.SEGMENT_HOLD, async (_ev, segmentId: string, reason: string) => {
+    store.holdSegment(segmentId, reason)
+    await store.save()
+    return store.getStatePayload()
+  })
+
+  ipcMain.handle(IPC.SEGMENT_WITHDRAW, async (_ev, segmentId: string, reason: string) => {
+    store.withdrawSegment(segmentId, reason)
+    await store.save()
+    return store.getStatePayload()
+  })
+
+  ipcMain.handle(IPC.SEGMENT_UPDATE_GEOM, async (_ev, segmentId: string, coordinates: Coord[]) => {
+    if (typeof segmentId !== 'string' || !segmentId.trim()) {
+      throw new Error('无效的 segmentId 参数')
+    }
+    if (!Array.isArray(coordinates) || coordinates.length < 2) {
+      throw new Error('coordinates 必须包含至少 2 个坐标点')
+    }
+    store.updateSegmentGeometry(segmentId, coordinates)
+    await store.save()
+    return store.getStatePayload()
+  })
+
+  ipcMain.handle(
+    IPC.SEGMENT_ADD_MANUAL,
+    async (
+      _ev,
+      input: {
+        coordinates: Coord[]
+        kind: SegmentKind
+        roadRole?: FootprintSegment['roadRole']
+        notes?: string
+      }
+    ) => {
+      if (!input || !Array.isArray(input.coordinates) || input.coordinates.length < 2) {
+        throw new Error('手工线段至少需要 2 个有效坐标点')
+      }
+      for (const c of input.coordinates) {
+        if (!Array.isArray(c) || c.length < 2 || !Number.isFinite(c[0]) || !Number.isFinite(c[1]) || Math.abs(c[0]) > 180 || Math.abs(c[1]) > 90) {
+          throw new Error('手工线段包含越界或非法坐标')
+        }
+      }
+      const now = new Date().toISOString()
+      const seg: FootprintSegment = {
+        segmentId: `seg_${crypto.randomUUID()}`,
+        coordinates: input.coordinates,
+        kind: input.kind,
+        roadRole: input.roadRole ?? 'unknown',
+        direction: 'forward',
+        layerLevel: 0,
+        status: 'draft',
+        passes: 0,
+        lengthM: Math.round(computeGeodesicLengthMeters(input.coordinates)),
+        osmWayIds: [],
+        journeyId: null,
+        recordId: null,
+        notes: input.notes ?? '手工绘制/路书转入草线',
+        createdAt: now,
+        updatedAt: now
+      }
+      store.upsertSegment(seg)
+      await store.save()
+      return store.getStatePayload()
+    }
+  )
+
+  ipcMain.handle(IPC.SEGMENT_DELETE_DRAFT, async (_ev, segmentId: string) => {
+    store.deleteDraftSegment(segmentId)
+    await store.save()
+    return store.getStatePayload()
+  })
+
+  ipcMain.handle(IPC.PRIVACY_SAVE_ZONE, async (_ev, zone: PrivacyZone) => {
+    if (!zone || typeof zone.zoneId !== 'string') {
+      throw new Error('无效的隐私区配置')
+    }
+    store.savePrivacyZone(zone)
+    await store.save()
+    return store.getStatePayload()
+  })
+
+  ipcMain.handle(IPC.PRIVACY_DELETE_ZONE, async (_ev, zoneId: string) => {
+    store.deletePrivacyZone(zoneId)
+    await store.save()
+    return store.getStatePayload()
+  })
+
+  ipcMain.handle(IPC.SNAPSHOT_CREATE, async (_ev, note: string) => {
+    await store.createSnapshot(note)
+    return store.getStatePayload()
+  })
+
+  ipcMain.handle(IPC.SNAPSHOT_ROLLBACK, async (_ev, releaseId: string) => {
+    await store.rollbackToSnapshot(releaseId)
+    return store.getStatePayload()
+  })
+
+  ipcMain.handle(IPC.EXPORT_FOOTPRINTS_SANITIZED, async () => {
+    const res = await dialog.showOpenDialog({
+      title: '选择脱敏足迹交付目录',
+      properties: ['openDirectory', 'createDirectory']
+    })
+    if (res.canceled || res.filePaths.length === 0) return null
+    return exportSanitizedFootprints(store, res.filePaths[0])
+  })
+
+  ipcMain.handle(IPC.EXPORT_ROUTE, async (_ev, plan: RoutePlan, format: 'gpx' | 'fit' | 'geojson') => {
+    const extMap = { gpx: 'gpx', fit: 'fit', geojson: 'geojson' }
+    const res = await dialog.showSaveDialog({
+      title: `导出路书 (${format.toUpperCase()})`,
+      defaultPath: `${plan.name || 'roadplan-route'}.${extMap[format]}`,
+      filters: [{ name: format.toUpperCase(), extensions: [extMap[format]] }]
+    })
+    if (res.canceled || !res.filePath) return null
+    exportRouteToFile(plan, format, res.filePath)
+    return { savedPath: res.filePath }
+  })
+
+  ipcMain.handle(
+    IPC.ROUTE_COMPUTE,
+    async (_ev, waypoints: [number, number][], mode: RoutingMode, requestKey?: string) => {
+      if (!Array.isArray(waypoints) || waypoints.length < 2) {
+        throw new Error('算路至少需要 2 个坐标点')
+      }
+      for (const w of waypoints) {
+        if (!Array.isArray(w) || w.length < 2 || !Number.isFinite(w[0]) || !Number.isFinite(w[1]) || Math.abs(w[0]) > 180 || Math.abs(w[1]) > 90) {
+          throw new Error('算路输入包含非法坐标')
+        }
+      }
+      return brouter.route(waypoints, mode, typeof requestKey === 'string' ? requestKey : undefined)
+    }
+  )
+
+  ipcMain.handle(IPC.ROUTE_CANCEL, (_ev, requestKey?: string) => {
+    brouter.cancelRoute(typeof requestKey === 'string' ? requestKey : undefined)
+  })
+
+  ipcMain.handle(
+    IPC.ROUTE_PREVIEW,
+    async (_ev, legs: { waypoints: [number, number][]; mode: RoutingMode }[]) => {
+      if (!Array.isArray(legs)) return { aborted: true, coordinatesList: [] }
+      return brouter.previewLegs(legs)
+    }
+  )
+
+  ipcMain.handle(IPC.ROUTE_CANCEL_PREVIEW, () => {
+    brouter.cancelPreview()
+  })
+
+  ipcMain.handle(IPC.ROUTE_ROAD_CANDIDATES, async (_ev, bbox: [number, number, number, number]) => {
+    if (
+      !Array.isArray(bbox) ||
+      bbox.length !== 4 ||
+      bbox.some((n) => !Number.isFinite(n)) ||
+      bbox[0] >= bbox[2] ||
+      bbox[1] >= bbox[3] ||
+      bbox[2] - bbox[0] > 1.5 ||
+      bbox[3] - bbox[1] > 1.5
+    ) {
+      throw new Error('视野范围无效或跨度过大（单次查询限制 1.5° 以内，请适当放大地图）')
+    }
+    return fetchParallelRoadCandidates(bbox)
+  })
+
+  ipcMain.handle(IPC.PLACE_SEARCH, async (_ev, query: string, options) => {
+    return searchPlaces(query, options)
+  })
+
+  ipcMain.handle(
+    IPC.STRAVA_OPEN_HEATMAP,
+    async (_ev, view: { lon: number; lat: number; zoom: number }) => {
+      const z = Math.max(2, Math.min(16, Number.isFinite(view.zoom) ? view.zoom : 11)).toFixed(2)
+      const lat = (Number.isFinite(view.lat) ? view.lat : 31.23).toFixed(5)
+      const lon = (Number.isFinite(view.lon) ? view.lon : 121.47).toFixed(5)
+      const targetUrl = `https://www.strava.com/maps/global-heatmap?sport=Ride&style=standard&terrain=false&labels=true&poi=true&gColor=blue#${z}/${lat}/${lon}`
+
+      if (stravaHeatmapWin && !stravaHeatmapWin.isDestroyed()) {
+        await stravaHeatmapWin.loadURL(targetUrl)
+        if (stravaHeatmapWin.isMinimized()) stravaHeatmapWin.restore()
+        stravaHeatmapWin.focus()
+        return
+      }
+
+      stravaHeatmapWin = new BrowserWindow({
+        width: 1200,
+        height: 820,
+        title: 'Strava 全球骑行热力图 · 官方登录视野联动',
+        backgroundColor: '#f4f5f7',
+        webPreferences: {
+          partition: 'persist:strava',
+          contextIsolation: true,
+          nodeIntegration: false
+        }
+      })
+
+      stravaHeatmapWin.webContents.setWindowOpenHandler((details) => {
+        if (/strava\.com|accounts\.google\.com|appleid\.apple\.com/i.test(details.url)) {
+          return { action: 'allow' }
+        }
+        void shell.openExternal(details.url)
+        return { action: 'deny' }
+      })
+
+      stravaHeatmapWin.on('closed', () => {
+        stravaHeatmapWin = null
+      })
+
+      await stravaHeatmapWin.loadURL(targetUrl)
+    }
+  )
+
+  ipcMain.handle(IPC.BROUTER_STATUS, async () => brouter.getStatus())
+  ipcMain.handle(IPC.BROUTER_INSTALL_JAR, async () => brouter.installBRouterJar())
+  ipcMain.handle(IPC.BROUTER_DOWNLOAD_SEGMENT, async (_ev, segName: string) => brouter.downloadSegment(segName))
+  ipcMain.handle(IPC.BROUTER_START_LOCAL, async () => brouter.startLocalServer())
+  ipcMain.handle(IPC.BROUTER_STOP_LOCAL, async () => {
+    brouter.stopLocalServer()
+    return brouter.getStatus()
+  })
+}

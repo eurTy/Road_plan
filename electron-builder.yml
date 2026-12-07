@@ -1,0 +1,26 @@
+appId: com.roadplan.studio
+productName: RoadPlan Studio
+directories:
+  buildResources: build
+  output: dist
+files:
+  - "out/**/*"
+  - "package.json"
+  - "!personal-track-reconstruction-prompt.zh-CN.md"
+asarUnpack:
+  - "node_modules/sql.js/dist/**"
+extraResources:
+  - from: "resources"
+    to: "resources"
+    filter:
+      - "**/*"
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  signAndEditExecutable: false
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  artifactName: "${productName}-Setup-${version}.${ext}"

@@ -1,0 +1,13 @@
+node_modules/
+dist/
+out/
+.workbuddy/
+*.tsbuildinfo
+*.log
+*.gpkg
+*.gpkg-wal
+*.gpkg-shm
+.env
+.env.*
+.DS_Store
+Thumbs.db

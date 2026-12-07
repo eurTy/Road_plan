@@ -1,0 +1,53 @@
+{
+  "name": "roadplan-studio",
+  "version": "1.0.0",
+  "description": "RoadPlan Studio (迹路工作台) - Windows 2-in-1 Route Planner & Personal Footprint Workbench",
+  "main": "./out/main/index.js",
+  "author": "RoadPlan Studio",
+  "license": "MIT",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "node e2e/app.e2e.mjs",
+    "build:win": "npm run build && electron-builder --win",
+    "build:win:dir": "npm run build && electron-builder --win --dir"
+  },
+  "dependencies": {
+    "@garmin/fitsdk": "^21.223.0",
+    "@tmcw/togeojson": "^7.1.4",
+    "@turf/turf": "^7.5.1",
+    "@xmldom/xmldom": "^0.9.8",
+    "chart.js": "^4.6.2",
+    "gcoord": "^1.0.8",
+    "jszip": "^3.10.2",
+    "lucide-react": "^1.87.0",
+    "maplibre-contour": "^0.2.0",
+    "maplibre-gl": "^6.21.0",
+    "react": "^19.2.0",
+    "react-chartjs-2": "^5.3.1",
+    "react-dom": "^19.2.0",
+    "sql.js": "^1.17.0",
+    "terra-draw": "^1.40.0",
+    "terra-draw-maplibre-gl-adapter": "^1.5.0",
+    "wkx": "^0.5.0",
+    "zustand": "^5.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.8",
+    "@types/node": "^22.15.30",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^4.5.2",
+    "electron": "^35.2.0",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^3.1.0",
+    "playwright-core": "^1.65.2",
+    "tailwindcss": "^4.1.8",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}

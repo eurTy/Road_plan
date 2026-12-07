@@ -1,0 +1,126 @@
+import type {
+  AuditReportSummary,
+  BRouterStatus,
+  Coord,
+  FootprintSegment,
+  ImportReport,
+  ParsedTrack,
+  PrivacyZone,
+  ProjectStatePayload,
+  RoadCandidate,
+  RoutePlan,
+  RoutingMode,
+  SearchPlaceOptions,
+  SearchPlaceResult,
+  SegmentKind
+} from './types'
+
+export const IPC = {
+  PROJECT_OPEN_DEFAULT: 'project:open-default',
+  PROJECT_OPEN_DIALOG: 'project:open-dialog',
+  PROJECT_CREATE_DIALOG: 'project:create-dialog',
+  PROJECT_SAVE: 'project:save',
+
+  TRACK_IMPORT_DIALOG: 'track:import-dialog',
+  TRACK_GENERATE_DRAFTS: 'track:generate-drafts',
+
+  SEGMENT_ACCEPT: 'segment:accept',
+  SEGMENT_HOLD: 'segment:hold',
+  SEGMENT_WITHDRAW: 'segment:withdraw',
+  SEGMENT_UPDATE_GEOM: 'segment:update-geom',
+  SEGMENT_ADD_MANUAL: 'segment:add-manual',
+  SEGMENT_DELETE_DRAFT: 'segment:delete-draft',
+
+  PRIVACY_SAVE_ZONE: 'privacy:save-zone',
+  PRIVACY_DELETE_ZONE: 'privacy:delete-zone',
+
+  SNAPSHOT_CREATE: 'snapshot:create',
+  SNAPSHOT_ROLLBACK: 'snapshot:rollback',
+
+  EXPORT_FOOTPRINTS_SANITIZED: 'export:footprints-sanitized',
+  EXPORT_ROUTE: 'export:route',
+
+  ROUTE_COMPUTE: 'route:compute',
+  ROUTE_CANCEL: 'route:cancel',
+  ROUTE_PREVIEW: 'route:preview',
+  ROUTE_CANCEL_PREVIEW: 'route:cancel-preview',
+  ROUTE_ROAD_CANDIDATES: 'route:road-candidates',
+  PLACE_SEARCH: 'place:search',
+  STRAVA_OPEN_HEATMAP: 'strava:open-heatmap',
+
+  BROUTER_STATUS: 'brouter:status',
+  BROUTER_INSTALL_JAR: 'brouter:install-jar',
+  BROUTER_DOWNLOAD_SEGMENT: 'brouter:download-segment',
+  BROUTER_START_LOCAL: 'brouter:start-local',
+  BROUTER_STOP_LOCAL: 'brouter:stop-local'
+} as const
+
+export interface RoadPlanAPI {
+  openDefaultProject: () => Promise<ProjectStatePayload>
+  openProjectDialog: () => Promise<ProjectStatePayload | null>
+  createProjectDialog: () => Promise<ProjectStatePayload | null>
+  saveProject: () => Promise<{ fileSha256: string }>
+
+  importTracksDialog: () => Promise<ImportReport | null>
+  generateDraftsFromTrack: (
+    track: ParsedTrack,
+    preferMode: 'cycle-frontage' | 'cycle-main'
+  ) => Promise<{
+    state: ProjectStatePayload
+    createdDrafts: FootprintSegment[]
+    skippedWithdrawnCount: number
+  }>
+
+  acceptSegments: (segmentIds: string[]) => Promise<ProjectStatePayload>
+  holdSegment: (segmentId: string, reason: string) => Promise<ProjectStatePayload>
+  withdrawSegment: (segmentId: string, reason: string) => Promise<ProjectStatePayload>
+  updateSegmentGeometry: (segmentId: string, coordinates: Coord[]) => Promise<ProjectStatePayload>
+  addManualSegment: (input: {
+    coordinates: Coord[]
+    kind: SegmentKind
+    roadRole?: FootprintSegment['roadRole']
+    notes?: string
+  }) => Promise<ProjectStatePayload>
+  deleteDraftSegment: (segmentId: string) => Promise<ProjectStatePayload>
+
+  savePrivacyZone: (zone: PrivacyZone) => Promise<ProjectStatePayload>
+  deletePrivacyZone: (zoneId: string) => Promise<ProjectStatePayload>
+
+  createSnapshot: (note: string) => Promise<ProjectStatePayload>
+  rollbackSnapshot: (releaseId: string) => Promise<ProjectStatePayload>
+
+  exportSanitizedFootprints: () => Promise<AuditReportSummary | null>
+  exportRoute: (plan: RoutePlan, format: 'gpx' | 'fit' | 'geojson') => Promise<{ savedPath: string } | null>
+
+  computeRoute: (
+    waypoints: [number, number][],
+    mode: RoutingMode,
+    requestKey?: string
+  ) => Promise<{
+    coordinates: Coord[]
+    distanceM: number
+    ascentM: number
+    descentM: number
+    source: 'local-brouter' | 'online-brouter' | 'direct'
+    aborted?: boolean
+    needsManualVerify?: boolean
+    warning?: string
+  }>
+  cancelRoute: (requestKey?: string) => Promise<void>
+  previewRoute: (
+    legs: { waypoints: [number, number][]; mode: RoutingMode }[]
+  ) => Promise<{
+    aborted: boolean
+    coordinatesList: Coord[][]
+  }>
+  cancelPreviewRoute: () => Promise<void>
+  fetchRoadCandidates: (bbox: [number, number, number, number]) => Promise<RoadCandidate[]>
+  searchPlace: (query: string, options?: SearchPlaceOptions) => Promise<SearchPlaceResult[]>
+  openStravaHeatmapWindow: (view: { lon: number; lat: number; zoom: number }) => Promise<void>
+
+  getBRouterStatus: () => Promise<BRouterStatus>
+  installBRouterJar: () => Promise<BRouterStatus>
+  downloadBRouterSegment: (segmentName: string) => Promise<BRouterStatus>
+  startLocalBRouter: () => Promise<BRouterStatus>
+  stopLocalBRouter: () => Promise<BRouterStatus>
+}
