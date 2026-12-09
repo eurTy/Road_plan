@@ -308,14 +308,38 @@ interface AppState {
 
 const LEG_CACHE_MAX = 500
 const legCache = new Map<string, RouteLeg>()
-const activeLegComputes = new Set<string>()
+const activeLegTokens = new Map<string, number>()
 let legSeqCounter = 0
+let legJobTokenSeq = 0
 let riskFocusSeqCounter = 0
-let recomputeBatchSeq = 0
 let currentClimbPreference: ClimbPreference = loadClimbPreference()
 let currentNogoPoints: NogoPoint[] = loadNogoPoints()
 let currentDismissedRiskKeys: string[] = loadDismissedRiskKeys()
 let currentDismissedRiskSet: Set<string> = new Set(currentDismissedRiskKeys)
+
+function beginLegJob(legId: string): number {
+  const token = ++legJobTokenSeq
+  activeLegTokens.set(legId, token)
+  return token
+}
+
+function isLegJobActive(legId: string, token: number): boolean {
+  return activeLegTokens.get(legId) === token
+}
+
+function finishLegJob(legId: string, token: number): void {
+  if (activeLegTokens.get(legId) === token) {
+    activeLegTokens.delete(legId)
+  }
+}
+
+function cancelLegJob(legId: string): void {
+  activeLegTokens.delete(legId)
+}
+
+function clearAllLegJobs(): void {
+  activeLegTokens.clear()
+}
 
 function buildComputeRouteArg(requestKey?: string): string | RouteComputeOptions | undefined {
   if (currentClimbPreference === 'balanced' && currentNogoPoints.length === 0) {
@@ -335,9 +359,9 @@ function nextLegId(prefix = 'leg'): string {
 
 export function clearLegCacheForTests(): void {
   legCache.clear()
-  activeLegComputes.clear()
+  clearAllLegJobs()
   legSeqCounter = 0
-  recomputeBatchSeq = 0
+  legJobTokenSeq = 0
   currentClimbPreference = 'balanced'
   currentNogoPoints = []
   currentDismissedRiskKeys = []
@@ -416,7 +440,8 @@ function buildPendingLeg(
     coordinates: coords,
     distanceM: Math.round(computeGeodesicLengthMeters(coords)),
     ascentM: 0,
-    descentM: 0
+    descentM: 0,
+    isPending: true
   }
 }
 
@@ -664,14 +689,13 @@ async function recomputeLegsBatch(
     mapViaCoords
   } = opts
 
-  const batchSeq = ++recomputeBatchSeq
-  const indices =
+  const batchIndices =
     targetIndices === 'all' ? s.legs.map((_, i) => i) : targetIndices
 
   const jobs: Array<Promise<void>> = []
   let shownWarningToast = false
 
-  for (const i of indices) {
+  for (const i of batchIndices) {
     const leg = s.legs[i]
     if (!leg) continue
     const mode = overrideMode ?? leg.mode
@@ -689,7 +713,7 @@ async function recomputeLegsBatch(
     const viaCoords = mapViaCoords ? mapViaCoords(leg) : leg.viaCoords
     const reqKey = `leg:${fromWpId}->${toWpId}`
 
-    activeLegComputes.add(legId)
+    const token = beginLegJob(legId)
     set({ isRouting: true })
 
     jobs.push(
@@ -706,11 +730,7 @@ async function recomputeLegsBatch(
             reqKey,
             bypassCache ? { bypassCache: true } : undefined
           )
-          if (
-            resolved.aborted ||
-            batchSeq !== recomputeBatchSeq ||
-            !activeLegComputes.has(legId)
-          ) {
+          if (resolved.aborted || !isLegJobActive(legId, token)) {
             return
           }
           if (surfaceWarningToast && resolved.warning && !shownWarningToast) {
@@ -728,6 +748,7 @@ async function recomputeLegsBatch(
             const updated = [...curr.legs]
             updated[li] = {
               ...resolved,
+              isPending: undefined,
               id: curr.legs[li].id,
               fromIndex: li,
               toIndex: li + 1
@@ -739,8 +760,8 @@ async function recomputeLegsBatch(
             get().pushToast(`${toastOnErrorPrefix}: ${(err as Error).message}`, 'error')
           }
         } finally {
-          activeLegComputes.delete(legId)
-          set({ isRouting: activeLegComputes.size > 0 })
+          finishLegJob(legId, token)
+          set({ isRouting: activeLegTokens.size > 0 })
         }
       })()
     )
@@ -1116,14 +1137,14 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     const legId = nextLegId(`leg_${fromWp.id}_${wp.id}`)
     const pendingLeg = buildPendingLeg(legId, fromWp, wp, nextWps.length - 2, nextWps.length - 1, legMode)
-    activeLegComputes.add(legId)
+    const token = beginLegJob(legId)
 
     set({
       waypoints: nextWps,
       legs: reindexLegs([...s.legs, pendingLeg], nextWps),
       undoStack: [...s.undoStack.slice(-24), snap],
       redoStack: [],
-      isRouting: activeLegComputes.size > 0
+      isRouting: activeLegTokens.size > 0
     })
 
     try {
@@ -1137,13 +1158,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         legId,
         `leg:${fromWp.id}->${wp.id}`
       )
-      if (resolved.aborted || !activeLegComputes.has(legId)) return
+      if (resolved.aborted || !isLegJobActive(legId, token)) return
       if (resolved.warning) get().pushToast(resolved.warning, 'warning')
       set((curr) => {
         const idx = curr.legs.findIndex((l) => l.id === legId)
         if (idx === -1) return curr
         const nextLegs = [...curr.legs]
-        nextLegs[idx] = { ...resolved, fromIndex: idx, toIndex: idx + 1 }
+        nextLegs[idx] = { ...resolved, isPending: undefined, fromIndex: idx, toIndex: idx + 1 }
         return {
           legs: nextLegs,
           cuePoints: syncCueDistances(curr.cuePoints, nextLegs)
@@ -1152,8 +1173,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (err) {
       get().pushToast(`算路失败: ${(err as Error).message}`, 'error')
     } finally {
-      activeLegComputes.delete(legId)
-      set({ isRouting: activeLegComputes.size > 0 })
+      finishLegJob(legId, token)
+      set({ isRouting: activeLegTokens.size > 0 })
     }
   },
 
@@ -1171,9 +1192,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     let needNextCompute = false
     let prevLegId = ''
     let nextLegIdStr = ''
+    let prevToken = 0
+    let nextToken = 0
 
     if (index > 0) {
-      if (prevExisting) activeLegComputes.delete(prevExisting.id)
+      if (prevExisting) cancelLegJob(prevExisting.id)
       const prevSlotKey = `leg:${nextWps[index - 1].id}->${nextWps[index].id}`
       const mode = prevExisting?.mode ?? s.defaultRoutingMode
       if (precomputed?.prevCoords && precomputed.prevCoords.length >= 2) {
@@ -1205,13 +1228,13 @@ export const useAppStore = create<AppState>((set, get) => ({
           pendingPrev.coordinates = [...keptPrefix, [nextWps[index].lon, nextWps[index].lat]]
         }
         nextLegs[index - 1] = pendingPrev
-        activeLegComputes.add(prevLegId)
+        prevToken = beginLegJob(prevLegId)
         needPrevCompute = true
       }
     }
 
     if (index < nextWps.length - 1) {
-      if (nextExisting) activeLegComputes.delete(nextExisting.id)
+      if (nextExisting) cancelLegJob(nextExisting.id)
       const nextSlotKey = `leg:${nextWps[index].id}->${nextWps[index + 1].id}`
       const mode = nextExisting?.mode ?? s.defaultRoutingMode
       if (precomputed?.nextCoords && precomputed.nextCoords.length >= 2) {
@@ -1243,7 +1266,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           pendingNext.coordinates = [[nextWps[index].lon, nextWps[index].lat], ...keptSuffix]
         }
         nextLegs[index] = pendingNext
-        activeLegComputes.add(nextLegIdStr)
+        nextToken = beginLegJob(nextLegIdStr)
         needNextCompute = true
       }
     }
@@ -1255,7 +1278,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       cuePoints: !needPrevCompute && !needNextCompute ? syncCueDistances(s.cuePoints, reindexedNow) : s.cuePoints,
       undoStack: [...s.undoStack.slice(-24), snap],
       redoStack: [],
-      isRouting: activeLegComputes.size > 0
+      isRouting: activeLegTokens.size > 0
     })
 
     if (!needPrevCompute && !needNextCompute) return
@@ -1281,7 +1304,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 mode,
                 buildComputeRouteArg(prevSlotKey)
               )
-              if (tailRes.aborted || !activeLegComputes.has(prevLegId)) return
+              if (tailRes.aborted || !isLegJobActive(prevLegId, prevToken)) return
               if (tailRes.warning) get().pushToast(tailRes.warning, 'warning')
               const combined = [...prefix, ...tailRes.coordinates.slice(1)]
               resolved = buildLegFromPrecomputedCoords(
@@ -1305,22 +1328,22 @@ export const useAppStore = create<AppState>((set, get) => ({
                 prevLegId,
                 prevSlotKey
               )
-              if (resolved.aborted || !activeLegComputes.has(prevLegId)) return
+              if (resolved.aborted || !isLegJobActive(prevLegId, prevToken)) return
               if (resolved.warning) get().pushToast(resolved.warning, 'warning')
             }
-            if (!activeLegComputes.has(prevLegId)) return
+            if (!isLegJobActive(prevLegId, prevToken)) return
             set((curr) => {
               const li = curr.legs.findIndex((l) => l.id === prevLegId)
               if (li === -1) return curr
               const updated = [...curr.legs]
-              updated[li] = { ...resolved, fromIndex: li, toIndex: li + 1 }
+              updated[li] = { ...resolved, isPending: undefined, fromIndex: li, toIndex: li + 1 }
               return { legs: updated, cuePoints: syncCueDistances(curr.cuePoints, updated) }
             })
           } catch (err) {
             get().pushToast(`重算前置路段失败: ${(err as Error).message}`, 'error')
           } finally {
-            activeLegComputes.delete(prevLegId)
-            set({ isRouting: activeLegComputes.size > 0 })
+            finishLegJob(prevLegId, prevToken)
+            set({ isRouting: activeLegTokens.size > 0 })
           }
         })()
       )
@@ -1345,7 +1368,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 mode,
                 buildComputeRouteArg(nextSlotKey)
               )
-              if (headRes.aborted || !activeLegComputes.has(nextLegIdStr)) return
+              if (headRes.aborted || !isLegJobActive(nextLegIdStr, nextToken)) return
               if (headRes.warning) get().pushToast(headRes.warning, 'warning')
               const combined = [...headRes.coordinates, ...suffix]
               resolved = buildLegFromPrecomputedCoords(
@@ -1369,22 +1392,22 @@ export const useAppStore = create<AppState>((set, get) => ({
                 nextLegIdStr,
                 nextSlotKey
               )
-              if (resolved.aborted || !activeLegComputes.has(nextLegIdStr)) return
+              if (resolved.aborted || !isLegJobActive(nextLegIdStr, nextToken)) return
               if (resolved.warning) get().pushToast(resolved.warning, 'warning')
             }
-            if (!activeLegComputes.has(nextLegIdStr)) return
+            if (!isLegJobActive(nextLegIdStr, nextToken)) return
             set((curr) => {
               const li = curr.legs.findIndex((l) => l.id === nextLegIdStr)
               if (li === -1) return curr
               const updated = [...curr.legs]
-              updated[li] = { ...resolved, fromIndex: li, toIndex: li + 1 }
+              updated[li] = { ...resolved, isPending: undefined, fromIndex: li, toIndex: li + 1 }
               return { legs: updated, cuePoints: syncCueDistances(curr.cuePoints, updated) }
             })
           } catch (err) {
             get().pushToast(`重算后续路段失败: ${(err as Error).message}`, 'error')
           } finally {
-            activeLegComputes.delete(nextLegIdStr)
-            set({ isRouting: activeLegComputes.size > 0 })
+            finishLegJob(nextLegIdStr, nextToken)
+            set({ isRouting: activeLegTokens.size > 0 })
           }
         })()
       )
@@ -1416,7 +1439,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         pendingInsertLegIndex: null,
         undoStack: [...s.undoStack.slice(-24), snap],
         redoStack: [],
-        isRouting: activeLegComputes.size > 0
+        isRouting: activeLegTokens.size > 0
       })
       return
     }
@@ -1429,7 +1452,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     })
 
     const nextLegs: RouteLeg[] = new Array(nextWps.length - 1)
-    const pendingJobs: { idx: number; legId: string; from: RouteWaypoint; to: RouteWaypoint; mode: RoutingMode }[] = []
+    const pendingJobs: {
+      idx: number
+      legId: string
+      token: number
+      from: RouteWaypoint
+      to: RouteWaypoint
+      mode: RoutingMode
+    }[] = []
 
     for (let i = 0; i < nextWps.length - 1; i++) {
       const pairKey = `${nextWps[i].id}->${nextWps[i + 1].id}`
@@ -1444,8 +1474,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         } else {
           const lid = nextLegId(`leg_${nextWps[i].id}_${nextWps[i + 1].id}`)
           nextLegs[i] = buildPendingLeg(lid, nextWps[i], nextWps[i + 1], i, i + 1, mode)
-          activeLegComputes.add(lid)
-          pendingJobs.push({ idx: i, legId: lid, from: nextWps[i], to: nextWps[i + 1], mode })
+          const token = beginLegJob(lid)
+          pendingJobs.push({ idx: i, legId: lid, token, from: nextWps[i], to: nextWps[i + 1], mode })
         }
       }
     }
@@ -1458,7 +1488,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       pendingInsertLegIndex: null,
       undoStack: [...s.undoStack.slice(-24), snap],
       redoStack: [],
-      isRouting: activeLegComputes.size > 0
+      isRouting: activeLegTokens.size > 0
     })
 
     if (pendingJobs.length === 0) return
@@ -1478,17 +1508,17 @@ export const useAppStore = create<AppState>((set, get) => ({
                 undefined,
                 job.legId
               )
-              if (!activeLegComputes.has(job.legId)) return
+              if (resolved.aborted || !isLegJobActive(job.legId, job.token)) return
               set((curr) => {
                 const li = curr.legs.findIndex((l) => l.id === job.legId)
                 if (li === -1) return curr
                 const updated = [...curr.legs]
-                updated[li] = { ...resolved, fromIndex: li, toIndex: li + 1 }
+                updated[li] = { ...resolved, isPending: undefined, fromIndex: li, toIndex: li + 1 }
                 return { legs: updated, cuePoints: syncCueDistances(curr.cuePoints, updated) }
               })
             } finally {
-              activeLegComputes.delete(job.legId)
-              set({ isRouting: activeLegComputes.size > 0 })
+              finishLegJob(job.legId, job.token)
+              set({ isRouting: activeLegTokens.size > 0 })
             }
           })
         )
@@ -1504,7 +1534,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const snap = createSnapshot(s)
     const existingLeg = s.legs[legIndex]
     const mode = existingLeg.mode
-    activeLegComputes.delete(existingLeg.id)
+    cancelLegJob(existingLeg.id)
 
     const origFrom = s.waypoints[legIndex]
     const origTo = s.waypoints[legIndex + 1]
@@ -1559,7 +1589,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         pendingInsertLegIndex: null,
         undoStack: [...s.undoStack.slice(-24), snap],
         redoStack: [],
-        isRouting: activeLegComputes.size > 0
+        isRouting: activeLegTokens.size > 0
       })
       return { waypointId: wp.id, index: legIndex + 1 }
     }
@@ -1568,8 +1598,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     const legIdB = nextLegId(`leg_${wp.id}_${toWp.id}`)
     const pendingA = buildPendingLeg(legIdA, fromWp, wp, legIndex, legIndex + 1, mode, viaAArg)
     const pendingB = buildPendingLeg(legIdB, wp, toWp, legIndex + 1, legIndex + 2, mode, viaBArg)
-    activeLegComputes.add(legIdA)
-    activeLegComputes.add(legIdB)
+    const tokenA = beginLegJob(legIdA)
+    const tokenB = beginLegJob(legIdB)
 
     const initLegs = [...s.legs]
     initLegs.splice(legIndex, 1, pendingA, pendingB)
@@ -1580,7 +1610,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       pendingInsertLegIndex: null,
       undoStack: [...s.undoStack.slice(-24), snap],
       redoStack: [],
-      isRouting: activeLegComputes.size > 0
+      isRouting: activeLegTokens.size > 0
     })
 
     const resolveHalf = async (
@@ -1588,6 +1618,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       to: RouteWaypoint,
       iFrom: number,
       targetLegId: string,
+      targetToken: number,
       viaArg: [number, number][] | undefined
     ) => {
       try {
@@ -1601,26 +1632,26 @@ export const useAppStore = create<AppState>((set, get) => ({
           targetLegId,
           `leg:${from.id}->${to.id}`
         )
-        if (resolved.aborted || !activeLegComputes.has(targetLegId)) return
+        if (resolved.aborted || !isLegJobActive(targetLegId, targetToken)) return
         if (resolved.warning) get().pushToast(resolved.warning, 'warning')
         set((curr) => {
           const li = curr.legs.findIndex((l) => l.id === targetLegId)
           if (li === -1) return curr
           const updated = [...curr.legs]
-          updated[li] = { ...resolved, fromIndex: li, toIndex: li + 1 }
+          updated[li] = { ...resolved, isPending: undefined, fromIndex: li, toIndex: li + 1 }
           return { legs: updated, cuePoints: syncCueDistances(curr.cuePoints, updated) }
         })
       } catch (err) {
         get().pushToast(`插入锚点重算失败: ${(err as Error).message}`, 'error')
       } finally {
-        activeLegComputes.delete(targetLegId)
-        set({ isRouting: activeLegComputes.size > 0 })
+        finishLegJob(targetLegId, targetToken)
+        set({ isRouting: activeLegTokens.size > 0 })
       }
     }
 
     await Promise.all([
-      resolveHalf(fromWp, wp, legIndex, legIdA, viaAArg),
-      resolveHalf(wp, toWp, legIndex + 1, legIdB, viaBArg)
+      resolveHalf(fromWp, wp, legIndex, legIdA, tokenA, viaAArg),
+      resolveHalf(wp, toWp, legIndex + 1, legIdB, tokenB, viaBArg)
     ])
     return { waypointId: wp.id, index: legIndex + 1 }
   },
@@ -1651,34 +1682,35 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     const oldFirst = s.legs[0]
+    if (oldFirst) cancelLegJob(oldFirst.id)
     const mode = oldFirst?.mode ?? s.defaultRoutingMode
     const firstLegId = nextLegId(`leg_${wp.id}_${nextWps[1].id}`)
     const pendingFirst = buildPendingLeg(firstLegId, wp, nextWps[1], 0, 1, mode, oldFirst?.viaCoords)
-    activeLegComputes.add(firstLegId)
+    const firstToken = beginLegJob(firstLegId)
 
     set({
       waypoints: nextWps,
       legs: reindexLegs([pendingFirst, ...s.legs.slice(1)], nextWps),
       undoStack: [...s.undoStack.slice(-24), snap],
       redoStack: [],
-      isRouting: activeLegComputes.size > 0
+      isRouting: activeLegTokens.size > 0
     })
 
     try {
       const resolved = await computeLeg(wp, nextWps[1], 0, 1, mode, oldFirst?.viaCoords, firstLegId)
-      if (!activeLegComputes.has(firstLegId)) return
+      if (resolved.aborted || !isLegJobActive(firstLegId, firstToken)) return
       set((curr) => {
         const li = curr.legs.findIndex((l) => l.id === firstLegId)
         if (li === -1) return curr
         const updated = [...curr.legs]
-        updated[li] = { ...resolved, fromIndex: li, toIndex: li + 1 }
+        updated[li] = { ...resolved, isPending: undefined, fromIndex: li, toIndex: li + 1 }
         return { legs: updated, cuePoints: syncCueDistances(curr.cuePoints, updated) }
       })
     } catch (err) {
       get().pushToast(`重算起点路段失败: ${(err as Error).message}`, 'error')
     } finally {
-      activeLegComputes.delete(firstLegId)
-      set({ isRouting: activeLegComputes.size > 0 })
+      finishLegJob(firstLegId, firstToken)
+      set({ isRouting: activeLegTokens.size > 0 })
     }
   },
 
@@ -1705,7 +1737,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     // Case 1: fewer than 2 waypoints left -> 0 routing calls
     if (nextWps.length < 2) {
-      activeLegComputes.clear()
+      clearAllLegJobs()
       void getRoadPlanApi().cancelRoute?.()
       set({
         waypoints: nextWps,
@@ -1722,7 +1754,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (index === 0) {
       const dropped = s.legs[0]
       if (dropped) {
-        activeLegComputes.delete(dropped.id)
+        cancelLegJob(dropped.id)
         if (s.waypoints[0] && s.waypoints[1]) {
           void getRoadPlanApi().cancelRoute?.(`leg:${s.waypoints[0].id}->${s.waypoints[1].id}`)
         }
@@ -1735,7 +1767,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         pendingInsertLegIndex: null,
         undoStack: [...s.undoStack.slice(-24), snap],
         redoStack: [],
-        isRouting: activeLegComputes.size > 0
+        isRouting: activeLegTokens.size > 0
       })
       return
     }
@@ -1744,7 +1776,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (index === s.waypoints.length - 1) {
       const dropped = s.legs[s.legs.length - 1]
       if (dropped) {
-        activeLegComputes.delete(dropped.id)
+        cancelLegJob(dropped.id)
         const n = s.waypoints.length
         if (s.waypoints[n - 2] && s.waypoints[n - 1]) {
           void getRoadPlanApi().cancelRoute?.(`leg:${s.waypoints[n - 2].id}->${s.waypoints[n - 1].id}`)
@@ -1758,7 +1790,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         pendingInsertLegIndex: null,
         undoStack: [...s.undoStack.slice(-24), snap],
         redoStack: [],
-        isRouting: activeLegComputes.size > 0
+        isRouting: activeLegTokens.size > 0
       })
       return
     }
@@ -1768,8 +1800,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     const afterLegs = s.legs.slice(index + 1)
     const prevLeg = s.legs[index - 1]
     const nextLeg = s.legs[index]
-    if (prevLeg) activeLegComputes.delete(prevLeg.id)
-    if (nextLeg) activeLegComputes.delete(nextLeg.id)
+    if (prevLeg) cancelLegJob(prevLeg.id)
+    if (nextLeg) cancelLegJob(nextLeg.id)
     if (s.waypoints[index - 1] && s.waypoints[index]) {
       void getRoadPlanApi().cancelRoute?.(`leg:${s.waypoints[index - 1].id}->${s.waypoints[index].id}`)
     }
@@ -1795,14 +1827,14 @@ export const useAppStore = create<AppState>((set, get) => ({
         pendingInsertLegIndex: null,
         undoStack: [...s.undoStack.slice(-24), snap],
         redoStack: [],
-        isRouting: activeLegComputes.size > 0
+        isRouting: activeLegTokens.size > 0
       })
       return
     }
 
     const bridgeLegId = nextLegId(`leg_bridge_${fromWp.id}_${toWp.id}`)
     const placeholderLeg = buildPendingLeg(bridgeLegId, fromWp, toWp, index - 1, index, bridgeMode, viaArg)
-    activeLegComputes.add(bridgeLegId)
+    const bridgeToken = beginLegJob(bridgeLegId)
 
     set({
       waypoints: nextWps,
@@ -1811,18 +1843,18 @@ export const useAppStore = create<AppState>((set, get) => ({
       focusedRisk: null,
       undoStack: [...s.undoStack.slice(-24), snap],
       redoStack: [],
-      isRouting: activeLegComputes.size > 0
+      isRouting: activeLegTokens.size > 0
     })
 
     try {
       const bridgeLeg = await computeLeg(fromWp, toWp, index - 1, index, bridgeMode, viaArg, bridgeLegId)
-      if (!activeLegComputes.has(bridgeLegId)) return
+      if (bridgeLeg.aborted || !isLegJobActive(bridgeLegId, bridgeToken)) return
       if (bridgeLeg.warning) get().pushToast(bridgeLeg.warning, 'warning')
       set((curr) => {
         const li = curr.legs.findIndex((l) => l.id === bridgeLegId)
         if (li === -1) return curr
         const updated = [...curr.legs]
-        updated[li] = { ...bridgeLeg, fromIndex: li, toIndex: li + 1 }
+        updated[li] = { ...bridgeLeg, isPending: undefined, fromIndex: li, toIndex: li + 1 }
         return {
           legs: updated,
           cuePoints: syncCueDistances(curr.cuePoints, updated)
@@ -1831,8 +1863,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (err) {
       get().pushToast(`删除点位重算连接段失败: ${(err as Error).message}`, 'error')
     } finally {
-      activeLegComputes.delete(bridgeLegId)
-      set({ isRouting: activeLegComputes.size > 0 })
+      finishLegJob(bridgeLegId, bridgeToken)
+      set({ isRouting: activeLegTokens.size > 0 })
     }
   },
 
@@ -1844,7 +1876,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const toWp = s.waypoints[legIndex + 1]
     if (!fromWp || !toWp) return
 
-    activeLegComputes.delete(existing.id)
+    cancelLegJob(existing.id)
     const targetLegId = nextLegId(`leg_mode_${fromWp.id}_${toWp.id}`)
     set((curr) => ({
       legs: curr.legs.map((l, i) => (i === legIndex ? { ...l, id: targetLegId, mode } : l)),
@@ -1854,7 +1886,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     await recomputeLegsBatch(get, set, [legIndex], {
       onlyCycling: false,
       overrideMode: mode,
-      bypassCache: Boolean(existing.isDirectFallback),
+      bypassCache: Boolean(existing.isDirectFallback || existing.isPending),
       toastOnErrorPrefix: '切换模式重算失败'
     })
   },
@@ -1967,7 +1999,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   clearRoute: () => {
     const s = get()
     if (s.waypoints.length === 0) return
-    activeLegComputes.clear()
+    clearAllLegJobs()
     void getRoadPlanApi().cancelRoute?.()
     const snap = createSnapshot(s)
     set({
@@ -2128,7 +2160,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   undoPlanner: () => {
     const s = get()
     if (s.undoStack.length === 0) return
-    activeLegComputes.clear()
+    clearAllLegJobs()
     void getRoadPlanApi().cancelRoute?.()
     const prev = s.undoStack[s.undoStack.length - 1]
     const currSnap = createSnapshot(s)
@@ -2147,7 +2179,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   redoPlanner: () => {
     const s = get()
     if (s.redoStack.length === 0) return
-    activeLegComputes.clear()
+    clearAllLegJobs()
     void getRoadPlanApi().cancelRoute?.()
     const next = s.redoStack[s.redoStack.length - 1]
     const currSnap = createSnapshot(s)

@@ -431,9 +431,22 @@ function buildWorkbenchOverlayLayers(): maplibregl.LayerSpecification[] {
       id: 'planner-route-line',
       type: 'line',
       source: 'planner-route',
-      filter: ['!=', ['get', 'isDirectFallback'], true],
+      filter: ['all', ['!=', ['get', 'isDirectFallback'], true], ['!=', ['get', 'isPending'], true]],
       layout: { 'line-cap': 'round', 'line-join': 'round' },
       paint: { 'line-color': ['get', 'color'], 'line-width': 5, 'line-opacity': 0.95 }
+    },
+    {
+      id: 'planner-route-pending-line',
+      type: 'line',
+      source: 'planner-route',
+      filter: ['==', ['get', 'isPending'], true],
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': '#38bdf8',
+        'line-width': 4,
+        'line-dasharray': [3, 2],
+        'line-opacity': 0.78
+      }
     },
     {
       id: 'planner-route-fallback-line',

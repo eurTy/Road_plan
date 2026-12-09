@@ -1225,6 +1225,7 @@ export class BRouterService {
     }
 
     let lastErrText = ''
+    let customSucceededRes: Response | null = null
     // Online BRouter fallback using our uploaded custom .brf profile (concurrency-limited & abortable)
     try {
       const cacheKey = `${profileMode}:${climbPref}`
@@ -1233,48 +1234,57 @@ export class BRouterService {
         return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
       }
 
-      let res = await this.runWithOnlineSlot(externalSignal, () => {
-        const url = `${onlineBaseUrl}?lonlats=${onlineLonlats}${nogosQuery}&profile=${profileOnline}&alternativeidx=0&format=geojson`
-        return fetchWithProxy(url, { signal: makeSignal(onlineTimeoutMs) })
-      })
-
-      if (!res.ok) {
-        lastErrText = (await res.text().catch(() => '')).trim().slice(0, 160)
-      }
-
-      if (
-        !res.ok &&
-        profileOnline.startsWith('custom_') &&
-        !externalSignal?.aborted &&
-        (res.status === 404 || /profile.*not found|invalid profile/i.test(lastErrText))
-      ) {
-        this.onlineProfileCache.delete(cacheKey)
-        profileOnline = await this.ensureOnlineCustomProfile(profileMode, climbPref)
-        if (externalSignal?.aborted) {
-          return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
-        }
-        res = await this.runWithOnlineSlot(externalSignal, () => {
+      try {
+        let res = await this.runWithOnlineSlot(externalSignal, () => {
           const url = `${onlineBaseUrl}?lonlats=${onlineLonlats}${nogosQuery}&profile=${profileOnline}&alternativeidx=0&format=geojson`
           return fetchWithProxy(url, { signal: makeSignal(onlineTimeoutMs) })
         })
+
         if (!res.ok) {
           lastErrText = (await res.text().catch(() => '')).trim().slice(0, 160)
         }
+
+        if (
+          !res.ok &&
+          profileOnline.startsWith('custom_') &&
+          !externalSignal?.aborted &&
+          (res.status === 404 || /profile.*not found|invalid profile/i.test(lastErrText))
+        ) {
+          this.onlineProfileCache.delete(cacheKey)
+          profileOnline = await this.ensureOnlineCustomProfile(profileMode, climbPref)
+          if (externalSignal?.aborted) {
+            return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
+          }
+          res = await this.runWithOnlineSlot(externalSignal, () => {
+            const url = `${onlineBaseUrl}?lonlats=${onlineLonlats}${nogosQuery}&profile=${profileOnline}&alternativeidx=0&format=geojson`
+            return fetchWithProxy(url, { signal: makeSignal(onlineTimeoutMs) })
+          })
+          if (!res.ok) {
+            lastErrText = (await res.text().catch(() => '')).trim().slice(0, 160)
+          }
+        }
+
+        if (res.ok) {
+          customSucceededRes = res
+        }
+      } catch (innerErr) {
+        if (externalSignal?.aborted) throw innerErr
+        lastErrText = `${(innerErr as Error).name || ''} ${(innerErr as Error).message || 'timeout'}`.trim()
       }
 
-      if (res.ok) {
-        const gj = (await res.json()) as GeoJSON.FeatureCollection
+      if (customSucceededRes) {
+        const gj = (await customSucceededRes.json()) as GeoJSON.FeatureCollection
         const coords = extractLineCoords(gj)
         if (coords.length >= 2) {
           return finalizeGeoJsonRoute(gj, coords, 'online-brouter', undefined, sanitized)
         }
       }
 
-      // If custom profile hit watchdog/CPU timeout or long span, fall back once to compiled native server profile
+      // If custom profile hit watchdog/CPU timeout, network TimeoutError, or long span, fall back once to compiled native server profile
       if (
         !externalSignal?.aborted &&
         profileOnline !== nativeProfile &&
-        (directSpanM > 80000 || /watchdog|timeout/i.test(lastErrText))
+        (directSpanM > 80000 || /watchdog|timeout|aborted/i.test(lastErrText))
       ) {
         const fallbackRes = await this.runWithOnlineSlot(externalSignal, () => {
           const fallbackUrl = `${onlineBaseUrl}?lonlats=${onlineLonlats}${nogosQuery}&profile=${nativeProfile}&alternativeidx=0&format=geojson`

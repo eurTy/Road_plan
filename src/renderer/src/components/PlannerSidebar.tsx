@@ -698,6 +698,18 @@ export const PlannerSidebar: React.FC = () => {
                           <span>算路退回直连 · 重试</span>
                         </button>
                       )}
+                      {legs[idx].isPending && !isRouting && (
+                        <button
+                          type="button"
+                          data-testid="pending-leg-retry"
+                          onClick={() => void setLegMode(idx, legs[idx].mode)}
+                          title="该分段算路此前被中断，点击立即重新计算完整道路路线"
+                          className="w-full px-2 py-1 rounded border border-sky-500/70 bg-sky-950/75 hover:bg-sky-900/80 text-sky-200 text-[10px] font-medium flex items-center justify-center gap-1 transition"
+                        >
+                          <AlertTriangle className="w-3 h-3 shrink-0 text-sky-400" />
+                          <span>该段算路未完成 · 点击重算</span>
+                        </button>
+                      )}
                       {legs[idx].risks && legs[idx].risks!.length > 0 && (() => {
                         const legRisks = legs[idx].risks!
                         const directRisks = legRisks.filter((r) => r.kind !== 'steep' && r.kind !== 'bridge')

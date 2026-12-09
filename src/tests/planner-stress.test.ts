@@ -668,4 +668,116 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
 
     delete (globalThis as unknown as { localStorage?: unknown }).localStorage
   })
+
+  it('never drops same-leg recompute when an aborted addWaypoint request finishes late after setClimbPreference', async () => {
+    const pendingControllers = new Map<string, (aborted: boolean) => void>()
+
+    const mockApi = {
+      computeRoute: (
+        waypoints: [number, number][],
+        _mode: RoutingMode,
+        reqOrOpts?: string | { requestKey?: string; climbPreference?: string }
+      ) => {
+        const requestKey = typeof reqOrOpts === 'string' ? reqOrOpts : reqOrOpts?.requestKey
+        const climbPref = typeof reqOrOpts === 'object' ? reqOrOpts.climbPreference : 'balanced'
+        if (requestKey && pendingControllers.has(requestKey)) {
+          pendingControllers.get(requestKey)!(true)
+        }
+        return new Promise<{
+          coordinates: Coord[]
+          distanceM: number
+          ascentM: number
+          descentM: number
+          source: 'online-brouter'
+          aborted?: boolean
+        }>((resolve) => {
+          const delay = climbPref === 'flat' ? 60 : 200
+          let settled = false
+          const finish = (aborted: boolean) => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            if (aborted) {
+              resolve({ coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'online-brouter', aborted: true })
+            } else {
+              const coords = buildCurvedLegCoords(waypoints[0], waypoints[waypoints.length - 1], 45)
+              resolve({ coordinates: coords, distanceM: 189200, ascentM: 800, descentM: 750, source: 'online-brouter' })
+            }
+          }
+          if (requestKey) pendingControllers.set(requestKey, finish)
+          const timer = setTimeout(() => finish(false), delay)
+        })
+      },
+      previewRoute: async () => ({ aborted: false, coordinatesList: [] }),
+      cancelPreviewRoute: async () => {},
+      cancelRoute: async () => {}
+    }
+    ;(globalThis as unknown as { window: { roadplan: typeof mockApi } }).window = {
+      roadplan: mockApi
+    }
+
+    await useAppStore.getState().addWaypoint(121.46006, 31.14098, '上海')
+    // Start Leg 0 without awaiting (simulating 189km leg still routing while user clicks climb pref)
+    const addPromise = useAppStore.getState().addWaypoint(119.84672, 30.15671, '富阳')
+    await new Promise((r) => setTimeout(r, 15))
+    expect(useAppStore.getState().legs[0].isPending).toBe(true)
+
+    const climbPromise = useAppStore.getState().setClimbPreference('flat')
+    await Promise.all([addPromise, climbPromise])
+
+    const finalState = useAppStore.getState()
+    expect(finalState.isRouting).toBe(false)
+    expect(finalState.legs[0].isPending).toBeUndefined()
+    expect(finalState.legs[0].coordinates.length).toBe(45)
+  })
+
+  it('never invalidates slow Leg 0 recompute when another batch updates only fast Leg 1', async () => {
+    const mockApi = {
+      computeRoute: async (
+        waypoints: [number, number][],
+        _mode: RoutingMode,
+        reqOrOpts?: string | { requestKey?: string; climbPreference?: string; nogos?: unknown[] }
+      ) => {
+        const climbPref = typeof reqOrOpts === 'object' ? reqOrOpts.climbPreference : 'balanced'
+        const isLeg0 = Math.abs(waypoints[0][0] - 121.46) < 0.05
+        // Leg 0 takes much longer when recomputing under climbPref=flat
+        const delay = climbPref === 'flat' ? (isLeg0 ? 140 : 15) : 10
+        await new Promise((r) => setTimeout(r, delay))
+        const coords = buildCurvedLegCoords(waypoints[0], waypoints[waypoints.length - 1], 60)
+        return {
+          coordinates: coords,
+          distanceM: isLeg0 ? 189200 : 197190,
+          ascentM: 900,
+          descentM: 880,
+          source: 'online-brouter' as const
+        }
+      },
+      previewRoute: async () => ({ aborted: false, coordinatesList: [] }),
+      cancelPreviewRoute: async () => {},
+      cancelRoute: async () => {}
+    }
+    ;(globalThis as unknown as { window: { roadplan: typeof mockApi } }).window = {
+      roadplan: mockApi
+    }
+
+    await useAppStore.getState().addWaypoint(121.46, 31.14, 'Start')
+    await useAppStore.getState().addWaypoint(119.84, 30.15, 'Mid')
+    await useAppStore.getState().addWaypoint(118.63, 29.41, 'End')
+
+    // Start climb preference batch (recomputes Leg 0 slow + Leg 1 fast)
+    const climbPromise = useAppStore.getState().setClimbPreference('flat')
+    await new Promise((r) => setTimeout(r, 40))
+
+    // Leg 1 already finished while Leg 0 is still in flight; click "绕开" on Leg 1!
+    const leg1Mid = useAppStore.getState().legs[1].coordinates[30]
+    const nogoPromise = useAppStore.getState().addNogoPoint(leg1Mid[0], leg1Mid[1], '绕开隧道', 150)
+
+    await Promise.all([climbPromise, nogoPromise])
+
+    const finalState = useAppStore.getState()
+    expect(finalState.isRouting).toBe(false)
+    expect(finalState.legs[0].isPending).toBeUndefined()
+    expect(finalState.legs[0].coordinates.length).toBe(60)
+    expect(finalState.legs[1].coordinates.length).toBe(60)
+  })
 })

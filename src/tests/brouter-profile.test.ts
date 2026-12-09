@@ -424,4 +424,56 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
 
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
+
+  it('falls back to compiled nativeProfile when custom .brf times out on a >80km span', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'roadplan-timeout-fb-'))
+    const svc = new BRouterService(tmpDir, profilesDir)
+
+    const seenProfiles: string[] = []
+    vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url) => {
+      if (url.includes('/brouter/profile/')) {
+        return new Response(JSON.stringify({ profileid: 'custom_rp_slow' }), { status: 200 })
+      }
+      const match = url.match(/profile=([^&]+)/)
+      const prof = match?.[1] ?? ''
+      seenProfiles.push(prof)
+      if (prof.startsWith('custom_')) {
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+      }
+      return new Response(
+        JSON.stringify({
+          type: 'FeatureCollection',
+          features: [
+            {
+              type: 'Feature',
+              properties: {},
+              geometry: {
+                type: 'LineString',
+                coordinates: [
+                  [121.46006, 31.14098, 5],
+                  [120.6, 30.65, 18],
+                  [119.84672, 30.15671, 22]
+                ]
+              }
+            }
+          ]
+        }),
+        { status: 200 }
+      )
+    })
+
+    const res = await svc.route(
+      [
+        [121.46006, 31.14098],
+        [119.84672, 30.15671]
+      ],
+      'cycle-main'
+    )
+
+    expect(seenProfiles).toEqual(['custom_rp_slow', 'fastbike-lowtraffic'])
+    expect(res.source).toBe('online-brouter')
+    expect(res.coordinates.length).toBe(3)
+
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
 })

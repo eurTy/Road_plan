@@ -477,7 +477,11 @@ export const MapCanvas: React.FC = () => {
       }
       const st = useAppStore.getState()
       if (st.mode !== 'planner' || st.legs.length === 0) return
-      if (!map.getLayer('planner-route-line') && !map.getLayer('planner-route-fallback-line')) return
+      if (
+        !map.getLayer('planner-route-line') &&
+        !map.getLayer('planner-route-fallback-line') &&
+        !map.getLayer('planner-route-pending-line')
+      ) return
       const box: [maplibregl.PointLike, maplibregl.PointLike] = [
         [e.point.x - 8, e.point.y - 8],
         [e.point.x + 8, e.point.y + 8]
@@ -486,6 +490,7 @@ export const MapCanvas: React.FC = () => {
         layers: [
           'planner-risks-line',
           'planner-route-line',
+          'planner-route-pending-line',
           'planner-route-fallback-line',
           'planner-route-casing'
         ].filter((id) => Boolean(map.getLayer(id)))
@@ -533,6 +538,7 @@ export const MapCanvas: React.FC = () => {
         'draft-segments-line',
         'planner-risks-line',
         'planner-route-line',
+        'planner-route-pending-line',
         'planner-route-fallback-line'
       ].filter((id) => Boolean(map.getLayer(id)))
       if (checkLayers.length === 0) {
@@ -546,6 +552,7 @@ export const MapCanvas: React.FC = () => {
         hits.some(
           (h) =>
             h.layer.id === 'planner-route-line' ||
+            h.layer.id === 'planner-route-pending-line' ||
             h.layer.id === 'planner-route-fallback-line' ||
             h.layer.id === 'planner-risks-line'
         )
@@ -612,7 +619,11 @@ export const MapCanvas: React.FC = () => {
         return
       }
 
-      const routeHitLayers = ['planner-route-line', 'planner-route-fallback-line'].filter((id) =>
+      const routeHitLayers = [
+        'planner-route-line',
+        'planner-route-pending-line',
+        'planner-route-fallback-line'
+      ].filter((id) =>
         Boolean(map.getLayer(id))
       )
       if (routeHitLayers.length > 0) {
@@ -1056,7 +1067,8 @@ export const MapCanvas: React.FC = () => {
             legIndex: idx,
             mode: l.mode,
             color: modeColorMap[l.mode],
-            isDirectFallback: Boolean(l.isDirectFallback)
+            isDirectFallback: Boolean(l.isDirectFallback),
+            isPending: Boolean(l.isPending)
           },
           geometry: {
             type: 'LineString',
