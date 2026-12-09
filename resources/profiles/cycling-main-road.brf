@@ -1,13 +1,16 @@
-# RoadPlan Studio - Arterial-First Smooth Main Road Profile (顺畅大路优先 + 国省道/多车道/少红绿灯 + 容忍30%~50%绕路)
+# RoadPlan Studio - Arterial-First Smooth Main Road Profile (顺畅大路优先 + 防长距离逆行 + 过江隧道禁行推断 + 坡度路面耦合)
 # Verified against BRouter lookups.dat (canonical lanes & maxspeed keys only)
 
 ---context:global
 assign validForBikes = true
 assign considerTurnRestrictions = false
-assign downhillcost = 30
+assign downhillcost = 35
 assign downhillcutoff = 1.5
 assign uphillcost = 65
 assign uphillcutoff = 1.5
+assign elevationpenaltybuffer = 5
+assign elevationmaxbuffer = 10
+assign elevationbufferreduce = 0.0
 
 ---context:way
 assign is_multi_lane = or lanes=3|4|5|6|7|8 maxspeed=60|70|80|90|100|110|120
@@ -32,6 +35,31 @@ assign is_cycleway =
   or bicycle=designated
   hascycleway
 
+assign has_nonmotor_facility =
+  or is_cycleway
+  or bicycle=yes|designated|permissive
+  or foot=yes|designated
+  sidewalk=yes|both|right|left
+
+assign is_motor_tunnel =
+  and tunnel=yes
+  and ( not has_nonmotor_facility )
+  ( or highway=trunk|trunk_link
+    or is_multi_lane
+    and highway=primary|primary_link oneway=yes )
+
+assign is_motor_bridge =
+  and bridge=yes
+  and ( not has_nonmotor_facility )
+  ( or highway=trunk|trunk_link
+    or is_multi_lane
+    and highway=primary|primary_link oneway=yes )
+
+assign is_motor_trunk =
+  and highway=trunk|trunk_link
+  and ( not has_nonmotor_facility )
+  ( or is_multi_lane oneway=yes )
+
 assign badoneway =
   if reversedirection=yes then
     if oneway:bicycle=no then false
@@ -42,17 +70,24 @@ assign badoneway =
 
 assign oneway_extra =
   if not badoneway then 0.0
-  else if or junction=roundabout highway=motorway_link|trunk_link then 10000
-  else if highway=trunk|primary|primary_link then 0.60
-  else 0.30
+  else if or junction=roundabout
+          or highway=motorway_link|trunk|trunk_link|primary_link
+          or is_multi_lane
+          or tunnel=yes bridge=yes then 10000
+  else if highway=primary then 5.5
+  else 3.8
 
-assign classifier_internal = 2
-assign classifier_foot     = 3
-assign classifier_steps    = 4
-assign classifier_ferry    = 5
+assign classifier_internal     = 2
+assign classifier_foot         = 3
+assign classifier_steps        = 4
+assign classifier_ferry        = 5
+assign classifier_motor_tunnel = 7
+assign classifier_motor_bridge = 8
 
 assign initialclassifier =
   if route=ferry then classifier_ferry
+  else if is_motor_tunnel then classifier_motor_tunnel
+  else if is_motor_bridge then classifier_motor_bridge
   else if highway=steps then classifier_steps
   else if highway=footway|path|pedestrian then
     ( if bicycle=yes|designated then 1 else classifier_foot )
@@ -60,9 +95,11 @@ assign initialclassifier =
   else 1
 
 assign initialcost =
-  if equal initialclassifier classifier_ferry then 2000
+  if equal initialclassifier classifier_motor_tunnel then 1800
+  else if equal initialclassifier classifier_motor_bridge then 1400
   else if equal initialclassifier classifier_steps then 1200
-  else if equal initialclassifier classifier_foot then 350
+  else if equal initialclassifier classifier_ferry then 750
+  else if equal initialclassifier classifier_foot then 220
   else if equal initialclassifier classifier_internal then 350
   else 0
 
@@ -71,23 +108,27 @@ assign base_cost =
   else if is_unbuilt then 10000
   else if is_private then 10000
   else if is_motorway then 10000
-  else if route=ferry then 3.5
+  else if and is_motor_tunnel highway=trunk|trunk_link then 10000
+  else if is_motor_tunnel then 6.5
+  else if and is_motor_bridge highway=trunk|trunk_link then 2.65
+  else if is_motor_bridge then 2.20
+  else if route=ferry then 2.2
   else if highway=steps then 9.0
+  else if is_cycleway then 0.95
+  else if is_motor_trunk then 2.10
   else if highway=trunk|trunk_link then
-    ( if is_multi_lane then 1.00 else if or bridge=yes tunnel=yes then 1.18 else 1.02 )
+    ( if or bridge=yes tunnel=yes then 1.35 else 1.15 )
   else if highway=primary|primary_link then
-    ( if is_multi_lane then 1.00 else if or bridge=yes tunnel=yes then 1.18 else 1.03 )
-  else if highway=secondary|secondary_link then
-    ( if is_multi_lane then 1.06 else 1.15 )
-  else if is_cycleway then 1.15
-  else if highway=tertiary|tertiary_link then 1.42
+    ( if or bridge=yes tunnel=yes then 1.18 else 1.02 )
+  else if highway=secondary|secondary_link then 1.08
+  else if highway=tertiary|tertiary_link then 1.40
   else if highway=unclassified|residential then
     ( if lanes=1|1.5 then 2.10 else 1.65 )
   else if highway=living_street then 2.6
   else if highway=service then
     ( if service=parking_aisle|driveway|alley then 3.6 else 2.8 )
   else if highway=footway|path|pedestrian then
-    ( if bicycle=yes|designated then 1.5 else 4.2 )
+    ( if bicycle=yes|designated then 1.45 else 4.2 )
   else if highway=track|road then
     ( if surface=paved|asphalt|concrete then 1.7 else 3.5 )
   else 10000
@@ -96,6 +137,20 @@ assign costfactor =
   if equal base_cost 10000 then 10000
   else if equal oneway_extra 10000 then 10000
   else min 9999 ( add base_cost oneway_extra )
+
+assign is_unpaved_way =
+  or highway=track
+  and ( not surface= ) not surface=paved|asphalt|concrete
+
+assign uphillcostfactor =
+  if equal costfactor 10000 then 10000
+  else if is_unpaved_way then min 9999 ( multiply costfactor 1.65 )
+  else 0.0
+
+assign downhillcostfactor =
+  if equal costfactor 10000 then 10000
+  else if is_unpaved_way then min 9999 ( multiply costfactor 1.45 )
+  else 0.0
 
 ---context:node
 assign is_blocked_node = or access=private|no bicycle=private|no

@@ -1,3 +1,7 @@
+/**
+ * @file src/shared/opacity.ts
+ * @description 足迹分级透明度、图层配色常量、路点提示分类元数据与底图注册表（`BASEMAPS`）。
+ */
 import type { BasemapConfig, BasemapId, CuePoint, SegmentKind } from './types'
 
 /**

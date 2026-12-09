@@ -485,4 +485,43 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     expect(wd.source).toBe('direct')
     expect(wd.warning).toMatch(/熔断/)
   })
+
+  it('keeps legs.length === waypoints.length - 1 after addFreehandLeg so subsequent addWaypoint routes cleanly', async () => {
+    await useAppStore.getState().addWaypoint(118.10, 24.55, 'WP0')
+    await useAppStore.getState().addWaypoint(118.08, 24.48, 'WP1')
+    await useAppStore.getState().addWaypoint(118.07, 24.45, 'WP2')
+
+    // 1. Freehand leg starting near last waypoint (within 300m) -> merges seamlessly, no duplicate waypoint
+    useAppStore.getState().addFreehandLeg([
+      [118.0705, 24.4495],
+      [118.065, 24.425],
+      [118.062, 24.405]
+    ])
+    let st = useAppStore.getState()
+    expect(st.waypoints.length).toBe(4)
+    expect(st.legs.length).toBe(3)
+    expect(st.legs[2].mode).toBe('freehand')
+
+    // 2. Subsequent normal waypoint MUST resolve to routed geometry (NOT stuck as 2-point straight line)
+    await useAppStore.getState().addWaypoint(117.855, 24.055, 'Chihu')
+    st = useAppStore.getState()
+    expect(st.waypoints.length).toBe(5)
+    expect(st.legs.length).toBe(4)
+    expect(st.legs[3].coordinates.length).toBeGreaterThan(50)
+
+    // 3. Detached freehand leg (>300m gap) also maintains invariant and keeps subsequent routing intact
+    useAppStore.getState().addFreehandLeg([
+      [117.80, 24.00],
+      [117.78, 23.98]
+    ])
+    st = useAppStore.getState()
+    expect(st.waypoints.length).toBe(7)
+    expect(st.legs.length).toBe(6)
+
+    await useAppStore.getState().addWaypoint(117.75, 23.95, 'Final')
+    st = useAppStore.getState()
+    expect(st.waypoints.length).toBe(8)
+    expect(st.legs.length).toBe(7)
+    expect(st.legs[6].coordinates.length).toBeGreaterThan(50)
+  })
 })

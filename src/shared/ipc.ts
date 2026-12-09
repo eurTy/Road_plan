@@ -1,14 +1,22 @@
+/**
+ * @file src/shared/ipc.ts
+ * @description 主进程与渲染进程通信的 IPC 通道常量表（`IPC`）与 `window.roadplan` 接口契约（`RoadPlanAPI`）。
+ */
 import type {
   AuditReportSummary,
   BRouterStatus,
+  ClimbPreference,
   Coord,
   FootprintSegment,
   ImportReport,
+  NogoPoint,
   ParsedTrack,
   PrivacyZone,
   ProjectStatePayload,
   RoadCandidate,
+  RouteComputeOptions,
   RoutePlan,
+  RouteRiskSegment,
   RoutingMode,
   SearchPlaceOptions,
   SearchPlaceResult,
@@ -95,7 +103,7 @@ export interface RoadPlanAPI {
   computeRoute: (
     waypoints: [number, number][],
     mode: RoutingMode,
-    requestKey?: string
+    requestKeyOrOpts?: string | RouteComputeOptions
   ) => Promise<{
     coordinates: Coord[]
     distanceM: number
@@ -105,10 +113,12 @@ export interface RoadPlanAPI {
     aborted?: boolean
     needsManualVerify?: boolean
     warning?: string
+    risks?: RouteRiskSegment[]
   }>
   cancelRoute: (requestKey?: string) => Promise<void>
   previewRoute: (
-    legs: { waypoints: [number, number][]; mode: RoutingMode }[]
+    legs: { waypoints: [number, number][]; mode: RoutingMode }[],
+    options?: { climbPreference?: ClimbPreference; nogos?: NogoPoint[] }
   ) => Promise<{
     aborted: boolean
     coordinatesList: Coord[][]

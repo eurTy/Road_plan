@@ -1,3 +1,10 @@
+/**
+ * @file src/shared/map-style.ts
+ * @description MapLibre GL 多底图样式组装与中英地名规则引擎。
+ * 支持 6 种底图（OpenFreeMap Liberty/Bright/Positron、Esri 卫星混合、高德路网、自定义 XYZ），
+ * 负责注入 `maplibre-contour` DEM 等高线与山体阴影图层，并重写符号图层保证：
+ * 境内优先中文，境外显示中文或英文/拉丁名（屏蔽非拉丁当地小语种）。
+ */
 import type * as maplibregl from 'maplibre-gl'
 import { LAYER_COLORS } from './opacity'
 import brightRaw from './styles/bright.json'
@@ -170,7 +177,9 @@ function buildWorkbenchSources(): Record<string, maplibregl.SourceSpecification>
     'hold-segments': { type: 'geojson', data: EMPTY_FC },
     'draft-segments': { type: 'geojson', data: EMPTY_FC },
     'road-candidates': { type: 'geojson', data: EMPTY_FC },
+    'planner-nogos': { type: 'geojson', data: EMPTY_FC },
     'planner-route': { type: 'geojson', data: EMPTY_FC },
+    'planner-risks': { type: 'geojson', data: EMPTY_FC },
     'planner-preview': { type: 'geojson', data: EMPTY_FC }
   }
 }
@@ -400,6 +409,18 @@ function buildWorkbenchOverlayLayers(): maplibregl.LayerSpecification[] {
       paint: { 'line-color': ['get', 'color'], 'line-width': 4, 'line-opacity': 0.8 }
     },
     {
+      id: 'planner-nogos-fill',
+      type: 'fill',
+      source: 'planner-nogos',
+      paint: { 'fill-color': '#ef4444', 'fill-opacity': 0.22 }
+    },
+    {
+      id: 'planner-nogos-line',
+      type: 'line',
+      source: 'planner-nogos',
+      paint: { 'line-color': '#dc2626', 'line-width': 2, 'line-dasharray': [2, 2], 'line-opacity': 0.9 }
+    },
+    {
       id: 'planner-route-casing',
       type: 'line',
       source: 'planner-route',
@@ -412,6 +433,26 @@ function buildWorkbenchOverlayLayers(): maplibregl.LayerSpecification[] {
       source: 'planner-route',
       layout: { 'line-cap': 'round', 'line-join': 'round' },
       paint: { 'line-color': ['get', 'color'], 'line-width': 5, 'line-opacity': 0.95 }
+    },
+    {
+      id: 'planner-risks-line',
+      type: 'line',
+      source: 'planner-risks',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': [
+          'match',
+          ['get', 'kind'],
+          'contraflow',
+          '#ef4444',
+          'steep',
+          '#d946ef',
+          '#f59e0b'
+        ],
+        'line-width': 5.5,
+        'line-dasharray': [1.8, 1.4],
+        'line-opacity': 0.96
+      }
     },
     // Strava-style translucent live drag preview (solid translucent road-snapped lines)
     {
@@ -483,6 +524,9 @@ function insertLayersBeforeFirstSymbol(
   ]
 }
 
+/**
+ * 根据选中的 `initialBasemapId` 构建完整的 MapLibre GL StyleSpecification（含底图、热力图、等高线及工作台业务图层）。
+ */
 export function buildStyleForBasemap(opts: UnifiedStyleOptions): maplibregl.StyleSpecification {
   const {
     initialBasemapId,

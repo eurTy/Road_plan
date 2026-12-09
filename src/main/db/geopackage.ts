@@ -1,3 +1,11 @@
+/**
+ * @file src/main/db/geopackage.ts
+ * @description 基于 `sql.js` (WASM SQLite) 与 `wkx` 的 OGC GeoPackage (.gpkg) 持久化引擎。
+ * 核心职责：
+ * - 严格按 OGC GeoPackage Binary 规范编解码 EPSG:4326 LineString 几何 BLOB
+ * - 维护串行化临时文件 + 原子重命名写盘队列，防止并发保存损坏主档
+ * - 统一管理草线采纳、挂起（hold）、撤回防复活锁（withdrawn geom_hash）、手动改线与快照回滚
+ */
 import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'

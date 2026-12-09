@@ -1,9 +1,20 @@
+/**
+ * @file src/renderer/src/store/useAppStore.ts
+ * @description Zustand 全局工作台状态管理中心。
+ * 核心管理：
+ * - 路书规划态：途经点（waypoints）、分段（legs）算路结果缓存（LRU 500 条）、并发中止与版本竞态防护、
+ *   拖拽/改道实时预览、原位切分、两段合并、多步撤销/重做栈（undo/redo）、爬坡偏好与避让点（nogoPoints）
+ * - 足迹台账态：GeoPackage 项目快照、待核草线/挂起/采纳/撤回工作流、导入轨迹与过路检索候选
+ * - 视图配置态：底图切换、图层显隐、热力图 URL、高程抽屉悬停联动及检索历史持久化
+ */
 import { create } from 'zustand'
 import {
   computeDistanceAlongRouteMeters,
   computeElevationStats,
   computeGeodesicLengthMeters,
-  fastHaversineMeters
+  detectSteepGradeRisks,
+  fastHaversineMeters,
+  resolveRiskDistanceSpan
 } from '@shared/geo'
 import type { RoadPlanAPI } from '@shared/ipc'
 import { BASEMAPS } from '@shared/opacity'
@@ -12,15 +23,20 @@ import type {
   AuditReportSummary,
   BasemapId,
   BRouterStatus,
+  ClimbPreference,
   Coord,
   CuePoint,
+  FocusedRiskHighlight,
   FootprintSegment,
+  NogoPoint,
   ParsedTrack,
   PrivacyZone,
   ProjectStatePayload,
   RoadCandidate,
+  RouteComputeOptions,
   RouteLeg,
   RoutePlan,
+  RouteRiskSegment,
   RouteWaypoint,
   RoutingMode,
   SearchHistoryItem,
@@ -72,6 +88,43 @@ function loadHeatmapTileUrl(): string {
   }
 }
 
+function loadClimbPreference(): ClimbPreference {
+  try {
+    const raw = getStorage()?.getItem('roadplan_climb_pref')
+    if (raw === 'flat' || raw === 'balanced' || raw === 'climber') return raw
+  } catch {
+    // ignore
+  }
+  return 'balanced'
+}
+
+function saveClimbPreference(pref: ClimbPreference): void {
+  try {
+    getStorage()?.setItem('roadplan_climb_pref', pref)
+  } catch {
+    // ignore
+  }
+}
+
+function loadNogoPoints(): NogoPoint[] {
+  try {
+    const raw = getStorage()?.getItem('roadplan_nogo_points')
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+function saveNogoPoints(items: NogoPoint[]): void {
+  try {
+    getStorage()?.setItem('roadplan_nogo_points', JSON.stringify(items))
+  } catch {
+    // ignore
+  }
+}
+
 interface ToastItem {
   id: string
   message: string
@@ -110,6 +163,8 @@ interface AppState {
   // Planner state
   routeName: string
   defaultRoutingMode: RoutingMode
+  climbPreference: ClimbPreference
+  nogoPoints: NogoPoint[]
   waypoints: RouteWaypoint[]
   legs: RouteLeg[]
   cuePoints: CuePoint[]
@@ -117,6 +172,7 @@ interface AppState {
   undoStack: PlannerSnapshot[]
   redoStack: PlannerSnapshot[]
   hoverCoord: [number, number] | null
+  focusedRisk: FocusedRiskHighlight | null
 
   // Search state
   searchResults: SearchPlaceResult[]
@@ -146,6 +202,9 @@ interface AppState {
   setSelectedSegmentId: (id: string | null) => void
   setRoadCandidates: (cands: RoadCandidate[]) => void
   setHoverCoord: (coord: [number, number] | null) => void
+  focusRiskSegment: (legIndex: number, risk: RouteRiskSegment) => void
+  clearFocusedRisk: () => void
+  dismissLegRisk: (legIndex: number, risk: RouteRiskSegment) => void
   setBRouterStatus: (status: BRouterStatus) => void
   setLastAuditReport: (report: AuditReportSummary | null) => void
   setDrawingPrivacyPolygon: (v: boolean) => void
@@ -166,6 +225,10 @@ interface AppState {
   // Planner Actions
   setRouteName: (name: string) => void
   setDefaultRoutingMode: (mode: RoutingMode) => void
+  setClimbPreference: (pref: ClimbPreference) => Promise<void>
+  addNogoPoint: (lon: number, lat: number, label?: string, radiusM?: number) => Promise<void>
+  removeNogoPoint: (id: string) => Promise<void>
+  clearNogoPoints: () => Promise<void>
   addWaypoint: (lon: number, lat: number, label?: string) => Promise<void>
   moveWaypoint: (
     index: number,
@@ -205,6 +268,20 @@ const LEG_CACHE_MAX = 500
 const legCache = new Map<string, RouteLeg>()
 const activeLegComputes = new Set<string>()
 let legSeqCounter = 0
+let riskFocusSeqCounter = 0
+let currentClimbPreference: ClimbPreference = loadClimbPreference()
+let currentNogoPoints: NogoPoint[] = loadNogoPoints()
+
+function buildComputeRouteArg(requestKey?: string): string | RouteComputeOptions | undefined {
+  if (currentClimbPreference === 'balanced' && currentNogoPoints.length === 0) {
+    return requestKey
+  }
+  return {
+    requestKey,
+    climbPreference: currentClimbPreference,
+    nogos: currentNogoPoints.length > 0 ? currentNogoPoints : undefined
+  }
+}
 
 function nextLegId(prefix = 'leg'): string {
   legSeqCounter += 1
@@ -215,6 +292,13 @@ export function clearLegCacheForTests(): void {
   legCache.clear()
   activeLegComputes.clear()
   legSeqCounter = 0
+  currentClimbPreference = 'balanced'
+  currentNogoPoints = []
+  try {
+    useAppStore?.setState({ climbPreference: 'balanced', nogoPoints: [], focusedRisk: null })
+  } catch {
+    // store not yet initialized
+  }
 }
 
 function findClosestCoordIndex(coords: Coord[], target: [number, number]): number {
@@ -230,6 +314,9 @@ function findClosestCoordIndex(coords: Coord[], target: [number, number]): numbe
   return bestIdx
 }
 
+/**
+ * 同步更新所有码表路点提示（CuePoint）在整条路线上的累计里程并按里程升序排列。
+ */
 function syncCueDistances(cuePoints: CuePoint[], legs: RouteLeg[]): CuePoint[] {
   if (cuePoints.length === 0 || legs.length === 0) return cuePoints
   return cuePoints
@@ -285,7 +372,13 @@ function buildLegCacheKey(
     viaCoords && viaCoords.length > 0
       ? viaCoords.map((v) => `${v[0].toFixed(5)},${v[1].toFixed(5)}`).join(';')
       : ''
-  return `${from.lon.toFixed(6)},${from.lat.toFixed(6)}->${to.lon.toFixed(6)},${to.lat.toFixed(6)}|${mode}|${viaStr}`
+  const nogoStr =
+    currentNogoPoints.length > 0
+      ? currentNogoPoints
+          .map((n) => `${n.lon.toFixed(4)},${n.lat.toFixed(4)},${Math.round(n.radiusM)}`)
+          .join(';')
+      : ''
+  return `${from.lon.toFixed(6)},${from.lat.toFixed(6)}->${to.lon.toFixed(6)},${to.lat.toFixed(6)}|${mode}|${currentClimbPreference}|${viaStr}|${nogoStr}`
 }
 
 function cloneCoords(coords: Coord[]): Coord[] {
@@ -386,7 +479,11 @@ async function computeLeg(
           [to.lon, to.lat]
         ]
 
-  const res = await getRoadPlanApi().computeRoute(routePts, mode, requestKey)
+  const res = await getRoadPlanApi().computeRoute(
+    routePts,
+    mode,
+    buildComputeRouteArg(requestKey)
+  )
   if (res.aborted) {
     return {
       ...buildPendingLeg(preserveId ?? nextLegId(`leg_${from.id}_${to.id}`), from, to, fromIndex, toIndex, mode, viaCoords),
@@ -407,7 +504,8 @@ async function computeLeg(
     ascentM: res.ascentM,
     descentM: res.descentM,
     needsManualVerify: res.needsManualVerify,
-    warning: res.warning
+    warning: res.warning,
+    risks: res.risks
   }
   if (res.source !== 'direct' || mode === 'ferry' || mode === 'freehand') {
     setCachedLeg(from, to, mode, leg, viaCoords)
@@ -427,6 +525,7 @@ function buildLegFromPrecomputedCoords(
 ): RouteLeg {
   const distanceM = Math.round(computeGeodesicLengthMeters(coordinates))
   const ele = computeElevationStats(coordinates)
+  const steepRisks = detectSteepGradeRisks(coordinates)
   const leg: RouteLeg = {
     id: preserveId ?? nextLegId(`leg_${from.id}_${to.id}`),
     fromIndex,
@@ -439,7 +538,8 @@ function buildLegFromPrecomputedCoords(
     coordinates,
     distanceM,
     ascentM: ele.ascentM,
-    descentM: ele.descentM
+    descentM: ele.descentM,
+    risks: steepRisks.length > 0 ? steepRisks : undefined
   }
   setCachedLeg(from, to, mode, leg, viaCoords)
   return leg
@@ -466,7 +566,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   roadCandidates: [],
 
   routeName: '新建骑行路书',
-  defaultRoutingMode: 'cycle-frontage',
+  defaultRoutingMode: 'cycle-main',
+  climbPreference: currentClimbPreference,
+  nogoPoints: currentNogoPoints,
   waypoints: [],
   legs: [],
   cuePoints: [],
@@ -474,6 +576,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   undoStack: [],
   redoStack: [],
   hoverCoord: null,
+  focusedRisk: null,
 
   searchResults: [],
   selectedSearchId: null,
@@ -512,6 +615,69 @@ export const useAppStore = create<AppState>((set, get) => ({
   setSelectedSegmentId: (selectedSegmentId) => set({ selectedSegmentId }),
   setRoadCandidates: (roadCandidates) => set({ roadCandidates }),
   setHoverCoord: (hoverCoord) => set({ hoverCoord }),
+  focusRiskSegment: (legIndex, risk) => {
+    const s = get()
+    const span = resolveRiskDistanceSpan(s.legs, legIndex, risk)
+    riskFocusSeqCounter += 1
+    set({
+      showElevationDrawer: true,
+      focusedRisk: {
+        focusSeq: riskFocusSeqCounter,
+        legIndex,
+        kind: risk.kind,
+        label: risk.label,
+        startDistM: span.startDistM,
+        endDistM: span.endDistM,
+        midLon: span.midLon,
+        midLat: span.midLat,
+        maxGradePct: risk.maxGradePct
+      }
+    })
+  },
+  clearFocusedRisk: () => set({ focusedRisk: null }),
+  dismissLegRisk: (legIndex, risk) => {
+    set((curr) => {
+      const target = curr.legs[legIndex]
+      if (!target) return curr
+      const baseRisks =
+        target.risks !== undefined ? target.risks : detectSteepGradeRisks(target.coordinates)
+      const targetStart = risk.coordinates[0]
+      let removedOnce = false
+      const nextRisks = baseRisks.filter((r) => {
+        if (removedOnce) return true
+        const rStart = r.coordinates[0]
+        const same =
+          r.kind === risk.kind &&
+          r.label === risk.label &&
+          r.distanceM === risk.distanceM &&
+          (!targetStart ||
+            !rStart ||
+            (Math.abs(rStart[0] - targetStart[0]) < 1e-6 &&
+              Math.abs(rStart[1] - targetStart[1]) < 1e-6))
+        if (same) {
+          removedOnce = true
+          return false
+        }
+        return true
+      })
+      const nextLegs = [...curr.legs]
+      nextLegs[legIndex] = {
+        ...target,
+        risks: nextRisks,
+        needsManualVerify:
+          nextRisks.some((r) => r.kind === 'tunnel' || r.kind === 'bridge') || undefined
+      }
+      const focusedMatches =
+        curr.focusedRisk &&
+        curr.focusedRisk.legIndex === legIndex &&
+        curr.focusedRisk.kind === risk.kind &&
+        curr.focusedRisk.label === risk.label
+      return {
+        legs: nextLegs,
+        focusedRisk: focusedMatches ? null : curr.focusedRisk
+      }
+    })
+  },
   setBRouterStatus: (brouterStatus) => set({ brouterStatus }),
   setLastAuditReport: (lastAuditReport) => set({ lastAuditReport }),
   setDrawingPrivacyPolygon: (isDrawingPrivacyPolygon) => set({ isDrawingPrivacyPolygon }),
@@ -519,7 +685,11 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   pushToast: (message, type = 'info') => {
     const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
-    set((s) => ({ toasts: [...s.toasts, { id, message, type }] }))
+    set((s) => {
+      // Deduplicate identical active toast messages and keep at most 4 visible toasts
+      const filtered = s.toasts.filter((t) => t.message !== message)
+      return { toasts: [...filtered.slice(-3), { id, message, type }] }
+    })
     setTimeout(() => {
       set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }))
     }, 4500)
@@ -568,6 +738,240 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setRouteName: (routeName) => set({ routeName }),
   setDefaultRoutingMode: (defaultRoutingMode) => set({ defaultRoutingMode }),
+
+  setClimbPreference: async (pref) => {
+    const s = get()
+    if (s.climbPreference === pref) return
+    currentClimbPreference = pref
+    saveClimbPreference(pref)
+    legCache.clear()
+    set({ climbPreference: pref })
+
+    if (s.waypoints.length < 2 || s.legs.length === 0) return
+    const jobs: Array<Promise<void>> = []
+    for (let i = 0; i < s.legs.length; i++) {
+      const leg = s.legs[i]
+      if (leg.mode !== 'cycle-frontage' && leg.mode !== 'cycle-main') continue
+      if (leg.lockedGeometry && leg.viaCoords && leg.viaCoords.length > 4) continue
+      const fromWp = s.waypoints[i]
+      const toWp = s.waypoints[i + 1]
+      if (!fromWp || !toWp) continue
+      const legId = leg.id
+      activeLegComputes.add(legId)
+      set({ isRouting: true })
+      jobs.push(
+        (async () => {
+          try {
+            const resolved = await computeLeg(
+              fromWp,
+              toWp,
+              i,
+              i + 1,
+              leg.mode,
+              leg.viaCoords,
+              legId,
+              `leg:${fromWp.id}->${toWp.id}`
+            )
+            if (resolved.aborted || !activeLegComputes.has(legId)) return
+            if (resolved.warning) get().pushToast(resolved.warning, 'warning')
+            set((curr) => {
+              const li = curr.legs.findIndex((l) => l.id === legId)
+              if (li === -1) return curr
+              const updated = [...curr.legs]
+              updated[li] = { ...resolved, fromIndex: li, toIndex: li + 1 }
+              return { legs: updated, cuePoints: syncCueDistances(curr.cuePoints, updated) }
+            })
+          } catch (err) {
+            get().pushToast(`切换地形偏好重算失败: ${(err as Error).message}`, 'error')
+          } finally {
+            activeLegComputes.delete(legId)
+            set({ isRouting: activeLegComputes.size > 0 })
+          }
+        })()
+      )
+    }
+    await Promise.all(jobs)
+  },
+
+  addNogoPoint: async (lon, lat, label = '禁行绕开', radiusM = 120) => {
+    const s = get()
+    const item: NogoPoint = {
+      id: `nogo_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      lon,
+      lat,
+      radiusM,
+      label
+    }
+    const nextNogos = [...s.nogoPoints, item]
+    currentNogoPoints = nextNogos
+    saveNogoPoints(nextNogos)
+    legCache.clear()
+    set({ nogoPoints: nextNogos })
+    get().pushToast(`已标记禁行绕开区 (${radiusM}m)，正在自动绕行算路`, 'info')
+
+    if (s.waypoints.length < 2 || s.legs.length === 0) return
+    const detectRadiusM = Math.max(360, radiusM * 3)
+    const jobs: Array<Promise<void>> = []
+    for (let i = 0; i < s.legs.length; i++) {
+      const leg = s.legs[i]
+      if (leg.mode !== 'cycle-frontage' && leg.mode !== 'cycle-main') continue
+      const near = leg.coordinates.some((c) => fastHaversineMeters(c[0], c[1], lon, lat) <= detectRadiusM)
+      if (!near) continue
+      const fromWp = s.waypoints[i]
+      const toWp = s.waypoints[i + 1]
+      if (!fromWp || !toWp) continue
+      const legId = leg.id
+      const filteredVia = leg.viaCoords?.filter(
+        (v) => fastHaversineMeters(v[0], v[1], lon, lat) > radiusM * 1.25
+      )
+      activeLegComputes.add(legId)
+      set({ isRouting: true })
+      jobs.push(
+        (async () => {
+          try {
+            const resolved = await computeLeg(
+              fromWp,
+              toWp,
+              i,
+              i + 1,
+              leg.mode,
+              filteredVia,
+              legId,
+              `leg:${fromWp.id}->${toWp.id}`
+            )
+            if (resolved.aborted || !activeLegComputes.has(legId)) return
+            if (resolved.warning) get().pushToast(resolved.warning, 'warning')
+            set((curr) => {
+              const li = curr.legs.findIndex((l) => l.id === legId)
+              if (li === -1) return curr
+              const updated = [...curr.legs]
+              updated[li] = { ...resolved, fromIndex: li, toIndex: li + 1 }
+              return { legs: updated, cuePoints: syncCueDistances(curr.cuePoints, updated) }
+            })
+          } catch (err) {
+            get().pushToast(`禁行绕行重算失败: ${(err as Error).message}`, 'error')
+          } finally {
+            activeLegComputes.delete(legId)
+            set({ isRouting: activeLegComputes.size > 0 })
+          }
+        })()
+      )
+    }
+    await Promise.all(jobs)
+  },
+
+  removeNogoPoint: async (id) => {
+    const s = get()
+    const target = s.nogoPoints.find((n) => n.id === id)
+    if (!target) return
+    const nextNogos = s.nogoPoints.filter((n) => n.id !== id)
+    currentNogoPoints = nextNogos
+    saveNogoPoints(nextNogos)
+    legCache.clear()
+    set({ nogoPoints: nextNogos })
+
+    if (s.waypoints.length < 2 || s.legs.length === 0) return
+    const detectRadiusM = Math.max(2500, target.radiusM * 12)
+    const jobs: Array<Promise<void>> = []
+    for (let i = 0; i < s.legs.length; i++) {
+      const leg = s.legs[i]
+      if (leg.mode !== 'cycle-frontage' && leg.mode !== 'cycle-main') continue
+      if (leg.lockedGeometry && leg.viaCoords && leg.viaCoords.length > 4) continue
+      const near = leg.coordinates.some(
+        (c) => fastHaversineMeters(c[0], c[1], target.lon, target.lat) <= detectRadiusM
+      )
+      if (!near) continue
+      const fromWp = s.waypoints[i]
+      const toWp = s.waypoints[i + 1]
+      if (!fromWp || !toWp) continue
+      const legId = leg.id
+      activeLegComputes.add(legId)
+      set({ isRouting: true })
+      jobs.push(
+        (async () => {
+          try {
+            const resolved = await computeLeg(
+              fromWp,
+              toWp,
+              i,
+              i + 1,
+              leg.mode,
+              leg.viaCoords,
+              legId,
+              `leg:${fromWp.id}->${toWp.id}`
+            )
+            if (resolved.aborted || !activeLegComputes.has(legId)) return
+            set((curr) => {
+              const li = curr.legs.findIndex((l) => l.id === legId)
+              if (li === -1) return curr
+              const updated = [...curr.legs]
+              updated[li] = { ...resolved, fromIndex: li, toIndex: li + 1 }
+              return { legs: updated, cuePoints: syncCueDistances(curr.cuePoints, updated) }
+            })
+          } catch {
+            // ignore
+          } finally {
+            activeLegComputes.delete(legId)
+            set({ isRouting: activeLegComputes.size > 0 })
+          }
+        })()
+      )
+    }
+    await Promise.all(jobs)
+  },
+
+  clearNogoPoints: async () => {
+    const s = get()
+    if (s.nogoPoints.length === 0) return
+    currentNogoPoints = []
+    saveNogoPoints([])
+    legCache.clear()
+    set({ nogoPoints: [] })
+
+    if (s.waypoints.length < 2 || s.legs.length === 0) return
+    const jobs: Array<Promise<void>> = []
+    for (let i = 0; i < s.legs.length; i++) {
+      const leg = s.legs[i]
+      if (leg.mode !== 'cycle-frontage' && leg.mode !== 'cycle-main') continue
+      if (leg.lockedGeometry && leg.viaCoords && leg.viaCoords.length > 4) continue
+      const fromWp = s.waypoints[i]
+      const toWp = s.waypoints[i + 1]
+      if (!fromWp || !toWp) continue
+      const legId = leg.id
+      activeLegComputes.add(legId)
+      set({ isRouting: true })
+      jobs.push(
+        (async () => {
+          try {
+            const resolved = await computeLeg(
+              fromWp,
+              toWp,
+              i,
+              i + 1,
+              leg.mode,
+              leg.viaCoords,
+              legId,
+              `leg:${fromWp.id}->${toWp.id}`
+            )
+            if (resolved.aborted || !activeLegComputes.has(legId)) return
+            set((curr) => {
+              const li = curr.legs.findIndex((l) => l.id === legId)
+              if (li === -1) return curr
+              const updated = [...curr.legs]
+              updated[li] = { ...resolved, fromIndex: li, toIndex: li + 1 }
+              return { legs: updated, cuePoints: syncCueDistances(curr.cuePoints, updated) }
+            })
+          } catch {
+            // ignore
+          } finally {
+            activeLegComputes.delete(legId)
+            set({ isRouting: activeLegComputes.size > 0 })
+          }
+        })()
+      )
+    }
+    await Promise.all(jobs)
+  },
 
   addWaypoint: async (lon, lat, label) => {
     const s = get()
@@ -631,9 +1035,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (resolved.aborted || !activeLegComputes.has(legId)) return
       if (resolved.warning) get().pushToast(resolved.warning, 'warning')
       set((curr) => {
-        const idx = curr.legs.findIndex(
-          (l) => l.id === legId && l.fromWaypointId === fromWp.id && l.toWaypointId === wp.id
-        )
+        const idx = curr.legs.findIndex((l) => l.id === legId)
         if (idx === -1) return curr
         const nextLegs = [...curr.legs]
         nextLegs[idx] = { ...resolved, fromIndex: idx, toIndex: idx + 1 }
@@ -772,7 +1174,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               const tailRes = await getRoadPlanApi().computeRoute(
                 [lastVia, [toWp.lon, toWp.lat]],
                 mode,
-                prevSlotKey
+                buildComputeRouteArg(prevSlotKey)
               )
               if (tailRes.aborted || !activeLegComputes.has(prevLegId)) return
               if (tailRes.warning) get().pushToast(tailRes.warning, 'warning')
@@ -836,7 +1238,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               const headRes = await getRoadPlanApi().computeRoute(
                 [[fromWp.lon, fromWp.lat], firstVia],
                 mode,
-                nextSlotKey
+                buildComputeRouteArg(nextSlotKey)
               )
               if (headRes.aborted || !activeLegComputes.has(nextLegIdStr)) return
               if (headRes.warning) get().pushToast(headRes.warning, 'warning')
@@ -1301,6 +1703,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       waypoints: nextWps,
       legs: reindexLegs([...beforeLegs, placeholderLeg, ...afterLegs], nextWps),
       pendingInsertLegIndex: null,
+      focusedRisk: null,
       undoStack: [...s.undoStack.slice(-24), snap],
       redoStack: [],
       isRouting: activeLegComputes.size > 0
@@ -1340,6 +1743,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     activeLegComputes.add(targetLegId)
     set((curr) => ({
       legs: curr.legs.map((l, i) => (i === legIndex ? { ...l, id: targetLegId, mode } : l)),
+      focusedRisk: null,
       isRouting: activeLegComputes.size > 0
     }))
 
@@ -1406,6 +1810,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     const ele = computeElevationStats(mergedCoords)
     const fromWp = s.waypoints[startLegIndex]
     const toWp = s.waypoints[endLegIndex + 1]
+    const mergedRisks = slice.flatMap((l) => l.risks ?? [])
+    const mergedNeedsVerify = slice.some((l) => l.needsManualVerify)
     const mergedLeg: RouteLeg = {
       id: nextLegId('leg_merged'),
       fromIndex: startLegIndex,
@@ -1418,7 +1824,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       coordinates: mergedCoords,
       distanceM,
       ascentM: ele.ascentM,
-      descentM: ele.descentM
+      descentM: ele.descentM,
+      needsManualVerify: mergedNeedsVerify || undefined,
+      risks: mergedRisks.length > 0 ? mergedRisks : undefined
     }
 
     const nextWps = [...s.waypoints]
@@ -1433,6 +1841,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       legs: reindexed,
       cuePoints: syncCueDistances(s.cuePoints, reindexed),
       pendingInsertLegIndex: null,
+      focusedRisk: null,
       undoStack: [...s.undoStack.slice(-24), snap],
       redoStack: []
     })
@@ -1501,6 +1910,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       cuePoints: [],
       undoStack: [...s.undoStack.slice(-24), snap],
       redoStack: [],
+      focusedRisk: null,
       isRouting: false
     })
   },
@@ -1551,25 +1961,99 @@ export const useAppStore = create<AppState>((set, get) => ({
     const snap = createSnapshot(s)
     const start = coords[0]
     const end = coords[coords.length - 1]
-    const wpStart: RouteWaypoint = { id: `wp_${Date.now()}_a`, lon: start[0], lat: start[1] }
-    const wpEnd: RouteWaypoint = { id: `wp_${Date.now()}_b`, lon: end[0], lat: end[1] }
-    const dist = Math.round(computeGeodesicLengthMeters(coords))
-    const ele = computeElevationStats(coords)
-    const leg: RouteLeg = {
-      id: `leg_free_${Date.now()}`,
-      fromIndex: s.waypoints.length,
-      toIndex: s.waypoints.length + 1,
-      fromWaypointId: wpStart.id,
-      toWaypointId: wpEnd.id,
-      mode: 'freehand',
-      coordinates: coords,
-      distanceM: dist,
-      ascentM: ele.ascentM,
-      descentM: ele.descentM
+    const ts = Date.now()
+    const rand = Math.random().toString(36).slice(2, 6)
+    const wpEnd: RouteWaypoint = { id: `wp_${ts}_${rand}_b`, lon: end[0], lat: end[1] }
+
+    let nextWps: RouteWaypoint[]
+    let nextLegs: RouteLeg[]
+
+    if (s.waypoints.length === 0) {
+      const wpStart: RouteWaypoint = { id: `wp_${ts}_${rand}_a`, lon: start[0], lat: start[1] }
+      const dist = Math.round(computeGeodesicLengthMeters(coords))
+      const ele = computeElevationStats(coords)
+      const drawnLeg: RouteLeg = {
+        id: nextLegId('leg_free'),
+        fromIndex: 0,
+        toIndex: 1,
+        fromWaypointId: wpStart.id,
+        toWaypointId: wpEnd.id,
+        mode: 'freehand',
+        coordinates: coords,
+        distanceM: dist,
+        ascentM: ele.ascentM,
+        descentM: ele.descentM
+      }
+      nextWps = [wpStart, wpEnd]
+      nextLegs = [drawnLeg]
+    } else {
+      const lastWp = s.waypoints[s.waypoints.length - 1]
+      const gapM = fastHaversineMeters(lastWp.lon, lastWp.lat, start[0], start[1])
+
+      if (gapM <= 300) {
+        // Connect seamlessly from existing last waypoint without spawning a duplicate marker
+        const mergedCoords: Coord[] =
+          gapM > 1
+            ? ([[lastWp.lon, lastWp.lat], ...coords] as Coord[])
+            : coords
+        const dist = Math.round(computeGeodesicLengthMeters(mergedCoords))
+        const ele = computeElevationStats(mergedCoords)
+        const drawnLeg: RouteLeg = {
+          id: nextLegId('leg_free'),
+          fromIndex: s.waypoints.length - 1,
+          toIndex: s.waypoints.length,
+          fromWaypointId: lastWp.id,
+          toWaypointId: wpEnd.id,
+          mode: 'freehand',
+          coordinates: mergedCoords,
+          distanceM: dist,
+          ascentM: ele.ascentM,
+          descentM: ele.descentM
+        }
+        nextWps = [...s.waypoints, wpEnd]
+        nextLegs = [...s.legs, drawnLeg]
+      } else {
+        // Preserve legs.length === waypoints.length - 1 by inserting connector + drawn leg
+        const wpStart: RouteWaypoint = { id: `wp_${ts}_${rand}_a`, lon: start[0], lat: start[1] }
+        const connCoords: Coord[] = [
+          [lastWp.lon, lastWp.lat],
+          [wpStart.lon, wpStart.lat]
+        ]
+        const connLeg: RouteLeg = {
+          id: nextLegId('leg_free_conn'),
+          fromIndex: s.waypoints.length - 1,
+          toIndex: s.waypoints.length,
+          fromWaypointId: lastWp.id,
+          toWaypointId: wpStart.id,
+          mode: 'freehand',
+          coordinates: connCoords,
+          distanceM: Math.round(computeGeodesicLengthMeters(connCoords)),
+          ascentM: 0,
+          descentM: 0
+        }
+        const drawnLeg: RouteLeg = {
+          id: nextLegId('leg_free'),
+          fromIndex: s.waypoints.length,
+          toIndex: s.waypoints.length + 1,
+          fromWaypointId: wpStart.id,
+          toWaypointId: wpEnd.id,
+          mode: 'freehand',
+          coordinates: coords,
+          distanceM: Math.round(computeGeodesicLengthMeters(coords)),
+          ascentM: computeElevationStats(coords).ascentM,
+          descentM: computeElevationStats(coords).descentM
+        }
+        nextWps = [...s.waypoints, wpStart, wpEnd]
+        nextLegs = [...s.legs, connLeg, drawnLeg]
+      }
     }
+
+    const reindexed = reindexLegs(nextLegs, nextWps)
     set({
-      waypoints: [...s.waypoints, wpStart, wpEnd],
-      legs: [...s.legs, leg],
+      waypoints: nextWps,
+      legs: reindexed,
+      cuePoints: syncCueDistances(s.cuePoints, reindexed),
+      focusedRisk: null,
       undoStack: [...s.undoStack.slice(-24), snap],
       redoStack: []
     })
@@ -1589,6 +2073,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       routeName: prev.routeName,
       undoStack: s.undoStack.slice(0, -1),
       redoStack: [...s.redoStack, currSnap],
+      focusedRisk: null,
       isRouting: false
     })
   },
@@ -1607,6 +2092,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       routeName: next.routeName,
       redoStack: s.redoStack.slice(0, -1),
       undoStack: [...s.undoStack, currSnap],
+      focusedRisk: null,
       isRouting: false
     })
   },

@@ -1,3 +1,8 @@
+/**
+ * @file src/main/routing/overpass-service.ts
+ * @description OSM Overpass API 平行道路与辅路候选查询服务。
+ * 用于在足迹核验模式下抓取指定边界框内的道路要素及其 `highway`、`oneway`、`layer` 属性。
+ */
 import type { RoadCandidate, RoadRole } from '../../shared/types'
 import { fetchWithProxy } from './net-fetch'
 

@@ -1,3 +1,9 @@
+/**
+ * @file src/main/io/route-exporter.ts
+ * @description 骑行路书多格式导出模块。
+ * 支持导出标准 GPX 1.1（含 `<wpt>` 路点提示）、Garmin FIT Course 二进制航线（含 `course_point` 分类提示）
+ * 以及包含元数据与路点的 WGS-84 GeoJSON。
+ */
 import fs from 'fs'
 import { Encoder, Profile } from '@garmin/fitsdk'
 import { fastHaversineMeters } from '../../shared/geo'
@@ -6,6 +12,9 @@ import type { Coord, CuePoint, RoutePlan } from '../../shared/types'
 
 const DEG_TO_SEMICIRCLE = 2147483648 / 180
 
+/**
+ * 将十进制度经纬度转换为 Garmin FIT 协议所需的 32 位有符号半圆（semicircles）整数。
+ */
 export function degToSemicircles(deg: number): number {
   if (!Number.isFinite(deg)) {
     throw new Error(`非法经纬度坐标: ${String(deg)}`)
@@ -57,6 +66,9 @@ function flattenRouteCoords(plan: RoutePlan): Coord[] {
   return all
 }
 
+/**
+ * 生成包含 `<wpt>` 补给提示与 `<trkseg>` 高程轨迹点的标准 GPX 1.1 XML 字符串。
+ */
 export function buildRouteGpxXml(plan: RoutePlan): string {
   const coords = flattenRouteCoords(plan)
   if (coords.length < 2) {
@@ -101,6 +113,9 @@ const CUE_TO_FIT_TYPE: Record<CuePoint['type'], string> = {
   lodging: 'campsite'
 }
 
+/**
+ * 编码生成可直接导入码表的 Garmin FIT Course 二进制字节流（FILE_ID + COURSE + RECORD + COURSE_POINT）。
+ */
 export function buildRouteFitBytes(plan: RoutePlan): Uint8Array {
   const coords = flattenRouteCoords(plan)
   if (coords.length < 2) {

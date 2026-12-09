@@ -1,9 +1,29 @@
+/**
+ * @file src/main/ipc-handlers.ts
+ * @description 主进程 IPC 通道集中注册中心。
+ * 桥接渲染进程调用与本地能力，涵盖：
+ * - GeoPackage 足迹台账的打开、新建、保存与快照回滚
+ * - FIT / GPX / TCX / ZIP 轨迹批量导入与待核草线生成
+ * - BRouter 实时算路、防抖预览中止、Overpass 辅路检索与多源地名搜索
+ * - 路书导出（FIT / GPX / GeoJSON）与隐私裁切脱敏交付包导出
+ */
 import crypto from 'crypto'
 import path from 'path'
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { computeGeodesicLengthMeters } from '../shared/geo'
 import { IPC } from '../shared/ipc'
-import type { Coord, FootprintSegment, ParsedTrack, PrivacyZone, RoutePlan, RoutingMode, SegmentKind } from '../shared/types'
+import type {
+  ClimbPreference,
+  Coord,
+  FootprintSegment,
+  NogoPoint,
+  ParsedTrack,
+  PrivacyZone,
+  RouteComputeOptions,
+  RoutePlan,
+  RoutingMode,
+  SegmentKind
+} from '../shared/types'
 import { GeoPackageStore } from './db/geopackage'
 import { exportSanitizedFootprints } from './io/footprint-exporter'
 import { exportRouteToFile } from './io/route-exporter'
@@ -219,7 +239,12 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
 
   ipcMain.handle(
     IPC.ROUTE_COMPUTE,
-    async (_ev, waypoints: [number, number][], mode: RoutingMode, requestKey?: string) => {
+    async (
+      _ev,
+      waypoints: [number, number][],
+      mode: RoutingMode,
+      requestKeyOrOpts?: string | RouteComputeOptions
+    ) => {
       if (!Array.isArray(waypoints) || waypoints.length < 2) {
         throw new Error('算路至少需要 2 个坐标点')
       }
@@ -228,7 +253,13 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
           throw new Error('算路输入包含非法坐标')
         }
       }
-      return brouter.route(waypoints, mode, typeof requestKey === 'string' ? requestKey : undefined)
+      let acceptedSegments: FootprintSegment[] = []
+      try {
+        acceptedSegments = store.listSegments().filter((s) => s.status === 'accepted')
+      } catch {
+        // Store not yet initialized
+      }
+      return brouter.route(waypoints, mode, requestKeyOrOpts, acceptedSegments)
     }
   )
 
@@ -238,9 +269,13 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
 
   ipcMain.handle(
     IPC.ROUTE_PREVIEW,
-    async (_ev, legs: { waypoints: [number, number][]; mode: RoutingMode }[]) => {
+    async (
+      _ev,
+      legs: { waypoints: [number, number][]; mode: RoutingMode }[],
+      options?: { climbPreference?: ClimbPreference; nogos?: NogoPoint[] }
+    ) => {
       if (!Array.isArray(legs)) return { aborted: true, coordinatesList: [] }
-      return brouter.previewLegs(legs)
+      return brouter.previewLegs(legs, options)
     }
   )
 

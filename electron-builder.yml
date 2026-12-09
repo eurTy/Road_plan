@@ -16,10 +16,15 @@ extraResources:
       - "**/*"
 win:
   target:
+    - target: portable
+      arch:
+        - x64
     - target: nsis
       arch:
         - x64
   signAndEditExecutable: false
+portable:
+  artifactName: "${productName}-${version}-Portable.${ext}"
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true

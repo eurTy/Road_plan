@@ -1,3 +1,9 @@
+/**
+ * @file src/shared/coords.ts
+ * @description WGS-84 与 GCJ-02（火星坐标）纯函数坐标转换模块。
+ * 所有存储与导出的轨迹/路书数据恒为标准 WGS-84；仅当用户切换高德等 GCJ-02 底图时，
+ * 在地图渲染与鼠标拾取边界上执行实时双向纠偏（WGS-84 地图走零拷贝快速路径）。
+ */
 import gcoord from 'gcoord'
 import type { Coord } from './types'
 

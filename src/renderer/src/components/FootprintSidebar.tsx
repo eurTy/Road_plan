@@ -1,3 +1,9 @@
+/**
+ * @file src/renderer/src/components/FootprintSidebar.tsx
+ * @description 个人历史足迹台账侧边栏面板。
+ * 支撑 FIT/GPX/TCX/ZIP 轨迹导入与异常查看、待核草线生成、采纳/挂起/撤回核验队列操作、
+ * 平行路网检索与隐私裁切脱敏交付包导出。
+ */
 import React, { useState } from 'react'
 import {
   AlertTriangle,
@@ -128,8 +134,8 @@ export const FootprintSidebar: React.FC = () => {
   return (
     <div className="flex flex-col h-full text-xs">
       {/* Ledger Stats */}
-      <div className="p-3 border-b border-slate-800 space-y-2.5">
-        <div className="grid grid-cols-2 gap-1.5 bg-slate-900/70 rounded-lg p-2 border border-slate-800">
+      <div className="p-3 border-b border-neutral-700/80 space-y-2.5">
+        <div className="grid grid-cols-2 gap-1.5 bg-neutral-900/65 rounded-lg p-2 border border-neutral-700/80">
           <div>
             <div className="text-[10px] text-slate-400">已核验里程</div>
             <div className="text-sm font-semibold tabular-nums text-orange-400">
@@ -168,7 +174,7 @@ export const FootprintSidebar: React.FC = () => {
             onClick={() => void handleInspectRoadCandidates()}
             disabled={busy}
             title="拉取当前视野 OSM 主路/并行辅路候选"
-            className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1"
+            className="px-2.5 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200 flex items-center gap-1"
           >
             <Search className="w-3.5 h-3.5" /> 查辅路
           </button>
@@ -194,7 +200,7 @@ export const FootprintSidebar: React.FC = () => {
               <select
                 value={preferMode}
                 onChange={(e) => setPreferMode(e.target.value as typeof preferMode)}
-                className="bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-[11px]"
+                className="bg-neutral-900 border border-neutral-700 rounded px-1.5 py-0.5 text-[11px]"
               >
                 <option value="cycle-frontage">辅路优先拟合</option>
                 <option value="cycle-main">主路拟合</option>
@@ -203,7 +209,7 @@ export const FootprintSidebar: React.FC = () => {
             {importedRawTracks.map((tr) => (
               <div
                 key={tr.fileSha256}
-                className="p-2 rounded bg-slate-900/80 border border-slate-800 space-y-1.5"
+                className="p-2 rounded bg-neutral-900/75 border border-neutral-700/80 space-y-1.5"
               >
                 <div className="flex items-center justify-between">
                   <span className="font-medium text-slate-200 truncate">{tr.fileName}</span>
@@ -238,24 +244,24 @@ export const FootprintSidebar: React.FC = () => {
 
         {/* Selected Segment Inspector */}
         {selectedSeg && (
-          <div className="p-2.5 rounded-lg bg-slate-900 border border-purple-500/60 space-y-2">
+          <div className="p-2.5 rounded-lg bg-neutral-900 border border-purple-500/60 space-y-2">
             <div className="flex items-center justify-between">
               <span className="font-semibold text-purple-300">
                 当前选中线段 ({selectedSeg.status.toUpperCase()})
               </span>
-              <span className="tabular-nums text-slate-300">
+              <span className="tabular-nums text-neutral-300">
                 {(selectedSeg.lengthM / 1000).toFixed(2)} km · {selectedSeg.passes} 次
               </span>
             </div>
-            <div className="text-[11px] text-slate-400">
+            <div className="text-[11px] text-neutral-400">
               类型：{selectedSeg.kind} / 路幅：{selectedSeg.roadRole}
-              {selectedSeg.notes && <div className="mt-0.5 text-slate-300">{selectedSeg.notes}</div>}
+              {selectedSeg.notes && <div className="mt-0.5 text-neutral-300">{selectedSeg.notes}</div>}
             </div>
             <input
               value={holdReason}
               onChange={(e) => setHoldReason(e.target.value)}
               placeholder="待核(Hold)或撤回理由..."
-              className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[11px]"
+              className="w-full bg-neutral-800 border border-neutral-700 rounded px-2 py-1 text-[11px]"
             />
             <div className="grid grid-cols-3 gap-1">
               {selectedSeg.status !== 'accepted' && (
@@ -319,7 +325,7 @@ export const FootprintSidebar: React.FC = () => {
                 className={`p-2 rounded border cursor-pointer flex items-center justify-between ${
                   d.segmentId === selectedSegmentId
                     ? 'bg-purple-950/40 border-purple-500'
-                    : 'bg-slate-900/60 border-slate-800 hover:border-slate-700'
+                    : 'bg-neutral-900/65 border-neutral-700/80 hover:border-neutral-600'
                 }`}
               >
                 <div className="min-w-0">
@@ -345,17 +351,17 @@ export const FootprintSidebar: React.FC = () => {
       </div>
 
       {/* Footer Actions */}
-      <div className="p-3 border-t border-slate-800 space-y-1.5 bg-slate-900/40">
+      <div className="p-3 border-t border-neutral-700/80 space-y-1.5 bg-neutral-900/55">
         <div className="grid grid-cols-2 gap-1.5">
           <button
             onClick={() => setActiveModal('privacy')}
-            className="flex items-center justify-center gap-1 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+            className="flex items-center justify-center gap-1 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200"
           >
             <Shield className="w-3.5 h-3.5 text-rose-400" /> 隐私裁切区 ({project?.privacyZones.length ?? 0})
           </button>
           <button
             onClick={() => setActiveModal('snapshots')}
-            className="flex items-center justify-center gap-1 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+            className="flex items-center justify-center gap-1 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200"
           >
             <History className="w-3.5 h-3.5 text-sky-400" /> 快照与回滚 ({project?.releases.length ?? 0})
           </button>

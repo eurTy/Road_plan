@@ -1,3 +1,9 @@
+/**
+ * @file src/main/routing/geocoder-service.ts
+ * @description 多源地名与坐标检索服务。
+ * 支持离线经纬度直解析（自动识别 lat,lon / lon,lat）、高德 POI 检索（GCJ-02 自动转 WGS-84），
+ * 以及 OSM Nominatim / Photon 兜底查询，并对近距离同名结果执行空间去重。
+ */
 import * as turf from '@turf/turf'
 import { gcj02ToWgs84Coord } from '../../shared/coords'
 import type { SearchPlaceOptions, SearchPlaceResult } from '../../shared/types'
@@ -247,6 +253,9 @@ function deduplicatePlaces(places: SearchPlaceResult[], thresholdMeters = 35): S
   return kept
 }
 
+/**
+ * 综合多源检索地名或坐标，返回统一 WGS-84 坐标的去重候选列表。
+ */
 export async function searchPlaces(
   query: string,
   options?: SearchPlaceOptions

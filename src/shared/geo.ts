@@ -1,5 +1,23 @@
+/**
+ * @file src/shared/geo.ts
+ * @description 核心地理几何与运动轨迹计算库（纯 WGS-84 测地线计算，严禁使用 Web Mercator）。
+ * 包含：
+ * - 零分配 Haversine 测地距与连续海拔爬升/下降滞回统计（1.5m 抖动过滤）
+ * - 隐私禁区（圆形/多边形）对轨迹线段的精确布尔差集裁切
+ * - 停表/超时/漂移异常检测与防复活规范化几何哈希（`computeGeometryHash`）
+ * - 陡坡风险扫描（`detectSteepGradeRisks`）与路点累计里程映射
+ */
 import * as turf from '@turf/turf'
-import type { Coord, ElevationSample, PrivacyZone, RouteLeg, SegmentKind, TrackAnomaly, TrackPoint } from './types'
+import type {
+  Coord,
+  ElevationSample,
+  PrivacyZone,
+  RouteLeg,
+  RouteRiskSegment,
+  SegmentKind,
+  TrackAnomaly,
+  TrackPoint
+} from './types'
 
 const EARTH_RADIUS_M = 6371008.8
 const DEG_TO_RAD = Math.PI / 180
@@ -333,5 +351,175 @@ export function computeDistanceAlongRouteMeters(
     distanceM: Math.max(0, Math.round(bestCumDistM)),
     snappedLon: bestSnappedLon,
     snappedLat: bestSnappedLat
+  }
+}
+
+/**
+ * Scans 3D coordinates for sustained steep climbs/descents (|grade| >= 8% over >= 200m).
+ */
+export function detectSteepGradeRisks(coords: Coord[]): RouteRiskSegment[] {
+  const risks: RouteRiskSegment[] = []
+  if (coords.length < 2) return risks
+
+  interface GradeWindow {
+    distM: number
+    gradePct: number
+    slice: Coord[]
+  }
+  const windows: GradeWindow[] = []
+  let winStart = 0
+  let accDist = 0
+
+  for (let i = 1; i < coords.length; i++) {
+    accDist += fastHaversineMeters(coords[i - 1][0], coords[i - 1][1], coords[i][0], coords[i][1])
+    if (accDist >= 100 || i === coords.length - 1) {
+      const startPt = coords[winStart]
+      const endPt = coords[i]
+      if (
+        accDist >= 60 &&
+        typeof startPt[2] === 'number' &&
+        typeof endPt[2] === 'number' &&
+        Number.isFinite(startPt[2]) &&
+        Number.isFinite(endPt[2])
+      ) {
+        const gradePct = ((endPt[2] - startPt[2]) / accDist) * 100
+        if (Math.abs(gradePct) <= 35) {
+          windows.push({
+            distM: accDist,
+            gradePct,
+            slice: coords.slice(winStart, i + 1)
+          })
+        }
+      }
+      winStart = i
+      accDist = 0
+    }
+  }
+
+  let steepSign = 0
+  let steepDist = 0
+  let maxAbsGrade = 0
+  let steepCoords: Coord[] = []
+  let gapDist = 0
+  let gapSlices: Coord[][] = []
+
+  const appendDedup = (target: Coord[], slice: Coord[]) => {
+    for (const c of slice) {
+      if (target.length > 0) {
+        const last = target[target.length - 1]
+        if (last[0] === c[0] && last[1] === c[1]) continue
+      }
+      target.push(c)
+    }
+  }
+
+  const flushSteep = () => {
+    if (steepDist >= 200 && steepCoords.length >= 2) {
+      const roundedDist = Math.round(steepDist)
+      const roundedGrade = Number(maxAbsGrade.toFixed(1))
+      risks.push({
+        kind: 'steep',
+        label: `${steepSign > 0 ? '陡上坡' : '陡下坡'} ${roundedGrade}% (${roundedDist}m)`,
+        distanceM: roundedDist,
+        maxGradePct: roundedGrade,
+        coordinates: steepCoords
+      })
+    }
+    steepSign = 0
+    steepDist = 0
+    maxAbsGrade = 0
+    steepCoords = []
+    gapDist = 0
+    gapSlices = []
+  }
+
+  for (const w of windows) {
+    if (Math.abs(w.gradePct) >= 8) {
+      const sign = w.gradePct > 0 ? 1 : -1
+      if (steepSign !== 0 && steepSign !== sign) {
+        flushSteep()
+      }
+      if (steepSign === sign && gapDist > 0) {
+        // Bridge short switchback/flat gaps (<= 150m) into one continuous steep segment
+        steepDist += gapDist
+        for (const gs of gapSlices) appendDedup(steepCoords, gs)
+        gapDist = 0
+        gapSlices = []
+      }
+      steepSign = sign
+      steepDist += w.distM
+      if (Math.abs(w.gradePct) > maxAbsGrade) maxAbsGrade = Math.abs(w.gradePct)
+      appendDedup(steepCoords, w.slice)
+    } else if (steepDist > 0) {
+      if (gapDist + w.distM <= 150) {
+        gapDist += w.distM
+        gapSlices.push(w.slice)
+      } else {
+        flushSteep()
+      }
+    }
+  }
+  if (steepDist > 0) flushSteep()
+
+  return risks
+}
+
+/**
+ * Resolves exact cumulative [startDistM, endDistM] and midpoint coordinate along `legs`
+ * for a given `RouteRiskSegment` inside `legs[legIndex]`.
+ */
+export function resolveRiskDistanceSpan(
+  legs: RouteLeg[],
+  legIndex: number,
+  risk: RouteRiskSegment
+): { startDistM: number; endDistM: number; midLon: number; midLat: number } {
+  const coords = risk.coordinates
+  const first = coords[0] ?? [0, 0]
+  const last = coords[coords.length - 1] ?? first
+  const mid = coords[Math.floor(coords.length / 2)] ?? first
+
+  let legOffsetM = 0
+  for (let i = 0; i < legIndex && i < legs.length; i++) {
+    legOffsetM += computeGeodesicLengthMeters(legs[i].coordinates)
+  }
+
+  const targetLeg = legs[legIndex]
+  if (targetLeg && targetLeg.coordinates.length >= 2 && coords.length >= 2) {
+    const legCoords = targetLeg.coordinates
+    let cumInLeg = 0
+    for (let i = 0; i < legCoords.length; i++) {
+      if (i > 0) {
+        cumInLeg += fastHaversineMeters(
+          legCoords[i - 1][0],
+          legCoords[i - 1][1],
+          legCoords[i][0],
+          legCoords[i][1]
+        )
+      }
+      if (
+        Math.abs(legCoords[i][0] - first[0]) <= 1e-6 &&
+        Math.abs(legCoords[i][1] - first[1]) <= 1e-6
+      ) {
+        const spanLen = computeGeodesicLengthMeters(coords)
+        const startDistM = Math.round(legOffsetM + cumInLeg)
+        const endDistM = Math.round(startDistM + Math.max(spanLen, risk.distanceM))
+        return { startDistM, endDistM, midLon: mid[0], midLat: mid[1] }
+      }
+    }
+
+    const snappedStart = computeDistanceAlongRouteMeters([targetLeg], first[0], first[1]).distanceM
+    const snappedEnd = computeDistanceAlongRouteMeters([targetLeg], last[0], last[1]).distanceM
+    const startDistM = Math.round(legOffsetM + Math.min(snappedStart, snappedEnd))
+    const endDistM = Math.round(
+      Math.max(startDistM + risk.distanceM, legOffsetM + Math.max(snappedStart, snappedEnd))
+    )
+    return { startDistM, endDistM, midLon: mid[0], midLat: mid[1] }
+  }
+
+  return {
+    startDistM: Math.round(legOffsetM),
+    endDistM: Math.round(legOffsetM + risk.distanceM),
+    midLon: mid[0],
+    midLat: mid[1]
   }
 }

@@ -1,3 +1,10 @@
+/**
+ * @file src/shared/types.ts
+ * @description 跨主进程、Preload 与渲染进程共享的领域类型定义。
+ * 涵盖足迹审计台账（Journey / ActivityRecord / FootprintSegment / Visit / Decision / ReleaseSnapshot）、
+ * 隐私禁区（PrivacyZone）、路书规划（RouteWaypoint / RouteLeg / CuePoint / RouteRiskSegment / NogoPoint）
+ * 以及底图样式、地名检索与 BRouter 状态模型。
+ */
 export type SegmentKind = 'cycling' | 'road' | 'ferry' | 'survey'
 
 export type RoadRole = 'frontage' | 'main' | 'cycleway' | 'trail' | 'ferry' | 'unknown'
@@ -163,6 +170,42 @@ export interface RouteWaypoint {
   label?: string
 }
 
+export type ClimbPreference = 'flat' | 'balanced' | 'climber'
+
+export interface NogoPoint {
+  id: string
+  lon: number
+  lat: number
+  radiusM: number
+  label?: string
+}
+
+export interface RouteRiskSegment {
+  kind: 'contraflow' | 'tunnel' | 'bridge' | 'steep'
+  label: string
+  distanceM: number
+  maxGradePct?: number
+  coordinates: Coord[]
+}
+
+export interface FocusedRiskHighlight {
+  focusSeq: number
+  legIndex: number
+  kind: RouteRiskSegment['kind']
+  label: string
+  startDistM: number
+  endDistM: number
+  midLon: number
+  midLat: number
+  maxGradePct?: number
+}
+
+export interface RouteComputeOptions {
+  requestKey?: string
+  climbPreference?: ClimbPreference
+  nogos?: NogoPoint[]
+}
+
 export interface RouteLeg {
   id: string
   fromIndex: number
@@ -178,6 +221,7 @@ export interface RouteLeg {
   descentM: number
   needsManualVerify?: boolean
   warning?: string
+  risks?: RouteRiskSegment[]
 }
 
 export interface CuePoint {

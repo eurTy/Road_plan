@@ -1,3 +1,8 @@
+/**
+ * @file src/renderer/src/components/SearchBox.tsx
+ * @description 顶部多功能地名与坐标检索框。
+ * 支持输入地名/经纬度坐标、检索历史记录管理、高德 Key 配置，以及一键设为起点、途经点或插入指定分段。
+ */
 import React, { useEffect, useRef, useState } from 'react'
 import { Clock, Loader2, MapPin, Navigation, Plus, Search, Settings, Trash2, X } from 'lucide-react'
 import { gcj02ToWgs84Coord, wgs84ToGcj02Coord } from '@shared/coords'
@@ -145,12 +150,12 @@ export const SearchBox: React.FC = () => {
       {/* Search Input Bar */}
       <form
         onSubmit={(e) => void handleSearch(e)}
-        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900/92 backdrop-blur border border-slate-700 shadow-lg"
+        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#262729]/95 backdrop-blur border border-neutral-700 shadow-lg"
       >
         {searching ? (
           <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0" />
         ) : (
-          <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          <Search className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
         )}
         <input
           value={query}
@@ -160,7 +165,7 @@ export const SearchBox: React.FC = () => {
           }}
           onFocus={() => setShowDropdown(true)}
           placeholder="搜索地址 / 地标 / 经纬度 (点击查看历史)..."
-          className="flex-1 min-w-0 bg-transparent text-slate-100 placeholder-slate-400 focus:outline-none text-xs"
+          className="flex-1 min-w-0 bg-transparent text-neutral-100 placeholder-neutral-400 focus:outline-none text-xs"
         />
         {(query || searchResults.length > 0) && (
           <button
@@ -193,37 +198,37 @@ export const SearchBox: React.FC = () => {
 
       {/* Optional Amap Key Settings */}
       {showSettings && (
-        <div className="p-2.5 rounded-lg bg-slate-900/95 backdrop-blur border border-slate-700 shadow-xl space-y-1.5">
-          <div className="text-[11px] font-medium text-slate-300">
+        <div className="p-2.5 rounded-lg bg-[#262729]/95 backdrop-blur border border-neutral-700 shadow-xl space-y-1.5">
+          <div className="text-[11px] font-medium text-neutral-300">
             高德 Web 服务 Key（可选，留空默认使用免 Key 的 OSM / Photon）
           </div>
           <input
             value={amapKey}
             onChange={(e) => setAmapKey(e.target.value)}
             placeholder="填入高德 Key 可提升国内小店/小区 POI 精度（自动转 WGS-84）"
-            className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-sky-500"
+            className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-[11px] text-neutral-200 focus:outline-none focus:border-sky-500"
           />
         </div>
       )}
 
       {/* Selected Place Action Bar */}
       {selectedPlace && (
-        <div className="p-2.5 rounded-lg bg-slate-900/95 backdrop-blur border border-amber-500/60 shadow-xl space-y-2">
+        <div className="p-2.5 rounded-lg bg-[#262729]/95 backdrop-blur border border-amber-500/60 shadow-xl space-y-2">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="font-semibold text-amber-300 flex items-center gap-1 truncate">
                 <MapPin className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">{selectedPlace.name}</span>
               </div>
-              <div className="text-[10px] text-slate-400 truncate mt-0.5">{selectedPlace.displayName}</div>
-              <div className="text-[10px] text-slate-500 tabular-nums mt-0.5">
+              <div className="text-[10px] text-neutral-400 truncate mt-0.5">{selectedPlace.displayName}</div>
+              <div className="text-[10px] text-neutral-500 tabular-nums mt-0.5">
                 WGS-84: {selectedPlace.lat.toFixed(5)}, {selectedPlace.lon.toFixed(5)}
               </div>
             </div>
             <button
               onClick={clearSearch}
               title="清除搜索标记"
-              className="text-slate-400 hover:text-white p-0.5 shrink-0"
+              className="text-neutral-400 hover:text-white p-0.5 shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -276,7 +281,7 @@ export const SearchBox: React.FC = () => {
 
       {/* Search Results Dropdown */}
       {showDropdown && searchResults.length > 0 && (
-        <div className="max-h-60 overflow-y-auto rounded-lg bg-slate-900/95 backdrop-blur border border-slate-700 shadow-xl divide-y divide-slate-800/80">
+        <div className="max-h-60 overflow-y-auto rounded-lg bg-[#262729]/95 backdrop-blur border border-neutral-700 shadow-xl divide-y divide-neutral-700/70">
           {searchResults.map((res, idx) => {
             const isSelected = res.id === selectedSearchId
             return (
@@ -288,24 +293,24 @@ export const SearchBox: React.FC = () => {
                   flyToPlace(res)
                 }}
                 className={`px-2.5 py-2 cursor-pointer flex items-start gap-2 transition ${
-                  isSelected ? 'bg-sky-950/60' : 'hover:bg-slate-800/70'
+                  isSelected ? 'bg-sky-950/60' : 'hover:bg-neutral-700/60'
                 }`}
               >
                 <span
                   className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] font-bold shrink-0 mt-0.5 ${
-                    isSelected ? 'bg-amber-500 text-slate-950' : 'bg-sky-600 text-white'
+                    isSelected ? 'bg-amber-500 text-neutral-950' : 'bg-sky-600 text-white'
                   }`}
                 >
                   {idx + 1}
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-1">
-                    <span className="font-medium text-slate-200 truncate">{res.name}</span>
-                    <span className="text-[10px] px-1 rounded bg-slate-800 text-slate-400 shrink-0">
+                    <span className="font-medium text-neutral-200 truncate">{res.name}</span>
+                    <span className="text-[10px] px-1 rounded bg-neutral-700 text-neutral-300 shrink-0">
                       {SOURCE_LABELS[res.source]}
                     </span>
                   </div>
-                  <div className="text-[10px] text-slate-400 truncate">{res.displayName}</div>
+                  <div className="text-[10px] text-neutral-400 truncate">{res.displayName}</div>
                 </div>
               </div>
             )
@@ -315,20 +320,20 @@ export const SearchBox: React.FC = () => {
 
       {/* Search History Dropdown (shown when focused/slid down and no active search results) */}
       {showDropdown && searchResults.length === 0 && filteredHistory.length > 0 && (
-        <div className="max-h-60 overflow-y-auto rounded-lg bg-slate-900/95 backdrop-blur border border-slate-700 shadow-xl">
-          <div className="px-2.5 py-1.5 border-b border-slate-800 flex items-center justify-between text-[11px] text-slate-400">
+        <div className="max-h-60 overflow-y-auto rounded-lg bg-[#262729]/95 backdrop-blur border border-neutral-700 shadow-xl">
+          <div className="px-2.5 py-1.5 border-b border-neutral-700/80 flex items-center justify-between text-[11px] text-neutral-400">
             <span className="flex items-center gap-1 font-medium">
               <Clock className="w-3 h-3" /> 搜索历史 ({filteredHistory.length})
             </span>
             <button
               type="button"
               onClick={clearSearchHistory}
-              className="flex items-center gap-0.5 text-slate-400 hover:text-rose-400"
+              className="flex items-center gap-0.5 text-neutral-400 hover:text-rose-400"
             >
               <Trash2 className="w-3 h-3" /> 清空历史
             </button>
           </div>
-          <div className="divide-y divide-slate-800/80">
+          <div className="divide-y divide-neutral-700/70">
             {filteredHistory.map((item) => (
               <div
                 key={item.id}
@@ -343,15 +348,15 @@ export const SearchBox: React.FC = () => {
                     void runSearchQuery(item.query)
                   }
                 }}
-                className="px-2.5 py-2 cursor-pointer hover:bg-slate-800/70 flex items-start justify-between gap-2"
+                className="px-2.5 py-2 cursor-pointer hover:bg-neutral-700/60 flex items-start justify-between gap-2"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="font-medium text-slate-200 truncate flex items-center gap-1.5">
-                    <Clock className="w-3 h-3 text-slate-500 shrink-0" />
+                  <div className="font-medium text-neutral-200 truncate flex items-center gap-1.5">
+                    <Clock className="w-3 h-3 text-neutral-500 shrink-0" />
                     <span className="truncate">{item.place?.name || item.query}</span>
                   </div>
                   {item.place?.displayName && (
-                    <div className="text-[10px] text-slate-400 truncate pl-4">{item.place.displayName}</div>
+                    <div className="text-[10px] text-neutral-400 truncate pl-4">{item.place.displayName}</div>
                   )}
                 </div>
                 <button
@@ -361,7 +366,7 @@ export const SearchBox: React.FC = () => {
                     removeSearchHistoryItem(item.id)
                   }}
                   title="删除该条历史"
-                  className="text-slate-500 hover:text-rose-400 p-0.5 shrink-0"
+                  className="text-neutral-500 hover:text-rose-400 p-0.5 shrink-0"
                 >
                   <X className="w-3 h-3" />
                 </button>

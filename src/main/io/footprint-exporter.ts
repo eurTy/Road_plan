@@ -1,3 +1,11 @@
+/**
+ * @file src/main/io/footprint-exporter.ts
+ * @description 足迹脱敏与审计交付包导出模块。
+ * 按全部已启用隐私禁区（圆形/多边形）对正式采纳线段执行整段几何裁切，输出：
+ * - `footprints.geojson`（纯 2D WGS-84 坐标与白名单 `{ kind, passes }` 属性）
+ * - `footprints-sanitized.gpkg`（清空私有台账与原始本地路径的脱敏 GeoPackage）
+ * - `audit-report.md`（统计摘要与 SHA-256 校验报告）
+ */
 import fs from 'fs'
 import path from 'path'
 import initSqlJs from 'sql.js'

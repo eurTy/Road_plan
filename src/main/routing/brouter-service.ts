@@ -1,23 +1,359 @@
+/**
+ * @file src/main/routing/brouter-service.ts
+ * @description BRouter 本地/在线双栈骑行算路引擎。
+ * 核心职责：
+ * - 管理 `brouter.jar` 与 `.rd5` 离线网格下载，拉起并监管 `127.0.0.1:17777` 本地 Java 算路服务
+ * - 动态将爬坡偏好（flat / balanced / climber）注入 `.brf` 规则，并支持避让点（nogos）
+ * - 解析 BRouter `messages` 逐段 OSM WayTags，自动审计逆行借道、隧道禁行风险、长桥与陡坡路段
+ * - 提供在线并发限流（MAX_ONLINE_CONCURRENCY）、可中止预览算路与超大跨度（>60km）轻量降级
+ */
 import { execFile, spawn, type ChildProcess } from 'child_process'
 import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import { promisify } from 'util'
 import JSZip from 'jszip'
-import { computeElevationStats, computeGeodesicLengthMeters, fastHaversineMeters } from '../../shared/geo'
-import type { BRouterStatus, Coord, RoutingMode } from '../../shared/types'
+import {
+  computeElevationStats,
+  computeGeodesicLengthMeters,
+  detectSteepGradeRisks,
+  fastHaversineMeters
+} from '../../shared/geo'
+import type {
+  BRouterStatus,
+  ClimbPreference,
+  Coord,
+  FootprintSegment,
+  NogoPoint,
+  RouteComputeOptions,
+  RouteRiskSegment,
+  RoutingMode
+} from '../../shared/types'
 import { fetchWithProxy } from './net-fetch'
 
 const execFileAsync = promisify(execFile)
 
 const LOCAL_HOST = '127.0.0.1'
 const LOCAL_PORT = 17777
-const ONLINE_BROUTER_URL = 'https://brouter.de/brouter'
+const ONLINE_BROUTER_URL = process.env.ROADPLAN_BROUTER_URL || 'https://brouter.de/brouter'
 const BROUTER_RELEASE_ZIP = 'https://github.com/abrensch/brouter/releases/download/v1.7.10/brouter-1.7.10.zip'
 const SEGMENTS_BASE_URL = 'https://brouter.de/brouter/segments4'
 const PREVIEW_MAX_SPAN_M = 60000
 const MAX_ONLINE_CONCURRENCY = 2
 
+export interface SingleRouteResult {
+  coordinates: Coord[]
+  distanceM: number
+  ascentM: number
+  descentM: number
+  source: 'local-brouter' | 'online-brouter' | 'direct'
+  aborted?: boolean
+  warning?: string
+  needsManualVerify?: boolean
+  risks?: RouteRiskSegment[]
+}
+
+/**
+ * 根据骑行爬坡偏好动态覆写 `.brf` 脚本中的 `uphillcost`/`uphillcutoff`/`downhillcost`/`downhillcutoff`。
+ */
+export function applyClimbPreferenceToBrf(
+  brfContent: string,
+  pref: ClimbPreference = 'balanced'
+): string {
+  if (pref === 'balanced') return brfContent
+  const params =
+    pref === 'flat'
+      ? { uphillcost: 145, uphillcutoff: '0.8', downhillcost: 60, downhillcutoff: '1.2' }
+      : { uphillcost: 18, uphillcutoff: '3.5', downhillcost: 15, downhillcutoff: '2.5' }
+  return brfContent
+    .replace(/^(\s*assign\s+uphillcost\s*=\s*)[\d.]+/m, `$1${params.uphillcost}`)
+    .replace(/^(\s*assign\s+uphillcutoff\s*=\s*)[\d.]+/m, `$1${params.uphillcutoff}`)
+    .replace(/^(\s*assign\s+downhillcost\s*=\s*)[\d.]+/m, `$1${params.downhillcost}`)
+    .replace(/^(\s*assign\s+downhillcutoff\s*=\s*)[\d.]+/m, `$1${params.downhillcutoff}`)
+}
+
+/**
+ * 将用户设置的避让点过滤（仅保留途经点外接矩形附近）并格式化为 BRouter `nogos` 查询参数。
+ */
+export function formatNogosParam(waypoints: [number, number][], nogos?: NogoPoint[]): string {
+  if (!nogos?.length || waypoints.length === 0) return ''
+  let minLon = Infinity
+  let minLat = Infinity
+  let maxLon = -Infinity
+  let maxLat = -Infinity
+  for (const [lon, lat] of waypoints) {
+    if (lon < minLon) minLon = lon
+    if (lat < minLat) minLat = lat
+    if (lon > maxLon) maxLon = lon
+    if (lat > maxLat) maxLat = lat
+  }
+  const pad = 1.2
+  const filtered = nogos.filter(
+    (n) =>
+      Number.isFinite(n.lon) &&
+      Number.isFinite(n.lat) &&
+      n.lon >= minLon - pad &&
+      n.lon <= maxLon + pad &&
+      n.lat >= minLat - pad &&
+      n.lat <= maxLat + pad
+  )
+  if (filtered.length === 0) return ''
+  return filtered
+    .slice(0, 64)
+    .map((n) => `${n.lon.toFixed(6)},${n.lat.toFixed(6)},${Math.max(20, Math.round(n.radiusM || 120))}`)
+    .join('|')
+}
+
+function pointToSegmentMeters(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const cosLat = Math.cos((py * Math.PI) / 180)
+  const mPerDegLat = 111132
+  const mPerDegLon = 111320 * cosLat
+  const dx = (bx - ax) * mPerDegLon
+  const dy = (by - ay) * mPerDegLat
+  const pxm = (px - ax) * mPerDegLon
+  const pym = (py - ay) * mPerDegLat
+  const lenSq = dx * dx + dy * dy
+  const t = lenSq > 1e-6 ? Math.max(0, Math.min(1, (pxm * dx + pym * dy) / lenSq)) : 0
+  return Math.hypot(pxm - t * dx, pym - t * dy)
+}
+
+function isCoveredByAcceptedSegments(
+  sampleCoords: Coord[],
+  acceptedSegments?: FootprintSegment[]
+): boolean {
+  if (!acceptedSegments?.length || sampleCoords.length === 0) return false
+  const mid = sampleCoords[Math.floor(sampleCoords.length / 2)]
+  const midLon = mid[0]
+  const midLat = mid[1]
+  const bboxPad = 0.0012 // ~130m
+  for (const seg of acceptedSegments) {
+    if (seg.status !== 'accepted') continue
+    const pts = seg.coordinates
+    if (!pts || pts.length < 2) continue
+    let minLon = Infinity
+    let minLat = Infinity
+    let maxLon = -Infinity
+    let maxLat = -Infinity
+    for (const p of pts) {
+      if (p[0] < minLon) minLon = p[0]
+      if (p[1] < minLat) minLat = p[1]
+      if (p[0] > maxLon) maxLon = p[0]
+      if (p[1] > maxLat) maxLat = p[1]
+    }
+    if (
+      midLon < minLon - bboxPad ||
+      midLon > maxLon + bboxPad ||
+      midLat < minLat - bboxPad ||
+      midLat > maxLat + bboxPad
+    ) {
+      continue
+    }
+    for (let i = 0; i < pts.length - 1; i++) {
+      if (
+        pointToSegmentMeters(midLon, midLat, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) <=
+        35
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+function isTrueContraflowTags(tags: string): boolean {
+  if (/\boneway:bicycle=no\b/.test(tags)) return false
+  const rev = /\breversedirection=yes\b/.test(tags)
+  if (rev && (/\boneway=(?:yes|true|1)\b/.test(tags) || /\bjunction=roundabout\b/.test(tags))) {
+    return true
+  }
+  if (!rev && /\boneway=-1\b/.test(tags)) {
+    return true
+  }
+  return false
+}
+
+function isUnverifiedTunnelTags(tags: string): boolean {
+  return (
+    /\btunnel=yes\b/.test(tags) &&
+    !/\bbicycle=(?:yes|designated)\b/.test(tags) &&
+    !/\bcycleway=(?:track|lane|shared_lane)\b/.test(tags) &&
+    !/\bhighway=(?:cycleway|footway|path)\b/.test(tags)
+  )
+}
+
+function isMajorBridgeTags(tags: string): boolean {
+  return (
+    /\bbridge=yes\b/.test(tags) &&
+    /\bhighway=(?:trunk|trunk_link|primary|primary_link)\b/.test(tags) &&
+    !/\bbicycle=(?:yes|designated)\b/.test(tags) &&
+    !/\bcycleway=(?:track|lane)\b/.test(tags)
+  )
+}
+
+function appendDedupCoords(target: Coord[], slice: Coord[]): void {
+  for (const c of slice) {
+    if (target.length > 0) {
+      const last = target[target.length - 1]
+      if (last[0] === c[0] && last[1] === c[1]) continue
+    }
+    target.push(c)
+  }
+}
+
+/**
+ * 基于 BRouter 返回的逐段 `messages` WayTags 与 3D 高程序列审计路线风险：
+ * 识别连续逆行借道、未由已核实足迹覆盖的隧道/跨江大桥，以及连续陡坡（|坡度| >= 8%）。
+ */
+export function auditRouteRisks(
+  gj: GeoJSON.FeatureCollection | null | undefined,
+  coords: Coord[],
+  acceptedSegments?: FootprintSegment[]
+): { risks: RouteRiskSegment[]; needsManualVerify: boolean; riskSummary?: string } {
+  const risks: RouteRiskSegment[] = []
+  let needsManualVerify = false
+  if (coords.length < 2) return { risks, needsManualVerify }
+
+  const rawMessages = (gj?.features?.[0]?.properties as { messages?: unknown } | undefined)?.messages
+  if (Array.isArray(rawMessages) && rawMessages.length > 1) {
+    interface MappedRow {
+      distM: number
+      tags: string
+      slice: Coord[]
+    }
+    const rows: MappedRow[] = []
+    let cursor = 0
+    for (let r = 1; r < rawMessages.length; r++) {
+      const row = rawMessages[r]
+      if (!Array.isArray(row) || row.length < 10) continue
+      const endLon = Number(row[0]) / 1e6
+      const endLat = Number(row[1]) / 1e6
+      const distM = Number(row[3]) || 0
+      const tags = String(row[9] ?? '')
+      if (!Number.isFinite(endLon) || !Number.isFinite(endLat)) continue
+
+      let matchedIdx = -1
+      for (let j = cursor; j < coords.length; j++) {
+        if (Math.abs(coords[j][0] - endLon) <= 2.5e-5 && Math.abs(coords[j][1] - endLat) <= 2.5e-5) {
+          matchedIdx = j
+          break
+        }
+      }
+      if (matchedIdx === -1) {
+        let bestDist = Infinity
+        const searchLimit = Math.min(coords.length - 1, cursor + 250)
+        for (let j = cursor; j <= searchLimit; j++) {
+          const d = fastHaversineMeters(coords[j][0], coords[j][1], endLon, endLat)
+          if (d < bestDist) {
+            bestDist = d
+            matchedIdx = j
+          }
+          if (d < 3) break
+        }
+      }
+      if (matchedIdx < cursor) matchedIdx = Math.min(coords.length - 1, cursor + 1)
+      let slice = coords.slice(cursor, matchedIdx + 1)
+      if (slice.length < 2 && matchedIdx + 1 < coords.length) {
+        slice = coords.slice(cursor, matchedIdx + 2)
+      } else if (slice.length < 2 && cursor > 0) {
+        slice = coords.slice(cursor - 1, matchedIdx + 1)
+      }
+      cursor = matchedIdx
+      if (slice.length >= 2) {
+        rows.push({ distM, tags, slice })
+      }
+    }
+
+    const collectContiguous = (
+      kind: 'contraflow' | 'tunnel' | 'bridge',
+      pred: (tags: string) => boolean,
+      minDistM: number,
+      checkFootprint: boolean,
+      formatLabel: (distM: number) => string
+    ) => {
+      let runDist = 0
+      let runCoords: Coord[] = []
+      const flush = () => {
+        if (runDist >= minDistM && runCoords.length >= 2) {
+          if (!checkFootprint || !isCoveredByAcceptedSegments(runCoords, acceptedSegments)) {
+            const rounded = Math.round(runDist)
+            risks.push({
+              kind,
+              label: formatLabel(rounded),
+              distanceM: rounded,
+              coordinates: runCoords
+            })
+            if (kind === 'tunnel' || kind === 'bridge') {
+              needsManualVerify = true
+            }
+          }
+        }
+        runDist = 0
+        runCoords = []
+      }
+
+      for (const row of rows) {
+        if (pred(row.tags)) {
+          runDist += row.distM
+          appendDedupCoords(runCoords, row.slice)
+        } else if (runDist > 0) {
+          flush()
+        }
+      }
+      if (runDist > 0) flush()
+    }
+
+    collectContiguous(
+      'contraflow',
+      isTrueContraflowTags,
+      80,
+      false,
+      (d) => `逆行借道 ${d}m`
+    )
+    collectContiguous(
+      'tunnel',
+      isUnverifiedTunnelTags,
+      200,
+      true,
+      (d) => `隧道 ${d}m · 请核实禁行`
+    )
+    collectContiguous(
+      'bridge',
+      isMajorBridgeTags,
+      600,
+      true,
+      (d) => `跨江/干线大桥 ${d}m · 请核实通行`
+    )
+  }
+
+  const steepRisks = detectSteepGradeRisks(coords)
+  if (steepRisks.length > 0) {
+    risks.push(...steepRisks)
+  }
+
+  const importantRisks = risks.filter(
+    (r) => r.kind === 'tunnel' || r.kind === 'bridge' || (r.kind === 'contraflow' && r.distanceM >= 150)
+  )
+  const riskSummary =
+    importantRisks.length > 0
+      ? `路线含需关注路段：${importantRisks
+          .slice(0, 2)
+          .map((r) => r.label)
+          .join('；')}`
+      : undefined
+
+  return { risks, needsManualVerify, riskSummary }
+}
+
+/**
+ * BRouter 算路核心服务类：优先使用本地 `127.0.0.1:17777` 离线服务，未启动时自动回退在线 `brouter.de`。
+ */
 export class BRouterService {
   private baseDir: string
   private profilesDir: string
@@ -95,16 +431,32 @@ export class BRouterService {
       }
     }
 
-    // Copy custom RoadPlan profiles
+    // Copy custom RoadPlan profiles & climb-tier variants
+    this.syncLocalProfiles(path.join(this.baseDir, 'profiles2'))
+
+    return this.getStatus()
+  }
+
+  private syncLocalProfiles(profDir: string): void {
+    fs.mkdirSync(profDir, { recursive: true })
     if (fs.existsSync(this.profilesDir)) {
       for (const f of fs.readdirSync(this.profilesDir)) {
         if (f.endsWith('.brf')) {
-          fs.copyFileSync(path.join(this.profilesDir, f), path.join(this.baseDir, 'profiles2', f))
+          fs.copyFileSync(path.join(this.profilesDir, f), path.join(profDir, f))
         }
       }
     }
-
-    return this.getStatus()
+    const modes: Array<{ mode: 'cycle-frontage' | 'cycle-main'; base: string }> = [
+      { mode: 'cycle-frontage', base: 'cycling-frontage-first' },
+      { mode: 'cycle-main', base: 'cycling-main-road' }
+    ]
+    const prefs: ClimbPreference[] = ['flat', 'balanced', 'climber']
+    for (const { mode, base } of modes) {
+      for (const pref of prefs) {
+        const content = this.readProfileBrf(mode, pref)
+        fs.writeFileSync(path.join(profDir, `${base}-${pref}.brf`), content, 'utf8')
+      }
+    }
   }
 
   async downloadSegment(segmentName: string): Promise<BRouterStatus> {
@@ -136,15 +488,7 @@ export class BRouterService {
 
     const segDir = this.getSegmentsDir()
     const profDir = path.join(this.baseDir, 'profiles2')
-    fs.mkdirSync(profDir, { recursive: true })
-    if (fs.existsSync(this.profilesDir)) {
-      for (const f of fs.readdirSync(this.profilesDir)) {
-        if (f.endsWith('.brf')) {
-          fs.copyFileSync(path.join(this.profilesDir, f), path.join(profDir, f))
-        }
-      }
-    }
-    const customProfDir = fs.existsSync(this.profilesDir) ? this.profilesDir : profDir
+    this.syncLocalProfiles(profDir)
 
     // Strictly bind to 127.0.0.1 (never 0.0.0.0)
     this.proc = spawn(
@@ -156,7 +500,7 @@ export class BRouterService {
         'btools.server.RouteServer',
         segDir,
         profDir,
-        customProfDir,
+        profDir,
         String(LOCAL_PORT),
         '1',
         LOCAL_HOST
@@ -215,7 +559,10 @@ export class BRouterService {
     this.localRunning = false
   }
 
-  private readProfileBrf(mode: 'cycle-frontage' | 'cycle-main'): string {
+  private readProfileBrf(
+    mode: 'cycle-frontage' | 'cycle-main',
+    climbPref: ClimbPreference = 'balanced'
+  ): string {
     const fileName = mode === 'cycle-frontage' ? 'cycling-frontage-first.brf' : 'cycling-main-road.brf'
     const candidates = [
       path.join(this.profilesDir, fileName),
@@ -223,20 +570,46 @@ export class BRouterService {
     ]
     for (const p of candidates) {
       if (fs.existsSync(p)) {
-        return fs.readFileSync(p, 'utf8')
+        return applyClimbPreferenceToBrf(fs.readFileSync(p, 'utf8'), climbPref)
       }
     }
-    return `---context:global\nassign validForBikes = true\nassign considerTurnRestrictions = false\n---context:way\nassign costfactor = if or highway=motorway|motorway_link motorroad=yes then 10000 else 1.1\n---context:node\nassign initialcost = 0\n`
+    return applyClimbPreferenceToBrf(
+      `---context:global\nassign validForBikes = true\nassign considerTurnRestrictions = false\nassign uphillcost = 70\nassign uphillcutoff = 1.5\nassign downhillcost = 45\nassign downhillcutoff = 1.5\n---context:way\nassign costfactor = if or highway=motorway|motorway_link motorroad=yes then 10000 else 1.1\n---context:node\nassign initialcost = 0\n`,
+      climbPref
+    )
   }
 
-  private ensureOnlineCustomProfile(mode: 'cycle-frontage' | 'cycle-main'): Promise<string> {
-    const cached = this.onlineProfileCache.get(mode)
+  private getLocalProfileName(
+    mode: 'cycle-frontage' | 'cycle-main',
+    climbPref: ClimbPreference = 'balanced'
+  ): string {
+    const base = mode === 'cycle-frontage' ? 'cycling-frontage-first' : 'cycling-main-road'
+    if (climbPref === 'balanced') return base
+    const profDir = path.join(this.baseDir, 'profiles2')
+    const variantFile = path.join(profDir, `${base}-${climbPref}.brf`)
+    if (!fs.existsSync(variantFile)) {
+      try {
+        fs.mkdirSync(profDir, { recursive: true })
+        fs.writeFileSync(variantFile, this.readProfileBrf(mode, climbPref), 'utf8')
+      } catch {
+        return base
+      }
+    }
+    return `${base}-${climbPref}`
+  }
+
+  private ensureOnlineCustomProfile(
+    mode: 'cycle-frontage' | 'cycle-main',
+    climbPref: ClimbPreference = 'balanced'
+  ): Promise<string> {
+    const cacheKey = `${mode}:${climbPref}`
+    const cached = this.onlineProfileCache.get(cacheKey)
     if (cached) return Promise.resolve(cached)
 
-    const pending = this.onlineProfilePromises.get(mode)
+    const pending = this.onlineProfilePromises.get(cacheKey)
     if (pending) return pending
 
-    const brfContent = this.readProfileBrf(mode)
+    const brfContent = this.readProfileBrf(mode, climbPref)
     const shortHash = crypto.createHash('sha256').update(brfContent).digest('hex').slice(0, 8)
     const customId = `custom_rp_${shortHash}`
 
@@ -250,25 +623,25 @@ export class BRouterService {
         if (res.ok) {
           const json = (await res.json()) as { profileid?: string; error?: string }
           if (json.profileid && !json.error) {
-            this.onlineProfileCache.set(mode, json.profileid)
+            this.onlineProfileCache.set(cacheKey, json.profileid)
             return json.profileid
           }
         }
       } catch {
         // Fallback to trekking if custom profile upload is unavailable
       } finally {
-        this.onlineProfilePromises.delete(mode)
+        this.onlineProfilePromises.delete(cacheKey)
       }
       return 'trekking'
     })()
 
-    this.onlineProfilePromises.set(mode, job)
+    this.onlineProfilePromises.set(cacheKey, job)
     return job
   }
 
   warmUpOnlineProfiles(): void {
-    void this.ensureOnlineCustomProfile('cycle-frontage').catch(() => {})
-    void this.ensureOnlineCustomProfile('cycle-main').catch(() => {})
+    void this.ensureOnlineCustomProfile('cycle-frontage', 'balanced').catch(() => {})
+    void this.ensureOnlineCustomProfile('cycle-main', 'balanced').catch(() => {})
   }
 
   private async runWithOnlineSlot<T>(
@@ -329,7 +702,8 @@ export class BRouterService {
   }
 
   async previewLegs(
-    legs: { waypoints: [number, number][]; mode: RoutingMode }[]
+    legs: { waypoints: [number, number][]; mode: RoutingMode }[],
+    options?: { climbPreference?: ClimbPreference; nogos?: NogoPoint[] }
   ): Promise<{ aborted: boolean; coordinatesList: Coord[][] }> {
     this.cancelPreview()
     const controller = new AbortController()
@@ -352,7 +726,13 @@ export class BRouterService {
           if (spanM > PREVIEW_MAX_SPAN_M) {
             return [] as Coord[]
           }
-          const res = await this.routeWithChunking(leg.waypoints, leg.mode, controller.signal, true)
+          const res = await this.routeWithChunking(
+            leg.waypoints,
+            leg.mode,
+            controller.signal,
+            true,
+            options
+          )
           return res.aborted || res.source === 'direct' ? ([] as Coord[]) : res.coordinates
         })
       )
@@ -373,16 +753,15 @@ export class BRouterService {
   async route(
     waypoints: [number, number][],
     mode: RoutingMode,
-    requestKey?: string
-  ): Promise<{
-    coordinates: Coord[]
-    distanceM: number
-    ascentM: number
-    descentM: number
-    source: 'local-brouter' | 'online-brouter' | 'direct'
-    aborted?: boolean
-    warning?: string
-  }> {
+    requestKeyOrOpts?: string | RouteComputeOptions,
+    acceptedSegments?: FootprintSegment[]
+  ): Promise<SingleRouteResult> {
+    const opts: RouteComputeOptions =
+      typeof requestKeyOrOpts === 'string'
+        ? { requestKey: requestKeyOrOpts }
+        : (requestKeyOrOpts ?? {})
+    const requestKey = opts.requestKey
+
     this.cancelPreview()
     let controller: AbortController | undefined
     if (requestKey) {
@@ -393,7 +772,14 @@ export class BRouterService {
     }
 
     try {
-      const res = await this.routeWithChunking(waypoints, mode, controller?.signal, false)
+      const res = await this.routeWithChunking(
+        waypoints,
+        mode,
+        controller?.signal,
+        false,
+        opts,
+        acceptedSegments
+      )
       if (controller?.signal.aborted) {
         return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
       }
@@ -409,16 +795,10 @@ export class BRouterService {
     waypoints: [number, number][],
     mode: RoutingMode,
     signal?: AbortSignal,
-    isPreview = false
-  ): Promise<{
-    coordinates: Coord[]
-    distanceM: number
-    ascentM: number
-    descentM: number
-    source: 'local-brouter' | 'online-brouter' | 'direct'
-    aborted?: boolean
-    warning?: string
-  }> {
+    isPreview = false,
+    options?: RouteComputeOptions,
+    acceptedSegments?: FootprintSegment[]
+  ): Promise<SingleRouteResult> {
     if (signal?.aborted) {
       return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
     }
@@ -441,6 +821,8 @@ export class BRouterService {
     // Split multi-via routes into <= 3-waypoint chunks so long merged corridors never hit BRouter CPU limits
     if (waypoints.length > 3) {
       const combinedCoords: Coord[] = []
+      const combinedRisks: RouteRiskSegment[] = []
+      let needsManualVerify = false
       let source: 'local-brouter' | 'online-brouter' | 'direct' = 'local-brouter'
       let fallbackCount = 0
       let totalChunks = 0
@@ -449,12 +831,21 @@ export class BRouterService {
         const end = Math.min(waypoints.length - 1, i + 2)
         const chunk = waypoints.slice(i, end + 1)
         totalChunks += 1
-        const res = await this.routeSingleSpan(chunk, mode, signal, isPreview)
+        const res = await this.routeSingleSpan(
+          chunk,
+          mode,
+          signal,
+          isPreview,
+          options,
+          acceptedSegments
+        )
         if (signal?.aborted || res.aborted) {
           return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
         }
         if (res.source === 'direct') fallbackCount++
         else if (res.source === 'online-brouter') source = 'online-brouter'
+        if (res.needsManualVerify) needsManualVerify = true
+        if (res.risks?.length) combinedRisks.push(...res.risks)
         for (const c of res.coordinates) {
           if (combinedCoords.length > 0) {
             const last = combinedCoords[combinedCoords.length - 1]
@@ -467,42 +858,57 @@ export class BRouterService {
 
       if (combinedCoords.length >= 2) {
         const eleStats = computeElevationStats(combinedCoords)
+        const importantRisks = combinedRisks.filter(
+          (r) =>
+            r.kind === 'tunnel' ||
+            r.kind === 'bridge' ||
+            (r.kind === 'contraflow' && r.distanceM >= 150)
+        )
+        const chunkWarning =
+          fallbackCount > 0
+            ? '部分超长路段暂缺路网数据，已局部退回直连'
+            : importantRisks.length > 0
+              ? `路线含需关注路段：${importantRisks
+                  .slice(0, 2)
+                  .map((r) => r.label)
+                  .join('；')}`
+              : undefined
         return {
           coordinates: combinedCoords,
           distanceM: Math.round(computeGeodesicLengthMeters(combinedCoords)),
           ascentM: eleStats.ascentM,
           descentM: eleStats.descentM,
           source: fallbackCount === totalChunks ? 'direct' : source,
-          warning: fallbackCount > 0 ? '部分超长路段暂缺路网数据，已局部退回直连' : undefined
+          warning: chunkWarning,
+          needsManualVerify,
+          risks: combinedRisks.length > 0 ? combinedRisks : undefined
         }
       }
     }
 
-    return this.routeSingleSpan(waypoints, mode, signal, isPreview)
+    return this.routeSingleSpan(waypoints, mode, signal, isPreview, options, acceptedSegments)
   }
 
   private async routeSingleSpan(
     waypoints: [number, number][],
     mode: RoutingMode,
     externalSignal?: AbortSignal,
-    isPreview = false
-  ): Promise<{
-    coordinates: Coord[]
-    distanceM: number
-    ascentM: number
-    descentM: number
-    source: 'local-brouter' | 'online-brouter' | 'direct'
-    aborted?: boolean
-    warning?: string
-  }> {
+    isPreview = false,
+    options?: RouteComputeOptions,
+    acceptedSegments?: FootprintSegment[]
+  ): Promise<SingleRouteResult> {
     if (externalSignal?.aborted) {
       return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
     }
 
+    const climbPref: ClimbPreference = options?.climbPreference ?? 'balanced'
+    const nogosParam = formatNogosParam(waypoints, options?.nogos)
+    const nogosQuery = nogosParam ? `&nogos=${nogosParam}` : ''
+
     const lonlats = waypoints.map((w) => `${w[0].toFixed(6)},${w[1].toFixed(6)}`).join('|')
     const profileMode: 'cycle-frontage' | 'cycle-main' =
       mode === 'cycle-main' ? 'cycle-main' : 'cycle-frontage'
-    const profileLocal = profileMode === 'cycle-frontage' ? 'cycling-frontage-first' : 'cycling-main-road'
+    const profileLocal = this.getLocalProfileName(profileMode, climbPref)
     const directSpanM = fastHaversineMeters(
       waypoints[0][0],
       waypoints[0][1],
@@ -517,22 +923,44 @@ export class BRouterService {
       return externalSignal ? AbortSignal.any([externalSignal, tSig]) : tSig
     }
 
+    const finalizeGeoJsonRoute = (
+      gj: GeoJSON.FeatureCollection,
+      coords: Coord[],
+      source: 'local-brouter' | 'online-brouter',
+      baseWarning?: string
+    ): SingleRouteResult => {
+      const eleStats = computeElevationStats(coords)
+      if (isPreview) {
+        return {
+          coordinates: coords,
+          distanceM: Math.round(computeGeodesicLengthMeters(coords)),
+          ascentM: eleStats.ascentM,
+          descentM: eleStats.descentM,
+          source
+        }
+      }
+      const audit = auditRouteRisks(gj, coords, acceptedSegments)
+      return {
+        coordinates: coords,
+        distanceM: Math.round(computeGeodesicLengthMeters(coords)),
+        ascentM: eleStats.ascentM,
+        descentM: eleStats.descentM,
+        source,
+        warning: baseWarning ?? audit.riskSummary,
+        needsManualVerify: audit.needsManualVerify || undefined,
+        risks: audit.risks.length > 0 ? audit.risks : undefined
+      }
+    }
+
     if (this.localRunning) {
       try {
-        const url = `http://${LOCAL_HOST}:${LOCAL_PORT}/brouter?lonlats=${lonlats}&profile=${profileLocal}&alternativeidx=0&format=geojson`
+        const url = `http://${LOCAL_HOST}:${LOCAL_PORT}/brouter?lonlats=${lonlats}${nogosQuery}&profile=${profileLocal}&alternativeidx=0&format=geojson`
         const res = await fetchWithProxy(url, { signal: makeSignal(isPreview ? 2500 : 12000) })
         if (res.ok) {
           const gj = (await res.json()) as GeoJSON.FeatureCollection
           const coords = extractLineCoords(gj)
           if (coords.length >= 2) {
-            const eleStats = computeElevationStats(coords)
-            return {
-              coordinates: coords,
-              distanceM: Math.round(computeGeodesicLengthMeters(coords)),
-              ascentM: eleStats.ascentM,
-              descentM: eleStats.descentM,
-              source: 'local-brouter'
-            }
+            return finalizeGeoJsonRoute(gj, coords, 'local-brouter')
           }
         }
       } catch {
@@ -546,7 +974,7 @@ export class BRouterService {
     // Fast path for live drag previews: bypass custom profile uploads & route semaphore using compiled native profile
     if (isPreview) {
       try {
-        const url = `${ONLINE_BROUTER_URL}?lonlats=${lonlats}&profile=${nativeProfile}&alternativeidx=0&format=geojson`
+        const url = `${ONLINE_BROUTER_URL}?lonlats=${lonlats}${nogosQuery}&profile=${nativeProfile}&alternativeidx=0&format=geojson`
         const res = await fetchWithProxy(url, { signal: makeSignal(onlineTimeoutMs) })
         if (externalSignal?.aborted) {
           return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
@@ -555,14 +983,7 @@ export class BRouterService {
           const gj = (await res.json()) as GeoJSON.FeatureCollection
           const coords = extractLineCoords(gj)
           if (coords.length >= 2) {
-            const eleStats = computeElevationStats(coords)
-            return {
-              coordinates: coords,
-              distanceM: Math.round(computeGeodesicLengthMeters(coords)),
-              ascentM: eleStats.ascentM,
-              descentM: eleStats.descentM,
-              source: 'online-brouter'
-            }
+            return finalizeGeoJsonRoute(gj, coords, 'online-brouter')
           }
         }
       } catch {
@@ -582,13 +1003,14 @@ export class BRouterService {
     let lastErrText = ''
     // Online BRouter fallback using our uploaded custom .brf profile (concurrency-limited & abortable)
     try {
-      let profileOnline = await this.ensureOnlineCustomProfile(profileMode)
+      const cacheKey = `${profileMode}:${climbPref}`
+      let profileOnline = await this.ensureOnlineCustomProfile(profileMode, climbPref)
       if (externalSignal?.aborted) {
         return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
       }
 
       let res = await this.runWithOnlineSlot(externalSignal, () => {
-        const url = `${ONLINE_BROUTER_URL}?lonlats=${lonlats}&profile=${profileOnline}&alternativeidx=0&format=geojson`
+        const url = `${ONLINE_BROUTER_URL}?lonlats=${lonlats}${nogosQuery}&profile=${profileOnline}&alternativeidx=0&format=geojson`
         return fetchWithProxy(url, { signal: makeSignal(onlineTimeoutMs) })
       })
 
@@ -602,13 +1024,13 @@ export class BRouterService {
         !externalSignal?.aborted &&
         (res.status === 404 || /profile.*not found|invalid profile/i.test(lastErrText))
       ) {
-        this.onlineProfileCache.delete(profileMode)
-        profileOnline = await this.ensureOnlineCustomProfile(profileMode)
+        this.onlineProfileCache.delete(cacheKey)
+        profileOnline = await this.ensureOnlineCustomProfile(profileMode, climbPref)
         if (externalSignal?.aborted) {
           return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
         }
         res = await this.runWithOnlineSlot(externalSignal, () => {
-          const url = `${ONLINE_BROUTER_URL}?lonlats=${lonlats}&profile=${profileOnline}&alternativeidx=0&format=geojson`
+          const url = `${ONLINE_BROUTER_URL}?lonlats=${lonlats}${nogosQuery}&profile=${profileOnline}&alternativeidx=0&format=geojson`
           return fetchWithProxy(url, { signal: makeSignal(onlineTimeoutMs) })
         })
         if (!res.ok) {
@@ -620,14 +1042,7 @@ export class BRouterService {
         const gj = (await res.json()) as GeoJSON.FeatureCollection
         const coords = extractLineCoords(gj)
         if (coords.length >= 2) {
-          const eleStats = computeElevationStats(coords)
-          return {
-            coordinates: coords,
-            distanceM: Math.round(computeGeodesicLengthMeters(coords)),
-            ascentM: eleStats.ascentM,
-            descentM: eleStats.descentM,
-            source: 'online-brouter'
-          }
+          return finalizeGeoJsonRoute(gj, coords, 'online-brouter')
         }
       }
 
@@ -638,22 +1053,19 @@ export class BRouterService {
         (directSpanM > 80000 || /watchdog|timeout/i.test(lastErrText))
       ) {
         const fallbackRes = await this.runWithOnlineSlot(externalSignal, () => {
-          const fallbackUrl = `${ONLINE_BROUTER_URL}?lonlats=${lonlats}&profile=${nativeProfile}&alternativeidx=0&format=geojson`
+          const fallbackUrl = `${ONLINE_BROUTER_URL}?lonlats=${lonlats}${nogosQuery}&profile=${nativeProfile}&alternativeidx=0&format=geojson`
           return fetchWithProxy(fallbackUrl, { signal: makeSignal(22000) })
         })
         if (fallbackRes.ok) {
           const gj = (await fallbackRes.json()) as GeoJSON.FeatureCollection
           const coords = extractLineCoords(gj)
           if (coords.length >= 2) {
-            const eleStats = computeElevationStats(coords)
-            return {
-              coordinates: coords,
-              distanceM: Math.round(computeGeodesicLengthMeters(coords)),
-              ascentM: eleStats.ascentM,
-              descentM: eleStats.descentM,
-              source: 'online-brouter',
-              warning: '超长跨区路段已切换服务器高速路网模型算路'
-            }
+            return finalizeGeoJsonRoute(
+              gj,
+              coords,
+              'online-brouter',
+              '超长跨区路段已切换服务器高速路网模型算路'
+            )
           }
         } else {
           lastErrText = (await fallbackRes.text().catch(() => '')).trim().slice(0, 160)

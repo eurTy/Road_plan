@@ -1,4 +1,5 @@
 import fs from 'fs'
+import http from 'http'
 import os from 'os'
 import path from 'path'
 import assert from 'assert'
@@ -17,12 +18,91 @@ const STUB_PNG = Buffer.from(
 
 async function main() {
   let app
+  let mockBrouterServer
   try {
+    mockBrouterServer = http.createServer((req, res) => {
+      const reqUrl = req.url || ''
+      if (reqUrl.includes('/brouter/profile/')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ profileid: 'custom_rp_e2e' }))
+        return
+      }
+      if (reqUrl.includes('/brouter?lonlats=')) {
+        const parsed = new URL(reqUrl, 'http://127.0.0.1')
+        const rawLonlats = parsed.searchParams.get('lonlats') || '116.39,39.9|116.41,39.91'
+        const pairs = rawLonlats.split('|').map((p) => p.split(',').map(Number))
+        const a = pairs[0] || [116.39, 39.9]
+        const b = pairs[pairs.length - 1] || [116.41, 39.91]
+        const pts2d = []
+        for (let i = 0; i <= 12; i++) {
+          const t = i / 12
+          pts2d.push([
+            a[0] + (b[0] - a[0]) * t + Math.sin(t * Math.PI) * 0.002,
+            a[1] + (b[1] - a[1]) * t
+          ])
+        }
+        let ele = 45
+        const coords = pts2d.map((pt, i) => {
+          if (i >= 4 && i <= 8) {
+            const prev = pts2d[i - 1]
+            const dM = Math.hypot((pt[0] - prev[0]) * 85000, (pt[1] - prev[1]) * 111000)
+            ele += Math.round(Math.max(15, dM * 0.12))
+          }
+          return [pt[0], pt[1], ele]
+        })
+        const messages = [
+          [
+            'Longitude',
+            'Latitude',
+            'Elevation',
+            'Distance',
+            'CostPerKm',
+            'ElevCost',
+            'TurnCost',
+            'NodeCost',
+            'InitialCost',
+            'WayTags'
+          ],
+          ...coords.slice(1).map((c, idx) => [
+            String(Math.round(c[0] * 1e6)),
+            String(Math.round(c[1] * 1e6)),
+            String(Math.round(c[2])),
+            idx < 3 ? '260' : '220',
+            '1100',
+            '0',
+            '0',
+            '0',
+            '0',
+            idx < 3 ? 'highway=primary bridge=yes' : 'highway=secondary'
+          ])
+        ]
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            type: 'FeatureCollection',
+            features: [
+              {
+                type: 'Feature',
+                properties: { messages },
+                geometry: { type: 'LineString', coordinates: coords }
+              }
+            ]
+          })
+        )
+        return
+      }
+      res.writeHead(404)
+      res.end('Not Found')
+    })
+    await new Promise((resolve) => mockBrouterServer.listen(0, '127.0.0.1', resolve))
+    const mockPort = mockBrouterServer.address().port
+
     app = await electron.launch({
       args: [path.join(rootDir, 'out/main/index.js'), `--user-data-dir=${tmpUserData}`],
       env: {
         ...process.env,
         ROADPLAN_ALLOW_MULTI_INSTANCE: '1',
+        ROADPLAN_BROUTER_URL: `http://127.0.0.1:${mockPort}/brouter`,
         HTTP_PROXY: 'http://127.0.0.1:7899',
         HTTPS_PROXY: 'http://127.0.0.1:7899'
       }
@@ -49,11 +129,23 @@ async function main() {
           .map((p) => p.split(',').map(Number))
         const a = pairs[0] || [116.39, 39.9]
         const b = pairs[pairs.length - 1] || [116.41, 39.91]
-        const coords = []
+        const pts2d = []
         for (let i = 0; i <= 12; i++) {
           const t = i / 12
-          coords.push([a[0] + (b[0] - a[0]) * t + Math.sin(t * Math.PI) * 0.002, a[1] + (b[1] - a[1]) * t, 45])
+          pts2d.push([
+            a[0] + (b[0] - a[0]) * t + Math.sin(t * Math.PI) * 0.002,
+            a[1] + (b[1] - a[1]) * t
+          ])
         }
+        let ele = 45
+        const coords = pts2d.map((pt, i) => {
+          if (i >= 4 && i <= 8) {
+            const prev = pts2d[i - 1]
+            const dM = Math.hypot((pt[0] - prev[0]) * 85000, (pt[1] - prev[1]) * 111000)
+            ele += Math.round(Math.max(15, dM * 0.12))
+          }
+          return [pt[0], pt[1], ele]
+        })
         return route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -123,6 +215,7 @@ async function main() {
     }
 
     await win.waitForSelector('text=途经点 (5)', { timeout: 8000 })
+    await win.locator('text=算路中...').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {})
     // Verify 4 legs exist (no dropped leg on fast consecutive clicks)
     await win.waitForFunction(
       () => document.querySelectorAll('select[class*="text-[11px]"]').length >= 4,
@@ -157,7 +250,8 @@ async function main() {
 
     // 3b. Right-click route line -> insert mid-route waypoint + interactive segment reshape (Esc cancel + click drop stress)
     const findRouteMidpointScreen = async () => {
-      await win.waitForTimeout(150)
+      await win.locator('text=算路中...').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {})
+      await win.waitForTimeout(180)
       return win.evaluate(() => {
         const m = window.__roadplanMap
         if (!m) return null
@@ -178,14 +272,24 @@ async function main() {
             }
           }
         }
-        // Prefer candidate farthest from any waypoint marker and clear of SearchBox
+        // Prefer candidate directly hitting canvas & planner-route-line, farthest from any waypoint marker
+        const canvasEl = m.getCanvas()
         let best = null
         let bestDist = -1
         for (const c of candidates) {
           const pt = m.project(c)
           const vx = rect.left + pt.x
           const vy = rect.top + pt.y
-          if (pt.x < 50 || pt.x > rect.width - 50 || pt.y < 110 || pt.y > rect.height - 60) continue
+          if (pt.x < 50 || pt.x > rect.width - 50 || pt.y < 90 || pt.y > rect.height - 50) continue
+          if (document.elementFromPoint(vx, vy) !== canvasEl) continue
+          const hitCheck = m.queryRenderedFeatures(
+            [
+              [pt.x - 2, pt.y - 2],
+              [pt.x + 2, pt.y + 2]
+            ],
+            { layers: ['planner-route-line'] }
+          )
+          if (hitCheck.length === 0) continue
           const minD = markerCenters.reduce(
             (min, mc) => Math.min(min, Math.hypot(vx - mc.x, vy - mc.y)),
             Infinity
@@ -241,6 +345,26 @@ async function main() {
     }
     await win.waitForSelector('text=途经点 (5)', { timeout: 5000 })
 
+    // 3c. Right-click dynamic Nogo blacklist loop & Climb preference tiers
+    await win.locator('text=算路中...').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {})
+    const midPtNogo = await findRouteMidpointScreen()
+    assert(midPtNogo, 'Expected rendered route midpoint for add-nogo test')
+    await win.mouse.click(midPtNogo.x, midPtNogo.y, { button: 'right' })
+    await routeMenu.waitFor({ state: 'visible', timeout: 5000 })
+    await routeMenu.locator('[data-action="add-nogo"]').click()
+    await win.waitForSelector('text=禁行绕开点 (1)', { timeout: 5000 })
+    assert.strictEqual(await win.locator('[data-nogo-id]').count(), 1, 'Expected 1 nogo marker on map')
+    await win.locator('[data-testid="clear-nogos-btn"]').click()
+    await win.waitForTimeout(200)
+    assert.strictEqual(await win.locator('[data-nogo-id]').count(), 0, 'Expected nogo markers cleared')
+
+    await win.locator('[data-climb-pref="flat"]').click()
+    await win.waitForTimeout(120)
+    await win.locator('[data-climb-pref="climber"]').click()
+    await win.waitForTimeout(120)
+    await win.locator('[data-climb-pref="balanced"]').click()
+    await win.locator('text=算路中...').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {})
+
     // 4. Right-click waypoint 1 -> inspect cue options (no 危险/左转/右转/直行), save empty remark -> verify clean single badge
     await wp1.click({ button: 'right' })
     await win.waitForSelector('text=新增路点提示', { timeout: 5000 })
@@ -278,6 +402,45 @@ async function main() {
     await delButtons.nth(2).click()
     await win.waitForSelector('text=途经点 (2)', { timeout: 5000 })
 
+    // 6b. Bridge & Steep collapsed summaries -> expand on demand -> jump map & mark chart -> check-tick dismiss
+    assert.strictEqual(
+      await win.locator('[data-sidebar-risk="bridge"]').count(),
+      0,
+      'Sidebar bridge details should be collapsed by default'
+    )
+    assert.strictEqual(
+      await win.locator('[data-sidebar-risk="steep"]').count(),
+      0,
+      'Sidebar steep details should be collapsed by default'
+    )
+
+    const sidebarBridgeToggle = win.locator('[data-testid="sidebar-bridge-toggle"]').first()
+    await sidebarBridgeToggle.waitFor({ state: 'visible', timeout: 5000 })
+    await sidebarBridgeToggle.click()
+    await win.locator('[data-sidebar-risk="bridge"]').first().waitFor({ state: 'visible', timeout: 5000 })
+    await win.locator('[data-dismiss-risk="bridge"]').first().click()
+    await win.locator('[data-testid="sidebar-bridge-toggle"]').waitFor({ state: 'detached', timeout: 5000 })
+
+    const sidebarSteepToggle = win.locator('[data-testid="sidebar-steep-toggle"]').first()
+    await sidebarSteepToggle.waitFor({ state: 'visible', timeout: 5000 })
+    await sidebarSteepToggle.click()
+    await win.locator('[data-sidebar-risk="steep"]').first().waitFor({ state: 'visible', timeout: 5000 })
+    await sidebarSteepToggle.click()
+
+    const elevSteepToggle = win.locator('[data-testid="elevation-steep-toggle"]').first()
+    await elevSteepToggle.waitFor({ state: 'visible', timeout: 5000 })
+    await elevSteepToggle.click()
+    const elevSteepBadge = win.locator('[data-testid="elevation-steep-badge"]').first()
+    await elevSteepBadge.waitFor({ state: 'visible', timeout: 5000 })
+    await elevSteepBadge.click()
+    await win.locator('[data-testid="elevation-focused-pill"]').waitFor({ state: 'visible', timeout: 5000 })
+    await win.locator('[data-testid="risk-focus-marker"]').waitFor({ state: 'visible', timeout: 5000 })
+
+    await elevSteepToggle.click()
+    await win.locator('[data-testid="elevation-steep-popover"] [data-dismiss-risk="steep"]').first().click()
+    await win.locator('[data-testid="elevation-steep-toggle"]').waitFor({ state: 'detached', timeout: 5000 })
+    assert.strictEqual(await win.locator('[data-testid="risk-focus-marker"]').count(), 0, 'Dismissing focused steep should clear marker')
+
     // 7. Switch across all 6 basemaps and ensure 0 errors, no extra top-bar contour toggle, and preserved waypoints
     const basemapSelect = win.locator('header select')
     for (const id of ['cyclosm', 'strava-heatmap', 'esri-sat', 'amap-road', 'custom', 'osm']) {
@@ -302,6 +465,9 @@ async function main() {
   } finally {
     if (app) {
       await app.close()
+    }
+    if (mockBrouterServer) {
+      await new Promise((resolve) => mockBrouterServer.close(resolve))
     }
     fs.rmSync(tmpUserData, { recursive: true, force: true })
   }

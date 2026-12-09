@@ -1,3 +1,9 @@
+/**
+ * @file src/main/io/track-importer.ts
+ * @description 多格式原始运动轨迹解析与入库模块（FIT / GPX / TCX / ZIP）。
+ * 支持 Garmin FIT 二进制时间/停表事件解码、XML 轨迹分段读取、停表与速度/跳点异常检测，
+ * 以及基于 SHA-256 与起止时间/里程窗口的重复活动去重入库。
+ */
 import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'

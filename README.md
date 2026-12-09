@@ -84,6 +84,10 @@ npm run build
 # 运行 Playwright Electron 真实界面端到端测试（需先 npm run build）
 npm run test:e2e
 
+# 打包 Windows 单文件便携版 / Portable 版（免安装直接双击运行：dist/RoadPlan Studio-1.0.0-Portable.exe）
+$env:CSC_IDENTITY_AUTO_DISCOVERY="false"
+npm run build:win:portable
+
 # 打包 Windows 免安装目录版（dist/win-unpacked/RoadPlan Studio.exe）
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win:dir

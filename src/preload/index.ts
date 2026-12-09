@@ -1,3 +1,9 @@
+/**
+ * @file src/preload/index.ts
+ * @description Electron Preload 安全桥接脚本。
+ * 通过 `contextBridge.exposeInMainWorld('roadplan', api)` 向渲染进程暴露类型安全的
+ * IPC 调用方法集，严禁直接暴露 Node.js 或底层 ipcRenderer 对象。
+ */
 import { contextBridge, ipcRenderer } from 'electron'
 import { IPC, type RoadPlanAPI } from '../shared/ipc'
 
@@ -28,10 +34,10 @@ const api: RoadPlanAPI = {
   exportSanitizedFootprints: () => ipcRenderer.invoke(IPC.EXPORT_FOOTPRINTS_SANITIZED),
   exportRoute: (plan, format) => ipcRenderer.invoke(IPC.EXPORT_ROUTE, plan, format),
 
-  computeRoute: (waypoints, mode, requestKey) =>
-    ipcRenderer.invoke(IPC.ROUTE_COMPUTE, waypoints, mode, requestKey),
+  computeRoute: (waypoints, mode, requestKeyOrOpts) =>
+    ipcRenderer.invoke(IPC.ROUTE_COMPUTE, waypoints, mode, requestKeyOrOpts),
   cancelRoute: (requestKey) => ipcRenderer.invoke(IPC.ROUTE_CANCEL, requestKey),
-  previewRoute: (legs) => ipcRenderer.invoke(IPC.ROUTE_PREVIEW, legs),
+  previewRoute: (legs, options) => ipcRenderer.invoke(IPC.ROUTE_PREVIEW, legs, options),
   cancelPreviewRoute: () => ipcRenderer.invoke(IPC.ROUTE_CANCEL_PREVIEW),
   fetchRoadCandidates: (bbox) => ipcRenderer.invoke(IPC.ROUTE_ROAD_CANDIDATES, bbox),
   searchPlace: (query, options) => ipcRenderer.invoke(IPC.PLACE_SEARCH, query, options),

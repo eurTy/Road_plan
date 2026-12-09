@@ -1,3 +1,8 @@
+/**
+ * @file src/renderer/src/components/Modals.tsx
+ * @description 全局模态弹窗集合：隐私禁区（圆形/多边形）管理、版本快照与回滚、
+ * 离线 BRouter 引擎/网格包下载与服务启停控制台，以及脱敏审计交付报告弹窗。
+ */
 import React, { useEffect, useState } from 'react'
 import { CheckCircle2, Cpu, Download, History, Play, Shield, Square, Trash2, X } from 'lucide-react'
 import type { PrivacyZone } from '@shared/types'
@@ -59,9 +64,9 @@ export const Modals: React.FC = () => {
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-xl bg-slate-900 border border-slate-700 rounded-xl shadow-2xl overflow-hidden text-xs">
-        <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800">
+    <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className="w-full max-w-xl bg-[#262729] border border-neutral-700 rounded-xl shadow-2xl overflow-hidden text-xs">
+        <div className="flex items-center justify-between px-4 py-3 border-b border-neutral-700/80">
           <div className="font-semibold text-sm flex items-center gap-2">
             {activeModal === 'privacy' && (
               <>
@@ -92,32 +97,32 @@ export const Modals: React.FC = () => {
         <div className="p-4 max-h-[70vh] overflow-y-auto space-y-3">
           {activeModal === 'privacy' && (
             <>
-              <div className="p-2.5 rounded bg-slate-950/60 border border-slate-800 space-y-2">
-                <div className="font-medium text-slate-300">新增圆形隐私区（导出时整段裁切并留白）</div>
+              <div className="p-2.5 rounded bg-neutral-900/70 border border-neutral-700/80 space-y-2">
+                <div className="font-medium text-neutral-300">新增圆形隐私区（导出时整段裁切并留白）</div>
                 <div className="grid grid-cols-2 gap-2">
                   <input
                     value={zoneName}
                     onChange={(e) => setZoneName(e.target.value)}
                     placeholder="区域名称"
-                    className="bg-slate-900 border border-slate-700 rounded px-2 py-1"
+                    className="bg-neutral-800 border border-neutral-700 rounded px-2 py-1"
                   />
                   <input
                     value={zoneRadius}
                     onChange={(e) => setZoneRadius(e.target.value)}
                     placeholder="半径 (m)"
-                    className="bg-slate-900 border border-slate-700 rounded px-2 py-1 tabular-nums"
+                    className="bg-neutral-800 border border-neutral-700 rounded px-2 py-1 tabular-nums"
                   />
                   <input
                     value={zoneLon}
                     onChange={(e) => setZoneLon(e.target.value)}
                     placeholder="经度 WGS-84"
-                    className="bg-slate-900 border border-slate-700 rounded px-2 py-1 tabular-nums"
+                    className="bg-neutral-800 border border-neutral-700 rounded px-2 py-1 tabular-nums"
                   />
                   <input
                     value={zoneLat}
                     onChange={(e) => setZoneLat(e.target.value)}
                     placeholder="纬度 WGS-84"
-                    className="bg-slate-900 border border-slate-700 rounded px-2 py-1 tabular-nums"
+                    className="bg-neutral-800 border border-neutral-700 rounded px-2 py-1 tabular-nums"
                   />
                 </div>
                 <div className="flex gap-2">
@@ -133,7 +138,7 @@ export const Modals: React.FC = () => {
                       setActiveModal('none')
                       pushToast('请在地图上点击绘制多边形隐私区（双击闭合）', 'info')
                     }}
-                    className="flex-1 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium"
+                    className="flex-1 py-1.5 rounded bg-neutral-700 hover:bg-neutral-600 text-neutral-200 font-medium"
                   >
                     在地图上手绘多边形隐私区
                   </button>
@@ -144,11 +149,11 @@ export const Modals: React.FC = () => {
                 {(project?.privacyZones ?? []).map((z) => (
                   <div
                     key={z.zoneId}
-                    className="flex items-center justify-between p-2 rounded bg-slate-800/60 border border-slate-700"
+                    className="flex items-center justify-between p-2 rounded bg-neutral-800/70 border border-neutral-700"
                   >
                     <div>
-                      <div className="font-medium text-slate-200">{z.name}</div>
-                      <div className="text-[11px] text-slate-400">
+                      <div className="font-medium text-neutral-200">{z.name}</div>
+                      <div className="text-[11px] text-neutral-400">
                         {z.shapeType === 'circle' ? `圆形 · 半径 ${z.radiusM} m` : `多边形 · ${z.coordinates.length} 顶点`}
                       </div>
                     </div>
@@ -156,7 +161,7 @@ export const Modals: React.FC = () => {
                       onClick={async () => {
                         setProject(await window.roadplan.deletePrivacyZone(z.zoneId))
                       }}
-                      className="text-slate-400 hover:text-rose-400 p-1"
+                      className="text-neutral-400 hover:text-rose-400 p-1"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
@@ -173,7 +178,7 @@ export const Modals: React.FC = () => {
                   value={snapNote}
                   onChange={(e) => setSnapNote(e.target.value)}
                   placeholder="快照备注（如：完成朝阳段辅路核验）"
-                  className="flex-1 bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5"
+                  className="flex-1 bg-neutral-900 border border-neutral-700 rounded px-2.5 py-1.5"
                 />
                 <button
                   onClick={async () => {
@@ -196,11 +201,11 @@ export const Modals: React.FC = () => {
                 {(project?.releases ?? []).map((r) => (
                   <div
                     key={r.releaseId}
-                    className="p-2.5 rounded bg-slate-950/60 border border-slate-800 flex items-center justify-between gap-2"
+                    className="p-2.5 rounded bg-neutral-900/70 border border-neutral-700/80 flex items-center justify-between gap-2"
                   >
                     <div className="min-w-0">
-                      <div className="font-medium text-slate-200 truncate">{r.note}</div>
-                      <div className="text-[10px] text-slate-400 tabular-nums">
+                      <div className="font-medium text-neutral-200 truncate">{r.note}</div>
+                      <div className="text-[10px] text-neutral-400 tabular-nums">
                         {r.acceptedSegmentsCount} 段 · {(r.acceptedLengthM / 1000).toFixed(2)} km · SHA:{' '}
                         {r.fileSha256.slice(0, 12)}...
                       </div>
@@ -218,7 +223,7 @@ export const Modals: React.FC = () => {
                         }
                       }}
                       disabled={busy}
-                      className="px-2.5 py-1 rounded bg-slate-800 hover:bg-amber-600 hover:text-slate-950 font-medium shrink-0"
+                      className="px-2.5 py-1 rounded bg-neutral-700 hover:bg-amber-600 hover:text-neutral-950 font-medium shrink-0"
                     >
                       回滚此版
                     </button>
@@ -230,7 +235,7 @@ export const Modals: React.FC = () => {
 
           {activeModal === 'brouter' && brouterStatus && (
             <>
-              <div className="p-3 rounded bg-slate-950/60 border border-slate-800 space-y-1.5">
+              <div className="p-3 rounded bg-neutral-900/70 border border-neutral-700/80 space-y-1.5">
                 <div>
                   Java 环境：
                   <span className={brouterStatus.javaAvailable ? 'text-emerald-400' : 'text-rose-400'}>
@@ -305,8 +310,8 @@ export const Modals: React.FC = () => {
                 )}
               </div>
 
-              <div className="space-y-1.5 pt-2 border-t border-slate-800">
-                <div className="font-medium text-slate-300">下载国内常用离线 .rd5 路由网格</div>
+              <div className="space-y-1.5 pt-2 border-t border-neutral-700/80">
+                <div className="font-medium text-neutral-300">下载国内常用离线 .rd5 路由网格</div>
                 <div className="grid grid-cols-2 gap-1.5">
                   {CHINA_COMMON_SEGMENTS.map((seg) => {
                     const installed = brouterStatus.installedSegments.includes(seg.name)
@@ -328,7 +333,7 @@ export const Modals: React.FC = () => {
                         className={`p-2 rounded border text-left ${
                           installed
                             ? 'bg-emerald-950/40 border-emerald-700 text-emerald-300'
-                            : 'bg-slate-800/70 border-slate-700 hover:bg-slate-700'
+                            : 'bg-neutral-800/80 border-neutral-700 hover:bg-neutral-700'
                         }`}
                       >
                         <div className="font-medium">{seg.label}</div>
@@ -346,7 +351,7 @@ export const Modals: React.FC = () => {
               <div className="p-2.5 rounded bg-emerald-950/40 border border-emerald-800 text-emerald-200">
                 已严格按白名单导出脱敏足迹（仅含 2D 坐标与 kind / passes 属性）及完整校验报告。
               </div>
-              <div className="space-y-1 bg-slate-950/70 p-2.5 rounded border border-slate-800 tabular-nums">
+              <div className="space-y-1 bg-neutral-900/75 p-2.5 rounded border border-neutral-700/80 tabular-nums">
                 <div>正式线段：{lastAuditReport.acceptedSegmentsCount} 段</div>
                 <div>核验里程：{(lastAuditReport.verifiedLengthM / 1000).toFixed(2)} km</div>
                 <div>隐私裁切影响：{lastAuditReport.clippedSegmentsCount} 段</div>

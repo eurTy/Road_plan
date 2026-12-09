@@ -2,14 +2,22 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { BRouterService } from '../main/routing/brouter-service'
+import {
+  applyClimbPreferenceToBrf,
+  auditRouteRisks,
+  BRouterService,
+  formatNogosParam
+} from '../main/routing/brouter-service'
 import * as netFetch from '../main/routing/net-fetch'
+import { detectSteepGradeRisks, resolveRiskDistanceSpan } from '../shared/geo'
+import { useAppStore } from '../renderer/src/store/useAppStore'
+import type { Coord, FootprintSegment, RouteLeg } from '../shared/types'
 
 afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('BRouter China Cycling Profiles & Online Upload', () => {
+describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Blacklist', () => {
   const profilesDir = path.resolve(process.cwd(), 'resources', 'profiles')
 
   it('validates cycling-frontage-first.brf and cycling-main-road.brf rules and lookup vocabulary', () => {
@@ -17,6 +25,13 @@ describe('BRouter China Cycling Profiles & Online Upload', () => {
       const content = fs.readFileSync(path.join(profilesDir, file), 'utf8')
       expect(content).toContain('assign badoneway =')
       expect(content).toContain('assign oneway_extra =')
+      expect(content).toContain('assign is_motor_tunnel =')
+      expect(content).toContain('assign is_motor_bridge =')
+      expect(content).toContain('assign is_motor_trunk =')
+      expect(content).toContain('classifier_motor_bridge')
+      expect(content).toContain('assign elevationpenaltybuffer = 5')
+      expect(content).toContain('assign uphillcostfactor =')
+      expect(content).toContain('assign downhillcostfactor =')
       expect(content).toContain('highway=trunk|trunk_link')
       expect(content).toContain('highway=motorway|motorway_link')
       expect(content).toContain('considerTurnRestrictions = false')
@@ -29,6 +44,7 @@ describe('BRouter China Cycling Profiles & Online Upload', () => {
       expect(executableLines).toContain('and highway= not route=ferry')
       expect(executableLines).toContain('highway=proposed|abandoned|construction')
       expect(executableLines).toContain('else 10000')
+      expect(executableLines).toContain('else 3.8')
       expect(executableLines).not.toContain('else 4.0')
     }
 
@@ -38,11 +54,138 @@ describe('BRouter China Cycling Profiles & Online Upload', () => {
     expect(mainRoadContent).not.toMatch(/maxspeed=.*(?:65|75|85|95)/)
   })
 
-  it('uploads custom .brf to brouter.de, caches profileid, and retries once if evicted', async () => {
+  it('dynamically rewrites uphill/downhill costs for flat, balanced, and climber tiers', () => {
+    const base = fs.readFileSync(path.join(profilesDir, 'cycling-frontage-first.brf'), 'utf8')
+    expect(applyClimbPreferenceToBrf(base, 'balanced')).toBe(base)
+
+    const flat = applyClimbPreferenceToBrf(base, 'flat')
+    expect(flat).toContain('assign uphillcost = 145')
+    expect(flat).toContain('assign uphillcutoff = 0.8')
+    expect(flat).toContain('assign downhillcost = 60')
+
+    const climber = applyClimbPreferenceToBrf(base, 'climber')
+    expect(climber).toContain('assign uphillcost = 18')
+    expect(climber).toContain('assign uphillcutoff = 3.5')
+    expect(climber).toContain('assign downhillcost = 15')
+  })
+
+  it('formats nearby nogo points and filters distant points outside route bounding box', () => {
+    const param = formatNogosParam(
+      [
+        [121.48, 31.23],
+        [121.51, 31.24]
+      ],
+      [
+        { id: 'n1', lon: 121.495, lat: 31.235, radiusM: 120 },
+        { id: 'n2', lon: 114.48, lat: 36.61, radiusM: 150 } // far away in Handan, filtered out
+      ]
+    )
+    expect(param).toBe('121.495000,31.235000,120')
+  })
+
+  it('audits true contraflow, unverified tunnels (with .gpkg footprint exemption), and steep grades without false positives', () => {
+    // Build 5 vertices (~400m apart -> ~1.6km total), including a 10% climb on the final 400m
+    const coords: Coord[] = [
+      [121.48, 31.23, 10],
+      [121.484, 31.23, 10], // row 1: two-way road with reversedirection=yes (NOT contraflow!)
+      [121.488, 31.23, 10], // row 2: true contraflow (oneway=yes reversedirection=yes, 160m)
+      [121.492, 31.23, 12], // row 3: unverified tunnel (tunnel=yes, 380m)
+      [121.496, 31.23, 52] // row 4: 40m climb over ~381m (~10.5% steep uphill)
+    ]
+
+    const gj: GeoJSON.FeatureCollection = {
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          properties: {
+            messages: [
+              ['Longitude', 'Latitude', 'Elevation', 'Distance', 'CostPerKm', 'ElevCost', 'TurnCost', 'NodeCost', 'InitialCost', 'WayTags'],
+              ['121484000', '31230000', '10', '380', '1100', '0', '0', '0', '0', 'highway=tertiary surface=asphalt reversedirection=yes'],
+              ['121488000', '31230000', '10', '160', '4800', '0', '0', '0', '0', 'highway=secondary oneway=yes reversedirection=yes'],
+              ['121492000', '31230000', '12', '380', '6500', '0', '0', '0', '1800', 'highway=primary tunnel=yes'],
+              ['121496000', '31230000', '52', '381', '1200', '4200', '0', '0', '0', 'highway=secondary']
+            ]
+          },
+          geometry: {
+            type: 'LineString',
+            coordinates: coords
+          }
+        }
+      ]
+    }
+
+    const audit1 = auditRouteRisks(gj, coords)
+    expect(audit1.needsManualVerify).toBe(true)
+    expect(audit1.risks.map((r) => r.kind)).toEqual(['contraflow', 'tunnel', 'steep'])
+    expect(audit1.risks.find((r) => r.kind === 'contraflow')?.distanceM).toBe(160)
+    expect(audit1.risks.find((r) => r.kind === 'steep')?.maxGradePct).toBeGreaterThanOrEqual(9.5)
+
+    // Now provide an 'accepted' historical footprint covering the tunnel [121.488..121.492, 31.23]
+    const acceptedTunnelFootprint: FootprintSegment = {
+      segmentId: 'seg_hist_tunnel',
+      status: 'accepted',
+      kind: 'cycling',
+      roadRole: 'main',
+      direction: 'bidirectional',
+      layerLevel: 0,
+      passes: 2,
+      lengthM: 400,
+      osmWayIds: [],
+      journeyId: null,
+      recordId: null,
+      notes: '',
+      coordinates: [
+        [121.488, 31.23],
+        [121.492, 31.23]
+      ],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    }
+
+    const audit2 = auditRouteRisks(gj, coords, [acceptedTunnelFootprint])
+    expect(audit2.needsManualVerify).toBe(false)
+    expect(audit2.risks.map((r) => r.kind)).toEqual(['contraflow', 'steep'])
+
+    // Verify shared steep-grade span resolver produces accurate cumulative distance offsets across legs
+    const steep = detectSteepGradeRisks(coords)[0]
+    expect(steep).toBeDefined()
+    const leg0: RouteLeg = {
+      id: 'l0',
+      fromIndex: 0,
+      toIndex: 1,
+      mode: 'cycle-frontage',
+      coordinates: [
+        [121.47, 31.23, 10],
+        [121.48, 31.23, 10] // ~950m offset leg
+      ],
+      distanceM: 950,
+      ascentM: 0,
+      descentM: 0
+    }
+    const leg1: RouteLeg = {
+      id: 'l1',
+      fromIndex: 1,
+      toIndex: 2,
+      mode: 'cycle-frontage',
+      coordinates: coords,
+      distanceM: 1520,
+      ascentM: 42,
+      descentM: 0,
+      risks: audit2.risks
+    }
+    const span = resolveRiskDistanceSpan([leg0, leg1], 1, steep)
+    expect(span.startDistM).toBeGreaterThan(1900)
+    expect(span.endDistM).toBeGreaterThan(span.startDistM)
+    expect(span.midLon).toBeCloseTo(121.494, 2)
+  })
+
+  it('uploads custom .brf to brouter.de, forwards nogos & climbPreference, caches profileid, and retries once if evicted', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'roadplan-brouter-'))
     const service = new BRouterService(tmpDir, profilesDir)
 
     let uploadCount = 0
+    let lastUploadedBody = ''
     let routeCalls = 0
     const sampleGeoJson = {
       type: 'FeatureCollection',
@@ -61,17 +204,19 @@ describe('BRouter China Cycling Profiles & Online Upload', () => {
       ]
     }
 
-    vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url) => {
+    vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url, init) => {
       if (url.includes('/brouter/profile/')) {
         uploadCount++
+        lastUploadedBody = String(init?.body ?? '')
         return new Response(JSON.stringify({ profileid: `custom_rp_mock_${uploadCount}` }), {
           status: 200
         })
       }
       routeCalls++
-      // Simulate first route call encountering an evicted profile (400), triggering re-upload retry
+      expect(url).toContain('nogos=118.090000,24.585000,120')
+      // Simulate first route call encountering an evicted profile (404), triggering re-upload retry
       if (routeCalls === 1) {
-        return new Response('Profile not found', { status: 400 })
+        return new Response('Profile not found', { status: 404 })
       }
       expect(url).toContain('profile=custom_rp_mock_2')
       return new Response(JSON.stringify(sampleGeoJson), { status: 200 })
@@ -82,14 +227,75 @@ describe('BRouter China Cycling Profiles & Online Upload', () => {
         [118.0865, 24.579],
         [118.0955, 24.5918]
       ],
-      'cycle-frontage'
+      'cycle-frontage',
+      {
+        climbPreference: 'flat',
+        nogos: [{ id: 'ng1', lon: 118.09, lat: 24.585, radiusM: 120 }]
+      }
     )
 
     expect(uploadCount).toBe(2)
+    expect(lastUploadedBody).toContain('assign uphillcost = 145')
     expect(routeCalls).toBe(2)
     expect(res.source).toBe('online-brouter')
     expect(res.coordinates.length).toBe(2)
 
     fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  it('dismisses individual bridge and steep risks cleanly and updates focusedRisk & needsManualVerify', () => {
+    const steepRisk = {
+      kind: 'steep' as const,
+      label: '陡上坡 10.5% (380m)',
+      distanceM: 380,
+      maxGradePct: 10.5,
+      coordinates: [
+        [121.48, 31.23, 10],
+        [121.484, 31.23, 50]
+      ] as Coord[]
+    }
+    const bridgeRisk = {
+      kind: 'bridge' as const,
+      label: '跨江/干线大桥 750m · 请核实通行',
+      distanceM: 750,
+      coordinates: [
+        [121.484, 31.23, 50],
+        [121.492, 31.23, 50]
+      ] as Coord[]
+    }
+    useAppStore.setState({
+      legs: [
+        {
+          id: 'leg_dismiss_test',
+          fromIndex: 0,
+          toIndex: 1,
+          mode: 'cycle-main',
+          coordinates: [
+            [121.48, 31.23, 10],
+            [121.484, 31.23, 50],
+            [121.492, 31.23, 50]
+          ],
+          distanceM: 1130,
+          ascentM: 40,
+          descentM: 0,
+          needsManualVerify: true,
+          risks: [steepRisk, bridgeRisk]
+        }
+      ]
+    })
+
+    useAppStore.getState().focusRiskSegment(0, bridgeRisk)
+    expect(useAppStore.getState().focusedRisk?.kind).toBe('bridge')
+
+    // Dismiss bridge warning -> focusedRisk clears and needsManualVerify clears
+    useAppStore.getState().dismissLegRisk(0, bridgeRisk)
+    const afterBridge = useAppStore.getState()
+    expect(afterBridge.legs[0].risks?.map((r) => r.kind)).toEqual(['steep'])
+    expect(afterBridge.legs[0].needsManualVerify).toBeUndefined()
+    expect(afterBridge.focusedRisk).toBeNull()
+
+    // Dismiss steep warning -> risks becomes explicit [] (not undefined) so it stays dismissed
+    useAppStore.getState().dismissLegRisk(0, steepRisk)
+    expect(useAppStore.getState().legs[0].risks).toEqual([])
   })
 })

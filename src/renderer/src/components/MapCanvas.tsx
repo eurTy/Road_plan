@@ -1,3 +1,12 @@
+/**
+ * @file src/renderer/src/components/MapCanvas.tsx
+ * @description MapLibre GL 核心地图画布与交互控制器。
+ * 职责涵盖：
+ * - 底图挂载、内联 Web Worker 初始化、DEM 等高线协议注册与 GCJ-02 实时坐标系对齐
+ * - 路书标点、标记拖拽（220ms 防抖与 >60km 橡皮筋降级）、右键路段切分/拉动改道及避让点标定
+ * - TerraDraw 手绘折线（Survey）与多边形隐私禁区绘制交互
+ * - 足迹正式线（分级透明度）、草线/挂起线、风险段与高程联动高亮渲染
+ */
 import React, { useEffect, useRef, useState } from 'react'
 import * as maplibregl from 'maplibre-gl'
 import maplibreWorkerCode from 'maplibre-gl/dist/maplibre-gl-worker.mjs?raw'
@@ -136,9 +145,12 @@ export const MapCanvas: React.FC = () => {
   const mapRef = useRef<maplibregl.Map | null>(null)
   const waypointMarkersRef = useRef<Map<string, WaypointMarkerEntry>>(new Map())
   const cueMarkersRef = useRef<maplibregl.Marker[]>([])
+  const nogoMarkersRef = useRef<maplibregl.Marker[]>([])
   const searchMarkersRef = useRef<maplibregl.Marker[]>([])
   const suppressMapClickUntilRef = useRef(0)
   const hoverMarkerRef = useRef<maplibregl.Marker | null>(null)
+  const riskFocusMarkerRef = useRef<maplibregl.Marker | null>(null)
+  const lastRiskFocusSeqRef = useRef<number>(0)
   const drawRef = useRef<TerraDraw | null>(null)
   const styleLoadedRef = useRef(false)
   const appliedBasemapRef = useRef<BasemapId | null>(null)
@@ -256,8 +268,12 @@ export const MapCanvas: React.FC = () => {
       if (!liveSpans || liveSpans.reqLegs.length === 0 || liveSpans.overPreviewLimit) return
 
       lastPreviewReqCoordRef.current = { wpId, lon: target[0], lat: target[1] }
+      const stNow = useAppStore.getState()
       void window.roadplan
-        .previewRoute(liveSpans.reqLegs)
+        .previewRoute(liveSpans.reqLegs, {
+          climbPreference: stNow.climbPreference,
+          nogos: stNow.nogoPoints.length > 0 ? stNow.nogoPoints : undefined
+        })
         .then((res) => {
           if (myGen !== previewGenRef.current || res.aborted) return
           const prevRaw = liveSpans.hasPrev ? res.coordinatesList[0] : undefined
@@ -379,9 +395,11 @@ export const MapCanvas: React.FC = () => {
   const legs = useAppStore((s) => s.legs)
   const waypoints = useAppStore((s) => s.waypoints)
   const cuePoints = useAppStore((s) => s.cuePoints)
+  const nogoPoints = useAppStore((s) => s.nogoPoints)
   const searchResults = useAppStore((s) => s.searchResults)
   const selectedSearchId = useAppStore((s) => s.selectedSearchId)
   const hoverCoord = useAppStore((s) => s.hoverCoord)
+  const focusedRisk = useAppStore((s) => s.focusedRisk)
   const selectedSegmentId = useAppStore((s) => s.selectedSegmentId)
 
   const showOfficialFootprints = useAppStore((s) => s.showOfficialFootprints)
@@ -462,7 +480,9 @@ export const MapCanvas: React.FC = () => {
         [e.point.x + 8, e.point.y + 8]
       ]
       const hits = map.queryRenderedFeatures(box, {
-        layers: ['planner-route-line', 'planner-route-casing'].filter((id) => Boolean(map.getLayer(id)))
+        layers: ['planner-risks-line', 'planner-route-line', 'planner-route-casing'].filter((id) =>
+          Boolean(map.getLayer(id))
+        )
       })
       if (hits.length === 0) return
       e.preventDefault()
@@ -503,7 +523,9 @@ export const MapCanvas: React.FC = () => {
         return
       }
       if (!styleLoadedRef.current) return
-      const checkLayers = ['draft-segments-line', 'planner-route-line'].filter((id) => Boolean(map.getLayer(id)))
+      const checkLayers = ['draft-segments-line', 'planner-risks-line', 'planner-route-line'].filter((id) =>
+        Boolean(map.getLayer(id))
+      )
       if (checkLayers.length === 0) {
         map.getCanvas().style.cursor = ''
         return
@@ -511,7 +533,7 @@ export const MapCanvas: React.FC = () => {
       const hits = map.queryRenderedFeatures(e.point, { layers: checkLayers })
       if (hits.some((h) => h.layer.id === 'draft-segments-line')) {
         map.getCanvas().style.cursor = 'pointer'
-      } else if (hits.some((h) => h.layer.id === 'planner-route-line')) {
+      } else if (hits.some((h) => h.layer.id === 'planner-route-line' || h.layer.id === 'planner-risks-line')) {
         map.getCanvas().style.cursor = 'crosshair'
       } else {
         map.getCanvas().style.cursor = ''
@@ -598,6 +620,12 @@ export const MapCanvas: React.FC = () => {
       waypointMarkersRef.current.clear()
       for (const m of cueMarkersRef.current) m.remove()
       cueMarkersRef.current = []
+      for (const m of nogoMarkersRef.current) m.remove()
+      nogoMarkersRef.current = []
+      if (riskFocusMarkerRef.current) {
+        riskFocusMarkerRef.current.remove()
+        riskFocusMarkerRef.current = null
+      }
       map.remove()
       mapRef.current = null
     }
@@ -1018,7 +1046,85 @@ export const MapCanvas: React.FC = () => {
         }))
     }
     src.setData(transformGeoJSONForDisplay(routeFc, activeCrs))
+
+    const riskSrc = map.getSource('planner-risks') as maplibregl.GeoJSONSource | undefined
+    if (riskSrc) {
+      const riskFeatures: GeoJSON.Feature[] = []
+      legs.forEach((l, legIdx) => {
+        for (const r of l.risks ?? []) {
+          if (r.coordinates.length < 2) continue
+          riskFeatures.push({
+            type: 'Feature',
+            properties: {
+              legIndex: legIdx,
+              kind: r.kind,
+              label: r.label
+            },
+            geometry: {
+              type: 'LineString',
+              coordinates: r.coordinates.map((c) => [c[0], c[1]])
+            }
+          })
+        }
+      })
+      riskSrc.setData(
+        transformGeoJSONForDisplay({ type: 'FeatureCollection', features: riskFeatures }, activeCrs)
+      )
+    }
   }, [legs, activeCrs, styleEpoch])
+
+  // Sync Nogo prohibition circles and quick-remove markers
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map) return
+    for (const m of nogoMarkersRef.current) m.remove()
+    nogoMarkersRef.current = []
+
+    if (styleLoadedRef.current) {
+      const nogoSrc = map.getSource('planner-nogos') as maplibregl.GeoJSONSource | undefined
+      if (nogoSrc) {
+        const feats: GeoJSON.Feature[] =
+          mode === 'planner'
+            ? nogoPoints.map((n) =>
+                turf.circle([n.lon, n.lat], Math.max(0.02, (n.radiusM || 120) / 1000), {
+                  steps: 32,
+                  units: 'kilometers'
+                })
+              )
+            : []
+        nogoSrc.setData(
+          transformGeoJSONForDisplay({ type: 'FeatureCollection', features: feats }, activeCrs)
+        )
+      }
+    }
+
+    if (mode !== 'planner') return
+    nogoPoints.forEach((n) => {
+      const disp = activeCrs === 'GCJ02' ? wgs84ToGcj02Coord([n.lon, n.lat]) : [n.lon, n.lat]
+      const wrapper = document.createElement('div')
+      wrapper.setAttribute('data-nogo-id', n.id)
+      const badge = document.createElement('div')
+      badge.className =
+        'w-5 h-5 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center shadow-md border border-white cursor-pointer hover:bg-rose-500'
+      badge.textContent = '禁'
+      badge.title = `${n.label || '禁行绕开'} (${n.radiusM}m) · 点击移除`
+      wrapper.appendChild(badge)
+
+      const handleRemove = (ev: MouseEvent) => {
+        ev.preventDefault()
+        ev.stopPropagation()
+        suppressMapClick(240)
+        void useAppStore.getState().removeNogoPoint(n.id)
+      }
+      wrapper.addEventListener('click', handleRemove)
+      wrapper.addEventListener('contextmenu', handleRemove)
+
+      const marker = new maplibregl.Marker({ element: wrapper, anchor: 'center' })
+        .setLngLat([disp[0], disp[1]])
+        .addTo(map)
+      nogoMarkersRef.current.push(marker)
+    })
+  }, [nogoPoints, mode, activeCrs, styleEpoch])
 
   // Cancel segment reshape on Escape key
   useEffect(() => {
@@ -1317,6 +1423,68 @@ export const MapCanvas: React.FC = () => {
     map.easeTo({ center: [disp[0], disp[1]], duration: 60, essential: true })
   }, [hoverCoord, activeCrs, styleEpoch])
 
+  // Sync Risk / Steep Focus Marker & Fly Camera when clicked in Elevation Chart or Sidebar
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map) return
+    if (!focusedRisk || mode !== 'planner') {
+      if (riskFocusMarkerRef.current) {
+        riskFocusMarkerRef.current.remove()
+        riskFocusMarkerRef.current = null
+      }
+      return
+    }
+
+    const disp =
+      activeCrs === 'GCJ02'
+        ? wgs84ToGcj02Coord([focusedRisk.midLon, focusedRisk.midLat])
+        : [focusedRisk.midLon, focusedRisk.midLat]
+
+    const color =
+      focusedRisk.kind === 'contraflow'
+        ? '#ef4444'
+        : focusedRisk.kind === 'steep'
+          ? '#d946ef'
+          : '#f59e0b'
+
+    if (riskFocusMarkerRef.current) {
+      riskFocusMarkerRef.current.remove()
+      riskFocusMarkerRef.current = null
+    }
+
+    const wrapper = document.createElement('div')
+    wrapper.setAttribute('data-testid', 'risk-focus-marker')
+    wrapper.className = 'flex flex-col items-center pointer-events-auto cursor-pointer'
+    const tag = document.createElement('div')
+    tag.className =
+      'mb-1 px-1.5 py-0.5 rounded text-[10px] font-semibold text-white shadow-lg border border-white/80 whitespace-nowrap'
+    tag.style.backgroundColor = color
+    tag.textContent = focusedRisk.label
+    const ring = document.createElement('div')
+    ring.className = 'w-5 h-5 rounded-full border-2 border-white shadow-lg flex items-center justify-center animate-pulse'
+    ring.style.backgroundColor = color
+    const core = document.createElement('div')
+    core.className = 'w-2 h-2 rounded-full bg-white'
+    ring.appendChild(core)
+    wrapper.appendChild(tag)
+    wrapper.appendChild(ring)
+
+    wrapper.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      suppressMapClick(240)
+      useAppStore.getState().clearFocusedRisk()
+    })
+
+    riskFocusMarkerRef.current = new maplibregl.Marker({ element: wrapper, anchor: 'bottom' })
+      .setLngLat([disp[0], disp[1]])
+      .addTo(map)
+
+    if (focusedRisk.focusSeq !== lastRiskFocusSeqRef.current) {
+      lastRiskFocusSeqRef.current = focusedRisk.focusSeq
+      map.flyTo({ center: [disp[0], disp[1]], zoom: Math.max(15, map.getZoom()), duration: 500 })
+    }
+  }, [focusedRisk, mode, activeCrs, styleEpoch])
+
   // Expose map bounds helper via window for inspecting road candidates
   useEffect(() => {
     ;(window as unknown as { __roadplanMap?: maplibregl.Map }).__roadplanMap = mapRef.current ?? undefined
@@ -1328,13 +1496,13 @@ export const MapCanvas: React.FC = () => {
         <div
           data-testid="reshape-banner"
           onClick={(e) => e.stopPropagation()}
-          className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-900/95 border border-sky-500/70 shadow-xl text-xs text-sky-200"
+          className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#262729]/95 border border-sky-500/70 shadow-xl text-xs text-sky-200"
         >
           <span>移动路段中：移动鼠标预览路线，左键点击确认落点，按 Esc 取消</span>
           <button
             type="button"
             onClick={() => cancelActiveReshape(true)}
-            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px]"
+            className="px-2 py-0.5 rounded bg-neutral-700 hover:bg-neutral-600 text-neutral-200 text-[11px]"
           >
             取消
           </button>
@@ -1346,13 +1514,13 @@ export const MapCanvas: React.FC = () => {
           data-testid="route-context-menu"
           style={{
             left: Math.max(12, Math.min(routeMenu.x, (containerRef.current?.clientWidth ?? 600) - 210)),
-            top: Math.max(12, Math.min(routeMenu.y, (containerRef.current?.clientHeight ?? 400) - 160))
+            top: Math.max(12, Math.min(routeMenu.y, (containerRef.current?.clientHeight ?? 400) - 200))
           }}
           onClick={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.preventDefault()}
-          className="absolute z-30 w-48 py-1 rounded-lg bg-slate-900/95 backdrop-blur border border-slate-700 shadow-2xl text-xs text-slate-200 overflow-hidden"
+          className="absolute z-30 w-48 py-1 rounded-lg bg-[#262729]/95 backdrop-blur border border-neutral-700 shadow-2xl text-xs text-neutral-200 overflow-hidden"
         >
-          <div className="px-3 py-1 text-[10px] text-slate-400 border-b border-slate-800 flex items-center justify-between">
+          <div className="px-3 py-1 text-[10px] text-neutral-400 border-b border-neutral-700/80 flex items-center justify-between">
             <span>分段 {routeMenu.legIndex + 1} · {(routeMenu.distanceM / 1000).toFixed(1)} km</span>
             <button
               type="button"
@@ -1402,6 +1570,21 @@ export const MapCanvas: React.FC = () => {
           >
             <span>移动/改道该路段</span>
             <span className="text-[10px] text-slate-500">拖拉改线</span>
+          </button>
+          <button
+            type="button"
+            data-action="add-nogo"
+            onClick={() => {
+              const target = routeMenu
+              setRouteMenu(null)
+              void useAppStore
+                .getState()
+                .addNogoPoint(target.lon, target.lat, '禁行绕开', 120)
+            }}
+            className="w-full text-left px-3 py-2 hover:bg-rose-600/20 hover:text-rose-300 border-t border-slate-800 flex items-center justify-between transition"
+          >
+            <span>标记此处禁行绕开</span>
+            <span className="text-[10px] text-rose-400/80">自动绕行</span>
           </button>
           <button
             type="button"
@@ -1458,9 +1641,9 @@ export const MapCanvas: React.FC = () => {
             }
             setCueEditor(null)
           }}
-          className="absolute z-30 w-56 p-2.5 rounded-lg bg-slate-900/95 backdrop-blur border border-slate-700 shadow-2xl text-xs space-y-2"
+          className="absolute z-30 w-56 p-2.5 rounded-lg bg-[#262729]/95 backdrop-blur border border-neutral-700 shadow-2xl text-xs space-y-2"
         >
-          <div className="flex items-center justify-between font-semibold text-slate-200">
+          <div className="flex items-center justify-between font-semibold text-neutral-200">
             <span className="flex items-center gap-1.5">
               <span
                 className="w-2.5 h-2.5 rounded-full inline-block"
@@ -1471,7 +1654,7 @@ export const MapCanvas: React.FC = () => {
             <button
               type="button"
               onClick={() => setCueEditor(null)}
-              className="text-slate-400 hover:text-white text-[11px]"
+              className="text-neutral-400 hover:text-white text-[11px]"
             >
               ✕
             </button>
@@ -1492,7 +1675,7 @@ export const MapCanvas: React.FC = () => {
               })
             }}
             placeholder="选填备注（留空仅显示分类标签）..."
-            className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+            className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-xs text-neutral-100 focus:outline-none focus:border-sky-500"
           />
           <select
             value={cueEditor.type}
@@ -1501,7 +1684,7 @@ export const MapCanvas: React.FC = () => {
                 prev ? { ...prev, type: e.target.value as CuePoint['type'], manualType: true } : null
               )
             }
-            className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+            className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-xs text-neutral-200"
           >
             {(Object.keys(CUE_TYPE_META) as CuePoint['type'][]).map((t) => (
               <option key={t} value={t}>

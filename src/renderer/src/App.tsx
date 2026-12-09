@@ -1,3 +1,9 @@
+/**
+ * @file src/renderer/src/App.tsx
+ * @description RoadPlan Studio 顶层应用外壳组件。
+ * 负责顶部工具栏（模式切换、底图与图层面板、项目打开/新建/保存、BRouter 离线管理入口）、
+ * 全局快捷键（`Ctrl+Z` / `Ctrl+Y` 撤销重做）绑定，以及左侧边栏、主地图画布与底部海拔抽屉布局。
+ */
 import React, { useEffect, useState } from 'react'
 import {
   ChevronDown,
@@ -15,7 +21,7 @@ import {
 import { gcj02ToWgs84Coord } from '@shared/coords'
 import { BASEMAPS } from '@shared/opacity'
 import type { BasemapId } from '@shared/types'
-import { ElevationChart } from './components/ElevationChart'
+import { ElevationChart, ElevationHeaderBadges } from './components/ElevationChart'
 import { FootprintSidebar } from './components/FootprintSidebar'
 import { MapCanvas } from './components/MapCanvas'
 import { Modals } from './components/Modals'
@@ -87,30 +93,30 @@ export const App: React.FC = () => {
   return (
     <div
       className={`w-screen h-screen flex flex-col overflow-hidden ${
-        isDark ? 'bg-slate-950 text-slate-100' : 'bg-slate-100 text-slate-900'
+        isDark ? 'bg-[#1e1f22] text-neutral-100' : 'bg-[#2c2e33] text-neutral-100'
       }`}
     >
       {/* Top Studio Header */}
       <header
         className={`h-12 px-3 flex items-center justify-between border-b shrink-0 ${
-          isDark ? 'bg-slate-900/95 border-slate-800' : 'bg-white border-slate-200'
+          isDark ? 'bg-[#262729] border-neutral-700/80' : 'bg-[#323438] border-neutral-600'
         }`}
       >
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2 font-semibold text-sm tracking-tight">
             <Compass className="w-5 h-5 text-emerald-400" />
             <span>RoadPlan Studio</span>
-            <span className="text-[11px] font-normal text-slate-400 hidden sm:inline">迹路工作台</span>
+            <span className="text-[11px] font-normal text-neutral-400 hidden sm:inline">迹路工作台</span>
           </div>
 
           {/* Dual-Mode Switcher */}
-          <div className="flex items-center bg-slate-950/60 p-0.5 rounded-lg border border-slate-800 text-xs">
+          <div className="flex items-center bg-neutral-900/80 p-0.5 rounded-lg border border-neutral-700 text-xs">
             <button
               onClick={() => setMode('planner')}
               className={`flex items-center gap-1.5 px-3 py-1 rounded-md font-medium transition ${
                 mode === 'planner'
                   ? 'bg-emerald-600 text-white shadow'
-                  : 'text-slate-400 hover:text-slate-200'
+                  : 'text-neutral-400 hover:text-neutral-200'
               }`}
             >
               <Route className="w-3.5 h-3.5" /> 路书规划
@@ -120,7 +126,7 @@ export const App: React.FC = () => {
               className={`flex items-center gap-1.5 px-3 py-1 rounded-md font-medium transition ${
                 mode === 'footprint'
                   ? 'bg-orange-600 text-white shadow'
-                  : 'text-slate-400 hover:text-slate-200'
+                  : 'text-neutral-400 hover:text-neutral-200'
               }`}
             >
               <Layers className="w-3.5 h-3.5" /> 历史足迹台账
@@ -140,7 +146,7 @@ export const App: React.FC = () => {
               }
             }}
             title={project?.filePath ?? '打开 GeoPackage'}
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200"
           >
             <FolderOpen className="w-3.5 h-3.5 text-sky-400" /> 打开 .gpkg
           </button>
@@ -152,21 +158,21 @@ export const App: React.FC = () => {
                 pushToast(`已新建主档 ${res.filePath}`, 'success')
               }
             }}
-            className="flex items-center gap-1 px-2 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+            className="flex items-center gap-1 px-2 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200"
           >
             <PlusSquare className="w-3.5 h-3.5 text-emerald-400" /> 新建
           </button>
 
           {/* Basemap Switcher */}
-          <div className="flex items-center gap-1 bg-slate-800/80 border border-slate-700 rounded px-2 py-1">
-            <MapIcon className="w-3.5 h-3.5 text-slate-400" />
+          <div className="flex items-center gap-1 bg-neutral-800 border border-neutral-700 rounded px-2 py-1">
+            <MapIcon className="w-3.5 h-3.5 text-neutral-400" />
             <select
               value={basemapId}
               onChange={(e) => setBasemapId(e.target.value as BasemapId)}
-              className="bg-transparent text-xs focus:outline-none text-slate-200"
+              className="bg-transparent text-xs focus:outline-none text-neutral-200"
             >
               {(Object.keys(BASEMAPS) as BasemapId[]).map((id) => (
-                <option key={id} value={id} className="bg-slate-900 text-slate-100">
+                <option key={id} value={id} className="bg-neutral-800 text-neutral-100">
                   {BASEMAPS[id].name}
                 </option>
               ))}
@@ -178,21 +184,21 @@ export const App: React.FC = () => {
               value={customTileUrl}
               onChange={(e) => setCustomTileUrl(e.target.value)}
               placeholder="输入 XYZ 瓦片 URL..."
-              className="w-44 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs"
+              className="w-44 bg-neutral-800 border border-neutral-700 rounded px-2 py-1 text-xs"
             />
           )}
 
           <button
             onClick={() => setActiveModal('brouter')}
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200"
           >
             <Cpu className="w-3.5 h-3.5 text-emerald-400" /> 离线算路
           </button>
 
           <button
             onClick={toggleTheme}
-            title="切换深/浅色主题"
-            className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+            title="切换深/浅灰界面亮度"
+            className="p-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-300"
           >
             {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
           </button>
@@ -202,11 +208,7 @@ export const App: React.FC = () => {
       {/* Main Split Body */}
       <div className="flex-1 flex min-h-0">
         {/* Left Workbench Sidebar */}
-        <aside
-          className={`w-80 shrink-0 border-r flex flex-col min-h-0 ${
-            isDark ? 'bg-slate-900/90 border-slate-800' : 'bg-white border-slate-200'
-          }`}
-        >
+        <aside className="w-80 shrink-0 border-r border-neutral-700/80 bg-[#262729] text-neutral-100 flex flex-col min-h-0">
           {mode === 'planner' ? <PlannerSidebar /> : <FootprintSidebar />}
         </aside>
 
@@ -220,13 +222,13 @@ export const App: React.FC = () => {
             <div className="absolute top-3 left-3 z-10 flex flex-col gap-1.5">
               <button
                 onClick={() => setShowLayerMenu(!showLayerMenu)}
-                className="px-2.5 py-1.5 rounded-lg bg-slate-900/90 backdrop-blur border border-slate-700 text-xs font-medium text-slate-200 shadow-lg flex items-center gap-1.5"
+                className="px-2.5 py-1.5 rounded-lg bg-[#262729]/95 backdrop-blur border border-neutral-700 text-xs font-medium text-neutral-200 shadow-lg flex items-center gap-1.5"
               >
                 <Layers className="w-3.5 h-3.5 text-orange-400" /> 图层叠加控制
               </button>
 
               {showLayerMenu && (
-                <div className="p-2.5 rounded-lg bg-slate-900/95 backdrop-blur border border-slate-700 text-xs space-y-2 shadow-xl w-64">
+                <div className="p-2.5 rounded-lg bg-[#262729]/95 backdrop-blur border border-neutral-700 text-xs space-y-2 shadow-xl w-64">
                   <label className="flex items-center justify-between cursor-pointer">
                     <span>正式足迹底图</span>
                     <input
@@ -267,7 +269,7 @@ export const App: React.FC = () => {
                       onChange={() => toggleLayer('showLegend')}
                     />
                   </label>
-                  <div className="pt-1.5 border-t border-slate-800 space-y-1.5">
+                  <div className="pt-1.5 border-t border-neutral-700/80 space-y-1.5">
                     <button
                       onClick={() => {
                         const mapObj = (
@@ -302,7 +304,7 @@ export const App: React.FC = () => {
                         value={heatmapTileUrl}
                         onChange={(e) => setHeatmapTileUrl(e.target.value)}
                         placeholder="自定义热图 XYZ URL (选填)"
-                        className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[10px] text-slate-200 focus:outline-none focus:border-blue-500"
+                        className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-[10px] text-neutral-200 focus:outline-none focus:border-blue-500"
                       />
                     )}
                   </div>
@@ -312,8 +314,8 @@ export const App: React.FC = () => {
 
             {/* Section 9 Legend (Bottom-Left of Map) */}
             {showLegend && (
-              <div className="absolute bottom-3 left-3 z-10 p-2.5 rounded-lg bg-slate-900/90 backdrop-blur border border-slate-700 text-[11px] text-slate-200 shadow-lg space-y-1 pointer-events-none">
-                <div className="font-semibold text-slate-300 mb-1">足迹图例 (Section 9)</div>
+              <div className="absolute bottom-3 left-3 z-10 p-2.5 rounded-lg bg-[#262729]/92 backdrop-blur border border-neutral-700 text-[11px] text-neutral-200 shadow-lg space-y-1 pointer-events-none">
+                <div className="font-semibold text-neutral-300 mb-1">足迹图例 (Section 9)</div>
                 <div className="flex items-center gap-2">
                   <span className="w-5 h-1 rounded bg-orange-600 opacity-[0.625]" />
                   <span>道路/骑行 1 次 (62.5%)</span>
@@ -346,7 +348,7 @@ export const App: React.FC = () => {
                         ? 'bg-amber-950/90 border-amber-700 text-amber-200'
                         : t.type === 'success'
                           ? 'bg-emerald-950/90 border-emerald-700 text-emerald-200'
-                          : 'bg-slate-900/90 border-slate-700 text-slate-200'
+                          : 'bg-[#262729]/95 border-neutral-700 text-neutral-200'
                   }`}
                 >
                   {t.message}
@@ -359,14 +361,19 @@ export const App: React.FC = () => {
           {mode === 'planner' && (
             <div
               className={`border-t transition-all shrink-0 ${
-                isDark ? 'bg-slate-900/95 border-slate-800' : 'bg-white border-slate-200'
+                isDark ? 'bg-[#262729] border-neutral-700/80' : 'bg-[#323438] border-neutral-600'
               } ${showElevationDrawer ? 'h-40' : 'h-8'}`}
             >
-              <div className="h-8 px-3 flex items-center justify-between border-b border-slate-800/60 text-xs">
-                <span className="font-medium text-slate-300">海拔与坡度剖面图 (悬停同步地图坐标)</span>
+              <div className="h-8 px-3 flex items-center justify-between gap-2 border-b border-neutral-700/70 text-xs relative">
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <span className="font-medium text-neutral-300 shrink-0">
+                    海拔与坡度剖面图 (悬停同步地图坐标)
+                  </span>
+                  <ElevationHeaderBadges />
+                </div>
                 <button
                   onClick={() => toggleLayer('showElevationDrawer')}
-                  className="text-slate-400 hover:text-white flex items-center gap-1"
+                  className="text-neutral-400 hover:text-white flex items-center gap-1 shrink-0"
                 >
                   {showElevationDrawer ? (
                     <>

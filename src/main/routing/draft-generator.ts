@@ -1,3 +1,9 @@
+/**
+ * @file src/main/routing/draft-generator.ts
+ * @description 轨迹草线（Draft Candidate）生成器。
+ * 按停表断点切分后的子轨迹采样控制点并调用 BRouter 吸附至骑行路网，
+ * 同时校检 `decisions` 撤回锁定哈希（geom_hash）防止已撤回草线复活。
+ */
 import crypto from 'crypto'
 import * as turf from '@turf/turf'
 import { computeGeodesicLengthMeters, computeGeometryHash } from '../../shared/geo'

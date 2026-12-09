@@ -1,6 +1,14 @@
+/**
+ * @file src/renderer/src/components/PlannerSidebar.tsx
+ * @description 路书规划模式侧边栏面板。
+ * 提供路线名称编辑、全局与分段骑行策略切换（辅路/主路/渡轮/手绘）、爬坡偏好与避让点管理、
+ * 途经点顺序调整/插点/合并/返程、风险路段定位审计、码表路点提示管理及 GPX/FIT/GeoJSON 导出。
+ */
 import React, { useState } from 'react'
 import {
+  AlertTriangle,
   ArrowUpDown,
+  Ban,
   Check,
   ChevronDown,
   ChevronUp,
@@ -9,6 +17,7 @@ import {
   Flag,
   GitMerge,
   GripVertical,
+  Mountain,
   Pencil,
   Plus,
   Redo2,
@@ -21,7 +30,7 @@ import {
 } from 'lucide-react'
 import { wgs84ToGcj02Coord } from '@shared/coords'
 import { CUE_TYPE_META, inferCueTypeFromText } from '@shared/opacity'
-import type { CuePoint, RoutingMode } from '@shared/types'
+import type { ClimbPreference, CuePoint, RouteRiskSegment, RoutingMode } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
 
 const MODE_LABELS: Record<RoutingMode, string> = {
@@ -31,11 +40,22 @@ const MODE_LABELS: Record<RoutingMode, string> = {
   freehand: '手绘折线 (Survey)'
 }
 
+const CLIMB_PREF_OPTIONS: Array<{ value: ClimbPreference; label: string; desc: string }> = [
+  { value: 'flat', label: '避坡平缓', desc: '加重爬坡惩罚，优先绕行平缓路段' },
+  { value: 'balanced', label: '均衡标准', desc: '兼顾爬升与绕行距离' },
+  { value: 'climber', label: '爬坡挑战', desc: '降低坡度惩罚，允许直接翻越山岭' }
+]
+
 export const PlannerSidebar: React.FC = () => {
   const routeName = useAppStore((s) => s.routeName)
   const setRouteName = useAppStore((s) => s.setRouteName)
   const defaultRoutingMode = useAppStore((s) => s.defaultRoutingMode)
   const setDefaultRoutingMode = useAppStore((s) => s.setDefaultRoutingMode)
+  const climbPreference = useAppStore((s) => s.climbPreference)
+  const setClimbPreference = useAppStore((s) => s.setClimbPreference)
+  const nogoPoints = useAppStore((s) => s.nogoPoints)
+  const removeNogoPoint = useAppStore((s) => s.removeNogoPoint)
+  const clearNogoPoints = useAppStore((s) => s.clearNogoPoints)
   const waypoints = useAppStore((s) => s.waypoints)
   const legs = useAppStore((s) => s.legs)
   const cuePoints = useAppStore((s) => s.cuePoints)
@@ -63,6 +83,9 @@ export const PlannerSidebar: React.FC = () => {
   const getRoutePlan = useAppStore((s) => s.getRoutePlan)
   const setProject = useAppStore((s) => s.setProject)
   const pushToast = useAppStore((s) => s.pushToast)
+  const focusRiskSegment = useAppStore((s) => s.focusRiskSegment)
+  const focusedRisk = useAppStore((s) => s.focusedRisk)
+  const dismissLegRisk = useAppStore((s) => s.dismissLegRisk)
 
   const [cueName, setCueName] = useState('')
   const [cueType, setCueType] = useState<CuePoint['type']>('water')
@@ -75,6 +98,8 @@ export const PlannerSidebar: React.FC = () => {
   const [insertModeOpen, setInsertModeOpen] = useState(false)
   const [mergeModeOpen, setMergeModeOpen] = useState(false)
   const [selectedLegIndices, setSelectedLegIndices] = useState<number[]>([])
+  const [expandedSteepLegs, setExpandedSteepLegs] = useState<Record<string, boolean>>({})
+  const [expandedBridgeLegs, setExpandedBridgeLegs] = useState<Record<string, boolean>>({})
 
   const plan = getRoutePlan()
 
@@ -172,6 +197,10 @@ export const PlannerSidebar: React.FC = () => {
     map.flyTo({ center: [disp[0], disp[1]], zoom: Math.max(13, map.getZoom()), duration: 450 })
   }
 
+  const flyToRiskSegment = (legIndex: number, risk: RouteRiskSegment) => {
+    focusRiskSegment(legIndex, risk)
+  }
+
   const toggleLegForMerge = (idx: number) => {
     setSelectedLegIndices((prev) =>
       prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx].sort((a, b) => a - b)
@@ -198,32 +227,32 @@ export const PlannerSidebar: React.FC = () => {
   return (
     <div className="flex flex-col h-full text-xs">
       {/* Route Name & Summary */}
-      <div className="p-3 border-b border-slate-800 space-y-2.5">
+      <div className="p-3 border-b border-neutral-700/80 space-y-2.5">
         <div className="flex items-center gap-2">
           <Route className="w-4 h-4 text-emerald-400 shrink-0" />
           <input
             value={routeName}
             onChange={(e) => setRouteName(e.target.value)}
-            className="w-full bg-slate-900/80 border border-slate-700 rounded px-2 py-1 text-xs font-medium focus:outline-none focus:border-emerald-500"
+            className="w-full bg-neutral-900/80 border border-neutral-700 rounded px-2 py-1 text-xs font-medium focus:outline-none focus:border-emerald-500"
             placeholder="输入路书名称..."
           />
         </div>
 
-        <div className="grid grid-cols-3 gap-1.5 bg-slate-900/60 rounded-lg p-2 border border-slate-800/80">
+        <div className="grid grid-cols-3 gap-1.5 bg-neutral-900/65 rounded-lg p-2 border border-neutral-700/80">
           <div>
-            <div className="text-[10px] text-slate-400">总里程</div>
+            <div className="text-[10px] text-neutral-400">总里程</div>
             <div className="text-sm font-semibold tabular-nums text-emerald-400">
               {(plan.totalDistanceM / 1000).toFixed(2)} km
             </div>
           </div>
           <div>
-            <div className="text-[10px] text-slate-400">累计爬升</div>
+            <div className="text-[10px] text-neutral-400">累计爬升</div>
             <div className="text-sm font-semibold tabular-nums text-amber-400">
               +{plan.totalAscentM} m
             </div>
           </div>
           <div>
-            <div className="text-[10px] text-slate-400">累计下降</div>
+            <div className="text-[10px] text-neutral-400">累计下降</div>
             <div className="text-sm font-semibold tabular-nums text-sky-400">
               -{plan.totalDescentM} m
             </div>
@@ -232,11 +261,11 @@ export const PlannerSidebar: React.FC = () => {
 
         {/* Default Mode & Tools */}
         <div className="space-y-1.5">
-          <label className="text-[11px] text-slate-400 block">默认新路段算路策略</label>
+          <label className="text-[11px] text-neutral-400 block">默认新路段算路策略</label>
           <select
             value={defaultRoutingMode}
             onChange={(e) => setDefaultRoutingMode(e.target.value as RoutingMode)}
-            className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-xs focus:outline-none focus:border-emerald-500"
+            className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1.5 text-xs focus:outline-none focus:border-emerald-500"
           >
             {(Object.keys(MODE_LABELS) as RoutingMode[]).map((m) => (
               <option key={m} value={m}>
@@ -246,12 +275,36 @@ export const PlannerSidebar: React.FC = () => {
           </select>
         </div>
 
+        <div className="space-y-1">
+          <label className="text-[11px] text-neutral-400 flex items-center gap-1">
+            <Mountain className="w-3 h-3 text-amber-400" /> 爬坡与地形偏好
+          </label>
+          <div className="grid grid-cols-3 gap-1 bg-neutral-900/85 p-1 rounded border border-neutral-700/80">
+            {CLIMB_PREF_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                data-climb-pref={opt.value}
+                title={opt.desc}
+                onClick={() => void setClimbPreference(opt.value)}
+                className={`py-1 rounded text-[11px] font-medium transition ${
+                  climbPreference === opt.value
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-700/70'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
         <div className="flex items-center gap-1.5">
           <button
             onClick={undoPlanner}
             disabled={undoStack.length === 0}
             title="撤销 (Ctrl+Z)"
-            className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40"
+            className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 disabled:opacity-40"
           >
             <Undo2 className="w-3.5 h-3.5" /> 撤销
           </button>
@@ -259,7 +312,7 @@ export const PlannerSidebar: React.FC = () => {
             onClick={redoPlanner}
             disabled={redoStack.length === 0}
             title="重做 (Ctrl+Y)"
-            className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40"
+            className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 disabled:opacity-40"
           >
             <Redo2 className="w-3.5 h-3.5" /> 重做
           </button>
@@ -267,7 +320,7 @@ export const PlannerSidebar: React.FC = () => {
             onClick={() => void reverseRoute()}
             disabled={waypoints.length < 2}
             title="反转起终点"
-            className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40"
+            className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 disabled:opacity-40"
           >
             <ArrowUpDown className="w-3.5 h-3.5" /> 返程
           </button>
@@ -275,7 +328,7 @@ export const PlannerSidebar: React.FC = () => {
             onClick={clearRoute}
             disabled={waypoints.length === 0}
             title="清空路线"
-            className="p-1.5 rounded bg-slate-800 hover:bg-rose-900/60 text-rose-400 disabled:opacity-40"
+            className="p-1.5 rounded bg-neutral-700/80 hover:bg-rose-900/60 text-rose-400 disabled:opacity-40"
           >
             <RotateCcw className="w-3.5 h-3.5" />
           </button>
@@ -286,7 +339,7 @@ export const PlannerSidebar: React.FC = () => {
           className={`w-full flex items-center justify-center gap-1.5 py-1.5 rounded font-medium border transition ${
             isDrawingFreehand
               ? 'bg-pink-600/20 border-pink-500 text-pink-300'
-              : 'bg-slate-800/80 border-slate-700 hover:bg-slate-700 text-slate-200'
+              : 'bg-neutral-700/70 border-neutral-600 hover:bg-neutral-600/80 text-neutral-100'
           }`}
         >
           <Pencil className="w-3.5 h-3.5" />
@@ -412,7 +465,7 @@ export const PlannerSidebar: React.FC = () => {
           )}
 
           {waypoints.length === 0 ? (
-            <div className="p-3 rounded-lg bg-slate-900/50 border border-dashed border-slate-700 text-slate-400 text-[11px] leading-relaxed">
+            <div className="p-3 rounded-lg bg-neutral-900/55 border border-dashed border-neutral-600 text-neutral-400 text-[11px] leading-relaxed">
               在右侧地图上点击添加起点与途经点；拖拽节点可实时重算，点击已生成路线上任意位置可插入中间控制点。
             </div>
           ) : (
@@ -437,10 +490,10 @@ export const PlannerSidebar: React.FC = () => {
                       setDragIndex(null)
                       setDragOverIndex(null)
                     }}
-                    className={`flex items-center justify-between bg-slate-900/80 border rounded px-2 py-1.5 transition ${
+                    className={`flex items-center justify-between bg-neutral-900/75 border rounded px-2 py-1.5 transition ${
                       dragOverIndex === idx && dragIndex !== idx
                         ? 'border-sky-400 bg-sky-950/40'
-                        : 'border-slate-800'
+                        : 'border-neutral-700/80'
                     }`}
                   >
                     <div className="flex items-center gap-1.5 min-w-0">
@@ -500,49 +553,256 @@ export const PlannerSidebar: React.FC = () => {
                   </div>
 
                   {legs[idx] && (
-                    <div className="ml-3 pl-2.5 border-l-2 border-slate-700 flex items-center justify-between gap-1.5 py-0.5">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        {mergeModeOpen && (
-                          <input
-                            type="checkbox"
-                            checked={selectedLegIndices.includes(idx)}
-                            onChange={() => toggleLegForMerge(idx)}
-                            title={`选择第 ${idx + 1} 段用于合并`}
-                            className="accent-emerald-500 shrink-0 cursor-pointer"
-                          />
-                        )}
-                        <select
-                          value={legs[idx].mode}
-                          onChange={(e) => void setLegMode(idx, e.target.value as RoutingMode)}
-                          className="bg-slate-900/90 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] text-slate-300 min-w-0"
-                        >
-                          {(Object.keys(MODE_LABELS) as RoutingMode[]).map((m) => (
-                            <option key={m} value={m}>
-                              {MODE_LABELS[m]}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {(insertModeOpen || pendingInsertLegIndex !== null) && (
-                          <button
-                            onClick={() =>
-                              setPendingInsertLegIndex(pendingInsertLegIndex === idx ? null : idx)
-                            }
-                            title="在此两节点之间插入途经点"
-                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium flex items-center gap-0.5 transition ${
-                              pendingInsertLegIndex === idx
-                                ? 'bg-sky-600 text-white'
-                                : 'bg-slate-800 hover:bg-slate-700 text-sky-400'
-                            }`}
+                    <div className="ml-3 pl-2.5 border-l-2 border-neutral-600 space-y-1 py-0.5">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {mergeModeOpen && (
+                            <input
+                              type="checkbox"
+                              checked={selectedLegIndices.includes(idx)}
+                              onChange={() => toggleLegForMerge(idx)}
+                              title={`选择第 ${idx + 1} 段用于合并`}
+                              className="accent-emerald-500 shrink-0 cursor-pointer"
+                            />
+                          )}
+                          <select
+                            value={legs[idx].mode}
+                            onChange={(e) => void setLegMode(idx, e.target.value as RoutingMode)}
+                            className="bg-neutral-900/90 border border-neutral-700 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 min-w-0"
                           >
-                            <Plus className="w-2.5 h-2.5" /> 插入
-                          </button>
-                        )}
-                        <span className="tabular-nums text-[11px] text-slate-400">
-                          {(legs[idx].distanceM / 1000).toFixed(2)} km
-                        </span>
+                            {(Object.keys(MODE_LABELS) as RoutingMode[]).map((m) => (
+                              <option key={m} value={m}>
+                                {MODE_LABELS[m]}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {(insertModeOpen || pendingInsertLegIndex !== null) && (
+                            <button
+                              onClick={() =>
+                                setPendingInsertLegIndex(pendingInsertLegIndex === idx ? null : idx)
+                              }
+                              title="在此两节点之间插入途经点"
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-medium flex items-center gap-0.5 transition ${
+                                pendingInsertLegIndex === idx
+                                  ? 'bg-sky-600 text-white'
+                                  : 'bg-slate-800 hover:bg-slate-700 text-sky-400'
+                              }`}
+                            >
+                              <Plus className="w-2.5 h-2.5" /> 插入
+                            </button>
+                          )}
+                          <span className="tabular-nums text-[11px] text-slate-400">
+                            {(legs[idx].distanceM / 1000).toFixed(2)} km
+                          </span>
+                        </div>
                       </div>
+                      {legs[idx].risks && legs[idx].risks!.length > 0 && (() => {
+                        const legRisks = legs[idx].risks!
+                        const directRisks = legRisks.filter((r) => r.kind !== 'steep' && r.kind !== 'bridge')
+                        const bridgeRisks = legRisks.filter((r) => r.kind === 'bridge')
+                        const steepRisks = legRisks.filter((r) => r.kind === 'steep')
+                        const legKey = legs[idx].id
+                        const isBridgeOpen = Boolean(expandedBridgeLegs[legKey])
+                        const isSteepOpen = Boolean(expandedSteepLegs[legKey])
+                        const maxSteepPct = steepRisks.reduce(
+                          (m, r) => Math.max(m, typeof r.maxGradePct === 'number' ? r.maxGradePct : 0),
+                          0
+                        )
+                        return (
+                          <div className="space-y-1">
+                            {(directRisks.length > 0 || bridgeRisks.length > 0 || steepRisks.length > 0) && (
+                              <div className="flex flex-wrap gap-1">
+                                {directRisks.map((risk, rIdx) => {
+                                  const isFocused =
+                                    focusedRisk?.legIndex === idx &&
+                                    focusedRisk.kind === risk.kind &&
+                                    focusedRisk.label === risk.label
+                                  const tone =
+                                    risk.kind === 'contraflow'
+                                      ? 'bg-rose-950/70 border-rose-500/50 text-rose-300'
+                                      : 'bg-amber-950/70 border-amber-500/50 text-amber-300'
+                                  return (
+                                    <div
+                                      key={`${risk.kind}_${rIdx}`}
+                                      className={`rounded border text-[10px] flex items-center transition overflow-hidden ${tone} ${
+                                        isFocused ? 'ring-1 ring-white/80' : ''
+                                      }`}
+                                    >
+                                      <button
+                                        type="button"
+                                        data-sidebar-risk={risk.kind}
+                                        onClick={() => flyToRiskSegment(idx, risk)}
+                                        title="点击跳转到地图位置并在海拔剖面图上标记"
+                                        className="px-1.5 py-0.5 flex items-center gap-1 hover:bg-white/10 transition min-w-0"
+                                      >
+                                        <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                                        <span className="truncate">{risk.label}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        data-dismiss-risk={risk.kind}
+                                        onClick={(e) => {
+                                          e.stopPropagation()
+                                          dismissLegRisk(idx, risk)
+                                        }}
+                                        title="核实已知悉，打勾消除此警示"
+                                        className="px-1 py-0.5 border-l border-current/25 hover:bg-emerald-600/80 hover:text-white transition flex items-center"
+                                      >
+                                        <Check className="w-2.5 h-2.5" />
+                                      </button>
+                                    </div>
+                                  )
+                                })}
+                                {bridgeRisks.length > 0 && (
+                                  <button
+                                    type="button"
+                                    data-testid="sidebar-bridge-toggle"
+                                    onClick={() =>
+                                      setExpandedBridgeLegs((prev) => ({
+                                        ...prev,
+                                        [legKey]: !prev[legKey]
+                                      }))
+                                    }
+                                    title="点击展开/收起本段桥梁核实明细"
+                                    className={`px-1.5 py-0.5 rounded border text-[10px] flex items-center gap-1 transition ${
+                                      isBridgeOpen
+                                        ? 'bg-amber-600/80 border-amber-400 text-white'
+                                        : 'bg-amber-950/60 border-amber-500/45 text-amber-300 hover:bg-amber-900/60'
+                                    }`}
+                                  >
+                                    <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                                    <span>桥梁 {bridgeRisks.length} 处</span>
+                                    {isBridgeOpen ? (
+                                      <ChevronUp className="w-2.5 h-2.5 shrink-0" />
+                                    ) : (
+                                      <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+                                    )}
+                                  </button>
+                                )}
+                                {steepRisks.length > 0 && (
+                                  <button
+                                    type="button"
+                                    data-testid="sidebar-steep-toggle"
+                                    onClick={() =>
+                                      setExpandedSteepLegs((prev) => ({
+                                        ...prev,
+                                        [legKey]: !prev[legKey]
+                                      }))
+                                    }
+                                    title="点击展开/收起本段陡坡明细"
+                                    className={`px-1.5 py-0.5 rounded border text-[10px] flex items-center gap-1 transition ${
+                                      isSteepOpen
+                                        ? 'bg-fuchsia-600/80 border-fuchsia-400 text-white'
+                                        : 'bg-fuchsia-950/60 border-fuchsia-500/45 text-fuchsia-300 hover:bg-fuchsia-900/60'
+                                    }`}
+                                  >
+                                    <Mountain className="w-2.5 h-2.5 shrink-0" />
+                                    <span>
+                                      陡坡 {steepRisks.length} 处
+                                      {maxSteepPct > 0 ? ` (最大 ${maxSteepPct.toFixed(1)}%)` : ''}
+                                    </span>
+                                    {isSteepOpen ? (
+                                      <ChevronUp className="w-2.5 h-2.5 shrink-0" />
+                                    ) : (
+                                      <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+                                    )}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                            {isBridgeOpen && bridgeRisks.length > 0 && (
+                              <div className="max-h-36 overflow-y-auto pr-0.5 space-y-1 pt-0.5">
+                                {bridgeRisks.map((risk, rIdx) => {
+                                  const isFocused =
+                                    focusedRisk?.legIndex === idx &&
+                                    focusedRisk.kind === 'bridge' &&
+                                    focusedRisk.label === risk.label
+                                  return (
+                                    <div
+                                      key={`bridge_${rIdx}`}
+                                      className={`rounded border flex items-center gap-1 bg-amber-950/60 border-amber-500/45 text-amber-200 overflow-hidden ${
+                                        isFocused ? 'ring-1 ring-white/80' : ''
+                                      }`}
+                                    >
+                                      <button
+                                        type="button"
+                                        data-sidebar-risk="bridge"
+                                        onClick={() => flyToRiskSegment(idx, risk)}
+                                        title="点击跳转到地图位置并在海拔剖面图上标记"
+                                        className="flex-1 min-w-0 px-1.5 py-0.5 text-[10px] flex items-center gap-1 text-left hover:bg-amber-900/50 transition"
+                                      >
+                                        <AlertTriangle className="w-2.5 h-2.5 shrink-0 text-amber-400" />
+                                        <span className="truncate">{risk.label}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        data-dismiss-risk="bridge"
+                                        onClick={(e) => {
+                                          e.stopPropagation()
+                                          dismissLegRisk(idx, risk)
+                                        }}
+                                        title="确认已知悉，打勾消除此警示"
+                                        aria-label="消除此桥梁警示"
+                                        className="px-1.5 py-0.5 border-l border-amber-500/30 hover:bg-emerald-600/80 text-amber-300 hover:text-white transition flex items-center gap-0.5 text-[10px] shrink-0"
+                                      >
+                                        <span className="w-3 h-3 rounded-sm border border-current/70 flex items-center justify-center">
+                                          <Check className="w-2 h-2" />
+                                        </span>
+                                      </button>
+                                    </div>
+                                  )
+                                })}
+                              </div>
+                            )}
+                            {isSteepOpen && steepRisks.length > 0 && (
+                              <div className="max-h-36 overflow-y-auto pr-0.5 space-y-1 pt-0.5">
+                                {steepRisks.map((risk, rIdx) => {
+                                  const isFocused =
+                                    focusedRisk?.legIndex === idx &&
+                                    focusedRisk.kind === 'steep' &&
+                                    focusedRisk.label === risk.label
+                                  return (
+                                    <div
+                                      key={`steep_${rIdx}`}
+                                      className={`rounded border flex items-center gap-1 bg-fuchsia-950/60 border-fuchsia-500/45 text-fuchsia-200 overflow-hidden ${
+                                        isFocused ? 'ring-1 ring-white/80' : ''
+                                      }`}
+                                    >
+                                      <button
+                                        type="button"
+                                        data-sidebar-risk="steep"
+                                        onClick={() => flyToRiskSegment(idx, risk)}
+                                        title="点击跳转到地图位置并在海拔剖面图上标记"
+                                        className="flex-1 min-w-0 px-1.5 py-0.5 text-[10px] flex items-center gap-1 text-left hover:bg-fuchsia-900/50 transition"
+                                      >
+                                        <Mountain className="w-2.5 h-2.5 shrink-0 text-fuchsia-400" />
+                                        <span className="truncate">{risk.label}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        data-dismiss-risk="steep"
+                                        onClick={(e) => {
+                                          e.stopPropagation()
+                                          dismissLegRisk(idx, risk)
+                                        }}
+                                        title="确认已知悉，打勾消除此警示"
+                                        aria-label="消除此陡坡警示"
+                                        className="px-1.5 py-0.5 border-l border-fuchsia-500/30 hover:bg-emerald-600/80 text-fuchsia-300 hover:text-white transition flex items-center gap-0.5 text-[10px] shrink-0"
+                                      >
+                                        <span className="w-3 h-3 rounded-sm border border-current/70 flex items-center justify-center">
+                                          <Check className="w-2 h-2" />
+                                        </span>
+                                      </button>
+                                    </div>
+                                  )
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })()}
                     </div>
                   )}
                 </div>
@@ -551,13 +811,58 @@ export const PlannerSidebar: React.FC = () => {
           )}
         </div>
 
+        {/* Nogo Blacklist Points */}
+        {nogoPoints.length > 0 && (
+          <div className="pt-2 border-t border-neutral-700/80">
+            <div className="font-semibold text-slate-300 mb-1.5 flex items-center justify-between">
+              <span className="flex items-center gap-1">
+                <Ban className="w-3.5 h-3.5 text-rose-400" /> 禁行绕开点 ({nogoPoints.length})
+              </span>
+              <button
+                type="button"
+                data-testid="clear-nogos-btn"
+                onClick={() => void clearNogoPoints()}
+                className="text-[10px] text-rose-400 hover:text-rose-300"
+              >
+                清空全部
+              </button>
+            </div>
+            <div className="space-y-1">
+              {nogoPoints.map((np) => (
+                <div
+                  key={np.id}
+                  onClick={() => flyToWaypoint(np)}
+                  title="点击定位至禁行绕开区"
+                  className="flex items-center justify-between bg-rose-950/30 hover:bg-rose-950/50 border border-rose-800/40 rounded px-2 py-1 text-[11px] cursor-pointer transition"
+                >
+                  <div className="truncate text-rose-200">
+                    {np.label || '禁行绕开'} · {np.lat.toFixed(4)}, {np.lon.toFixed(4)}
+                  </div>
+                  <button
+                    type="button"
+                    data-remove-nogo={np.id}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      void removeNogoPoint(np.id)
+                    }}
+                    title="移除禁行点"
+                    className="text-slate-400 hover:text-rose-400 p-0.5 shrink-0"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* Cue Points */}
-        <div className="pt-2 border-t border-slate-800">
-          <div className="font-semibold text-slate-300 mb-1.5 flex items-center justify-between">
+        <div className="pt-2 border-t border-neutral-700/80">
+          <div className="font-semibold text-neutral-300 mb-1.5 flex items-center justify-between">
             <span className="flex items-center gap-1">
               <Flag className="w-3.5 h-3.5 text-amber-400" /> 码表路点提示 ({cuePoints.length})
             </span>
-            <span className="text-[10px] font-normal text-slate-400">可右键点位/路线标注</span>
+            <span className="text-[10px] font-normal text-neutral-400">可右键点位/路线标注</span>
           </div>
           <div className="flex gap-1 mb-2">
             <input
@@ -571,7 +876,7 @@ export const PlannerSidebar: React.FC = () => {
                 }
               }}
               placeholder="选填备注（留空仅显示标签）..."
-              className="flex-1 min-w-0 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-[11px]"
+              className="flex-1 min-w-0 bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-[11px]"
             />
             <select
               value={cueType}
@@ -579,7 +884,7 @@ export const PlannerSidebar: React.FC = () => {
                 setCueType(e.target.value as CuePoint['type'])
                 setManualCueType(true)
               }}
-              className="bg-slate-900 border border-slate-700 rounded px-1 py-1 text-[11px]"
+              className="bg-neutral-900 border border-neutral-700 rounded px-1 py-1 text-[11px]"
             >
               {(Object.keys(CUE_TYPE_META) as CuePoint['type'][]).map((t) => (
                 <option key={t} value={t}>
@@ -693,7 +998,7 @@ export const PlannerSidebar: React.FC = () => {
       </div>
 
       {/* Export Footer */}
-      <div className="p-3 border-t border-slate-800 space-y-2 bg-slate-900/40">
+      <div className="p-3 border-t border-neutral-700/80 space-y-2 bg-neutral-900/55">
         <div className="grid grid-cols-3 gap-1.5">
           <button
             onClick={() => void handleExport('fit')}
@@ -703,13 +1008,13 @@ export const PlannerSidebar: React.FC = () => {
           </button>
           <button
             onClick={() => void handleExport('gpx')}
-            className="flex items-center justify-center gap-1 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium"
+            className="flex items-center justify-center gap-1 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200 font-medium"
           >
             <Download className="w-3.5 h-3.5" /> GPX
           </button>
           <button
             onClick={() => void handleExport('geojson')}
-            className="flex items-center justify-center gap-1 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium"
+            className="flex items-center justify-center gap-1 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200 font-medium"
           >
             <Download className="w-3.5 h-3.5" /> GeoJSON
           </button>
