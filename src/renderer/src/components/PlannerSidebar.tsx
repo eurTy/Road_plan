@@ -103,6 +103,8 @@ export const PlannerSidebar: React.FC = () => {
   const [selectedLegIndices, setSelectedLegIndices] = useState<number[]>([])
   const [expandedSteepLegs, setExpandedSteepLegs] = useState<Record<string, boolean>>({})
   const [expandedBridgeLegs, setExpandedBridgeLegs] = useState<Record<string, boolean>>({})
+  const [expandedTunnelLegs, setExpandedTunnelLegs] = useState<Record<string, boolean>>({})
+  const [expandedContraflowLegs, setExpandedContraflowLegs] = useState<Record<string, boolean>>({})
 
   const plan = getRoutePlan()
 
@@ -712,10 +714,13 @@ export const PlannerSidebar: React.FC = () => {
                       )}
                       {legs[idx].risks && legs[idx].risks!.length > 0 && (() => {
                         const legRisks = legs[idx].risks!
-                        const directRisks = legRisks.filter((r) => r.kind !== 'steep' && r.kind !== 'bridge')
+                        const contraflowRisks = legRisks.filter((r) => r.kind === 'contraflow')
+                        const tunnelRisks = legRisks.filter((r) => r.kind === 'tunnel')
                         const bridgeRisks = legRisks.filter((r) => r.kind === 'bridge')
                         const steepRisks = legRisks.filter((r) => r.kind === 'steep')
                         const legKey = legs[idx].id
+                        const isContraflowOpen = Boolean(expandedContraflowLegs[legKey])
+                        const isTunnelOpen = Boolean(expandedTunnelLegs[legKey])
                         const isBridgeOpen = Boolean(expandedBridgeLegs[legKey])
                         const isSteepOpen = Boolean(expandedSteepLegs[legKey])
                         const maxSteepPct = steepRisks.reduce(
@@ -724,58 +729,63 @@ export const PlannerSidebar: React.FC = () => {
                         )
                         return (
                           <div className="space-y-1">
-                            {(directRisks.length > 0 || bridgeRisks.length > 0 || steepRisks.length > 0) && (
+                            {(contraflowRisks.length > 0 ||
+                              tunnelRisks.length > 0 ||
+                              bridgeRisks.length > 0 ||
+                              steepRisks.length > 0) && (
                               <div className="flex flex-wrap gap-1">
-                                {directRisks.map((risk, rIdx) => {
-                                  const isFocused =
-                                    focusedRisk?.legIndex === idx &&
-                                    focusedRisk.kind === risk.kind &&
-                                    focusedRisk.label === risk.label
-                                  const tone =
-                                    risk.kind === 'contraflow'
-                                      ? 'bg-rose-950/70 border-rose-500/50 text-rose-300'
-                                      : 'bg-amber-950/70 border-amber-500/50 text-amber-300'
-                                  return (
-                                    <div
-                                      key={`${risk.kind}_${rIdx}`}
-                                      className={`rounded border text-[10px] flex items-center transition overflow-hidden ${tone} ${
-                                        isFocused ? 'ring-1 ring-white/80' : ''
-                                      }`}
-                                    >
-                                      <button
-                                        type="button"
-                                        data-sidebar-risk={risk.kind}
-                                        onClick={() => flyToRiskSegment(idx, risk)}
-                                        title="点击跳转到地图位置并在海拔剖面图上标记"
-                                        className="px-1.5 py-0.5 flex items-center gap-1 hover:bg-white/10 transition min-w-0"
-                                      >
-                                        <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
-                                        <span className="truncate">{risk.label}</span>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        data-avoid-risk={risk.kind}
-                                        onClick={(e) => avoidRiskSegment(e, risk)}
-                                        title="一键在该路段设避让点并自动绕行"
-                                        className="px-1.5 py-0.5 border-l border-current/25 hover:bg-rose-600/80 hover:text-white transition text-[10px] shrink-0"
-                                      >
-                                        绕开
-                                      </button>
-                                      <button
-                                        type="button"
-                                        data-dismiss-risk={risk.kind}
-                                        onClick={(e) => {
-                                          e.stopPropagation()
-                                          dismissLegRisk(idx, risk)
-                                        }}
-                                        title="核实已知悉，打勾消除此警示"
-                                        className="px-1 py-0.5 border-l border-current/25 hover:bg-emerald-600/80 hover:text-white transition flex items-center"
-                                      >
-                                        <Check className="w-2.5 h-2.5" />
-                                      </button>
-                                    </div>
-                                  )
-                                })}
+                                {contraflowRisks.length > 0 && (
+                                  <button
+                                    type="button"
+                                    data-testid="sidebar-contraflow-toggle"
+                                    onClick={() =>
+                                      setExpandedContraflowLegs((prev) => ({
+                                        ...prev,
+                                        [legKey]: !prev[legKey]
+                                      }))
+                                    }
+                                    title="点击展开/收起本段逆行核实明细"
+                                    className={`px-1.5 py-0.5 rounded border text-[10px] flex items-center gap-1 transition ${
+                                      isContraflowOpen
+                                        ? 'bg-rose-600/80 border-rose-400 text-white'
+                                        : 'bg-rose-950/65 border-rose-500/45 text-rose-300 hover:bg-rose-900/60'
+                                    }`}
+                                  >
+                                    <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                                    <span>逆行 {contraflowRisks.length} 处</span>
+                                    {isContraflowOpen ? (
+                                      <ChevronUp className="w-2.5 h-2.5 shrink-0" />
+                                    ) : (
+                                      <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+                                    )}
+                                  </button>
+                                )}
+                                {tunnelRisks.length > 0 && (
+                                  <button
+                                    type="button"
+                                    data-testid="sidebar-tunnel-toggle"
+                                    onClick={() =>
+                                      setExpandedTunnelLegs((prev) => ({
+                                        ...prev,
+                                        [legKey]: !prev[legKey]
+                                      }))
+                                    }
+                                    title="点击展开/收起本段隧道核实明细"
+                                    className={`px-1.5 py-0.5 rounded border text-[10px] flex items-center gap-1 transition ${
+                                      isTunnelOpen
+                                        ? 'bg-amber-600/80 border-amber-400 text-white'
+                                        : 'bg-amber-950/60 border-amber-500/45 text-amber-300 hover:bg-amber-900/60'
+                                    }`}
+                                  >
+                                    <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                                    <span>隧道 {tunnelRisks.length} 处</span>
+                                    {isTunnelOpen ? (
+                                      <ChevronUp className="w-2.5 h-2.5 shrink-0" />
+                                    ) : (
+                                      <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+                                    )}
+                                  </button>
+                                )}
                                 {bridgeRisks.length > 0 && (
                                   <button
                                     type="button"
@@ -831,6 +841,112 @@ export const PlannerSidebar: React.FC = () => {
                                     )}
                                   </button>
                                 )}
+                              </div>
+                            )}
+                            {isContraflowOpen && contraflowRisks.length > 0 && (
+                              <div className="max-h-36 overflow-y-auto pr-0.5 space-y-1 pt-0.5">
+                                {contraflowRisks.map((risk, rIdx) => {
+                                  const isFocused =
+                                    focusedRisk?.legIndex === idx &&
+                                    focusedRisk.kind === 'contraflow' &&
+                                    focusedRisk.label === risk.label
+                                  return (
+                                    <div
+                                      key={`contraflow_${rIdx}`}
+                                      className={`rounded border flex items-center gap-1 bg-rose-950/65 border-rose-500/45 text-rose-200 overflow-hidden ${
+                                        isFocused ? 'ring-1 ring-white/80' : ''
+                                      }`}
+                                    >
+                                      <button
+                                        type="button"
+                                        data-sidebar-risk="contraflow"
+                                        onClick={() => flyToRiskSegment(idx, risk)}
+                                        title="点击跳转到地图位置并在海拔剖面图上标记"
+                                        className="flex-1 min-w-0 px-1.5 py-0.5 text-[10px] flex items-center gap-1 text-left hover:bg-rose-900/50 transition"
+                                      >
+                                        <AlertTriangle className="w-2.5 h-2.5 shrink-0 text-rose-400" />
+                                        <span className="truncate">{risk.label}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        data-avoid-risk="contraflow"
+                                        onClick={(e) => avoidRiskSegment(e, risk)}
+                                        title="一键在该路段设避让点并自动绕行"
+                                        className="px-1.5 py-0.5 border-l border-rose-500/30 hover:bg-rose-600/80 text-rose-300 hover:text-white transition text-[10px] shrink-0"
+                                      >
+                                        绕开
+                                      </button>
+                                      <button
+                                        type="button"
+                                        data-dismiss-risk="contraflow"
+                                        onClick={(e) => {
+                                          e.stopPropagation()
+                                          dismissLegRisk(idx, risk)
+                                        }}
+                                        title="核实已知悉，打勾消除此警示"
+                                        aria-label="消除此逆行警示"
+                                        className="px-1.5 py-0.5 border-l border-rose-500/30 hover:bg-emerald-600/80 text-rose-300 hover:text-white transition flex items-center gap-0.5 text-[10px] shrink-0"
+                                      >
+                                        <span className="w-3 h-3 rounded-sm border border-current/70 flex items-center justify-center">
+                                          <Check className="w-2 h-2" />
+                                        </span>
+                                      </button>
+                                    </div>
+                                  )
+                                })}
+                              </div>
+                            )}
+                            {isTunnelOpen && tunnelRisks.length > 0 && (
+                              <div className="max-h-36 overflow-y-auto pr-0.5 space-y-1 pt-0.5">
+                                {tunnelRisks.map((risk, rIdx) => {
+                                  const isFocused =
+                                    focusedRisk?.legIndex === idx &&
+                                    focusedRisk.kind === 'tunnel' &&
+                                    focusedRisk.label === risk.label
+                                  return (
+                                    <div
+                                      key={`tunnel_${rIdx}`}
+                                      className={`rounded border flex items-center gap-1 bg-amber-950/60 border-amber-500/45 text-amber-200 overflow-hidden ${
+                                        isFocused ? 'ring-1 ring-white/80' : ''
+                                      }`}
+                                    >
+                                      <button
+                                        type="button"
+                                        data-sidebar-risk="tunnel"
+                                        onClick={() => flyToRiskSegment(idx, risk)}
+                                        title="点击跳转到地图位置并在海拔剖面图上标记"
+                                        className="flex-1 min-w-0 px-1.5 py-0.5 text-[10px] flex items-center gap-1 text-left hover:bg-amber-900/50 transition"
+                                      >
+                                        <AlertTriangle className="w-2.5 h-2.5 shrink-0 text-amber-400" />
+                                        <span className="truncate">{risk.label}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        data-avoid-risk="tunnel"
+                                        onClick={(e) => avoidRiskSegment(e, risk)}
+                                        title="一键在该隧道设避让点并自动绕行"
+                                        className="px-1.5 py-0.5 border-l border-amber-500/30 hover:bg-rose-600/80 text-amber-300 hover:text-white transition text-[10px] shrink-0"
+                                      >
+                                        绕开
+                                      </button>
+                                      <button
+                                        type="button"
+                                        data-dismiss-risk="tunnel"
+                                        onClick={(e) => {
+                                          e.stopPropagation()
+                                          dismissLegRisk(idx, risk)
+                                        }}
+                                        title="确认已知悉，打勾消除此警示"
+                                        aria-label="消除此隧道警示"
+                                        className="px-1.5 py-0.5 border-l border-amber-500/30 hover:bg-emerald-600/80 text-amber-300 hover:text-white transition flex items-center gap-0.5 text-[10px] shrink-0"
+                                      >
+                                        <span className="w-3 h-3 rounded-sm border border-current/70 flex items-center justify-center">
+                                          <Check className="w-2 h-2" />
+                                        </span>
+                                      </button>
+                                    </div>
+                                  )
+                                })}
                               </div>
                             )}
                             {isBridgeOpen && bridgeRisks.length > 0 && (
