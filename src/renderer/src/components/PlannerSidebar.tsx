@@ -54,8 +54,11 @@ export const PlannerSidebar: React.FC = () => {
   const climbPreference = useAppStore((s) => s.climbPreference)
   const setClimbPreference = useAppStore((s) => s.setClimbPreference)
   const nogoPoints = useAppStore((s) => s.nogoPoints)
+  const addNogoPoint = useAppStore((s) => s.addNogoPoint)
   const removeNogoPoint = useAppStore((s) => s.removeNogoPoint)
   const clearNogoPoints = useAppStore((s) => s.clearNogoPoints)
+  const dismissedRiskKeys = useAppStore((s) => s.dismissedRiskKeys)
+  const restoreDismissedRisks = useAppStore((s) => s.restoreDismissedRisks)
   const waypoints = useAppStore((s) => s.waypoints)
   const legs = useAppStore((s) => s.legs)
   const cuePoints = useAppStore((s) => s.cuePoints)
@@ -201,6 +204,33 @@ export const PlannerSidebar: React.FC = () => {
     focusRiskSegment(legIndex, risk)
   }
 
+  const avoidRiskSegment = (e: React.MouseEvent, risk: RouteRiskSegment) => {
+    e.stopPropagation()
+    const coords = risk.coordinates
+    const mid = coords[Math.floor(coords.length / 2)]
+    if (!mid) return
+    const shortLabel = risk.label.replace(/\s*\(.*$/, '').slice(0, 14) || '绕开风险段'
+    void addNogoPoint(mid[0], mid[1], `绕开·${shortLabel}`, 150)
+  }
+
+  const qualitySummary = React.useMemo(() => {
+    let directFallbackCount = 0
+    let contraflowCount = 0
+    let tunnelCount = 0
+    let bridgeCount = 0
+    let steepCount = 0
+    for (const l of legs) {
+      if (l.isDirectFallback) directFallbackCount++
+      for (const r of l.risks ?? []) {
+        if (r.kind === 'contraflow') contraflowCount++
+        else if (r.kind === 'tunnel') tunnelCount++
+        else if (r.kind === 'bridge') bridgeCount++
+        else if (r.kind === 'steep') steepCount++
+      }
+    }
+    return { directFallbackCount, contraflowCount, tunnelCount, bridgeCount, steepCount }
+  }, [legs])
+
   const toggleLegForMerge = (idx: number) => {
     setSelectedLegIndices((prev) =>
       prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx].sort((a, b) => a - b)
@@ -258,6 +288,64 @@ export const PlannerSidebar: React.FC = () => {
             </div>
           </div>
         </div>
+
+        {(legs.length > 0 || dismissedRiskKeys.length > 0) && (
+          <div
+            data-testid="route-quality-bar"
+            className="flex flex-wrap items-center gap-1 px-2 py-1.5 rounded-lg bg-neutral-900/60 border border-neutral-700/75 text-[10px]"
+          >
+            {qualitySummary.directFallbackCount === 0 &&
+            qualitySummary.contraflowCount === 0 &&
+            qualitySummary.tunnelCount === 0 &&
+            qualitySummary.bridgeCount === 0 &&
+            qualitySummary.steepCount === 0 ? (
+              legs.length > 0 && (
+                <span className="text-emerald-400 font-medium flex items-center gap-1">
+                  <Check className="w-3 h-3" /> 路线体检通过
+                </span>
+              )
+            ) : (
+              <>
+                {qualitySummary.directFallbackCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-rose-950/80 border border-rose-500/60 text-rose-300 font-medium">
+                    直连 {qualitySummary.directFallbackCount} 段
+                  </span>
+                )}
+                {qualitySummary.contraflowCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-rose-950/70 border border-rose-500/50 text-rose-300">
+                    逆行 {qualitySummary.contraflowCount}
+                  </span>
+                )}
+                {qualitySummary.tunnelCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-500/50 text-amber-300">
+                    隧道 {qualitySummary.tunnelCount}
+                  </span>
+                )}
+                {qualitySummary.bridgeCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-500/50 text-amber-300">
+                    桥梁 {qualitySummary.bridgeCount}
+                  </span>
+                )}
+                {qualitySummary.steepCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-fuchsia-950/70 border border-fuchsia-500/50 text-fuchsia-300">
+                    陡坡 {qualitySummary.steepCount}
+                  </span>
+                )}
+              </>
+            )}
+            {dismissedRiskKeys.length > 0 && (
+              <button
+                type="button"
+                data-testid="restore-dismissed-risks-btn"
+                onClick={() => void restoreDismissedRisks()}
+                title="清除已消除记忆并恢复全部路段风险提示"
+                className="ml-auto px-1.5 py-0.5 rounded bg-neutral-700/80 hover:bg-neutral-600 text-neutral-200 transition"
+              >
+                恢复已消除 ({dismissedRiskKeys.length})
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Default Mode & Tools */}
         <div className="space-y-1.5">
@@ -351,7 +439,7 @@ export const PlannerSidebar: React.FC = () => {
       <div className="flex-1 overflow-y-auto p-3 space-y-3">
         <div>
           <div className="flex items-center justify-between gap-1 mb-1.5">
-            <span className="font-semibold text-slate-300">途经点 ({waypoints.length})</span>
+            <span className="font-semibold text-neutral-300">途经点 ({waypoints.length})</span>
             <div className="flex items-center gap-1">
               {isRouting && <span className="text-[11px] text-emerald-400 animate-pulse mr-1">算路中...</span>}
               {waypoints.length >= 2 && (
@@ -366,7 +454,7 @@ export const PlannerSidebar: React.FC = () => {
                   className={`px-1.5 py-0.5 rounded text-[10px] font-medium flex items-center gap-0.5 transition ${
                     insertModeOpen || pendingInsertLegIndex !== null
                       ? 'bg-sky-600 text-white'
-                      : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+                      : 'bg-neutral-800 hover:bg-neutral-700 text-neutral-300'
                   }`}
                 >
                   <Plus className="w-2.5 h-2.5" /> 插入途经点
@@ -387,7 +475,7 @@ export const PlannerSidebar: React.FC = () => {
                   className={`px-1.5 py-0.5 rounded text-[10px] font-medium flex items-center gap-0.5 transition ${
                     mergeModeOpen
                       ? 'bg-emerald-600 text-white'
-                      : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+                      : 'bg-neutral-800 hover:bg-neutral-700 text-neutral-300'
                   }`}
                 >
                   <GitMerge className="w-2.5 h-2.5" /> 合并分段
@@ -414,7 +502,7 @@ export const PlannerSidebar: React.FC = () => {
                     setMergeModeOpen(false)
                     pushToast(`已将全部 ${legs.length} 段合并为 1 段`, 'success')
                   }}
-                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 font-medium"
+                  className="px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-emerald-300 font-medium"
                 >
                   全部合并 ({legs.length}→1)
                 </button>
@@ -423,7 +511,7 @@ export const PlannerSidebar: React.FC = () => {
                     setMergeModeOpen(false)
                     setSelectedLegIndices([])
                   }}
-                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 ml-auto"
+                  className="px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300 ml-auto"
                 >
                   取消
                 </button>
@@ -456,7 +544,7 @@ export const PlannerSidebar: React.FC = () => {
                 </button>
                 <button
                   onClick={() => setPendingInsertLegIndex(null)}
-                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+                  className="px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300"
                 >
                   取消
                 </button>
@@ -498,7 +586,7 @@ export const PlannerSidebar: React.FC = () => {
                   >
                     <div className="flex items-center gap-1.5 min-w-0">
                       <GripVertical
-                        className="w-3.5 h-3.5 text-slate-500 hover:text-slate-300 cursor-grab shrink-0"
+                        className="w-3.5 h-3.5 text-neutral-500 hover:text-neutral-300 cursor-grab shrink-0"
                         aria-label="拖拽排序"
                       />
                       <span
@@ -518,9 +606,9 @@ export const PlannerSidebar: React.FC = () => {
                         className="min-w-0 cursor-pointer hover:text-sky-300"
                       >
                         {wp.label && (
-                          <div className="text-[11px] font-medium text-slate-200 truncate">{wp.label}</div>
+                          <div className="text-[11px] font-medium text-neutral-200 truncate">{wp.label}</div>
                         )}
-                        <div className="tabular-nums text-[10px] text-slate-400 truncate">
+                        <div className="tabular-nums text-[10px] text-neutral-400 truncate">
                           {wp.lat.toFixed(5)}, {wp.lon.toFixed(5)}
                         </div>
                       </div>
@@ -530,7 +618,7 @@ export const PlannerSidebar: React.FC = () => {
                         onClick={() => void reorderWaypoints(idx, idx - 1)}
                         disabled={idx === 0}
                         title="上移一位"
-                        className="text-slate-400 hover:text-sky-400 p-0.5 disabled:opacity-25"
+                        className="text-neutral-400 hover:text-sky-400 p-0.5 disabled:opacity-25"
                       >
                         <ChevronUp className="w-3.5 h-3.5" />
                       </button>
@@ -538,14 +626,14 @@ export const PlannerSidebar: React.FC = () => {
                         onClick={() => void reorderWaypoints(idx, idx + 1)}
                         disabled={idx === waypoints.length - 1}
                         title="下移一位"
-                        className="text-slate-400 hover:text-sky-400 p-0.5 disabled:opacity-25"
+                        className="text-neutral-400 hover:text-sky-400 p-0.5 disabled:opacity-25"
                       >
                         <ChevronDown className="w-3.5 h-3.5" />
                       </button>
                       <button
                         onClick={() => void removeWaypoint(idx)}
                         title="删除点位"
-                        className="text-slate-400 hover:text-rose-400 p-0.5"
+                        className="text-neutral-400 hover:text-rose-400 p-0.5"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -587,17 +675,29 @@ export const PlannerSidebar: React.FC = () => {
                               className={`px-1.5 py-0.5 rounded text-[10px] font-medium flex items-center gap-0.5 transition ${
                                 pendingInsertLegIndex === idx
                                   ? 'bg-sky-600 text-white'
-                                  : 'bg-slate-800 hover:bg-slate-700 text-sky-400'
+                                  : 'bg-neutral-800 hover:bg-neutral-700 text-sky-400'
                               }`}
                             >
                               <Plus className="w-2.5 h-2.5" /> 插入
                             </button>
                           )}
-                          <span className="tabular-nums text-[11px] text-slate-400">
+                          <span className="tabular-nums text-[11px] text-neutral-400">
                             {(legs[idx].distanceM / 1000).toFixed(2)} km
                           </span>
                         </div>
                       </div>
+                      {legs[idx].isDirectFallback && (
+                        <button
+                          type="button"
+                          data-testid="direct-fallback-retry"
+                          onClick={() => void setLegMode(idx, legs[idx].mode)}
+                          title={legs[idx].warning || '算路服务失败，当前退回直连线段，点击立即重试'}
+                          className="w-full px-2 py-1 rounded border border-rose-500/70 bg-rose-950/75 hover:bg-rose-900/80 text-rose-200 text-[10px] font-medium flex items-center justify-center gap-1 transition"
+                        >
+                          <AlertTriangle className="w-3 h-3 shrink-0 text-rose-400" />
+                          <span>算路退回直连 · 重试</span>
+                        </button>
+                      )}
                       {legs[idx].risks && legs[idx].risks!.length > 0 && (() => {
                         const legRisks = legs[idx].risks!
                         const directRisks = legRisks.filter((r) => r.kind !== 'steep' && r.kind !== 'bridge')
@@ -639,6 +739,15 @@ export const PlannerSidebar: React.FC = () => {
                                       >
                                         <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
                                         <span className="truncate">{risk.label}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        data-avoid-risk={risk.kind}
+                                        onClick={(e) => avoidRiskSegment(e, risk)}
+                                        title="一键在该路段设避让点并自动绕行"
+                                        className="px-1.5 py-0.5 border-l border-current/25 hover:bg-rose-600/80 hover:text-white transition text-[10px] shrink-0"
+                                      >
+                                        绕开
                                       </button>
                                       <button
                                         type="button"
@@ -738,6 +847,15 @@ export const PlannerSidebar: React.FC = () => {
                                       </button>
                                       <button
                                         type="button"
+                                        data-avoid-risk="bridge"
+                                        onClick={(e) => avoidRiskSegment(e, risk)}
+                                        title="一键在该桥梁设避让点并自动绕行"
+                                        className="px-1.5 py-0.5 border-l border-amber-500/30 hover:bg-rose-600/80 text-amber-300 hover:text-white transition text-[10px] shrink-0"
+                                      >
+                                        绕开
+                                      </button>
+                                      <button
+                                        type="button"
                                         data-dismiss-risk="bridge"
                                         onClick={(e) => {
                                           e.stopPropagation()
@@ -814,7 +932,7 @@ export const PlannerSidebar: React.FC = () => {
         {/* Nogo Blacklist Points */}
         {nogoPoints.length > 0 && (
           <div className="pt-2 border-t border-neutral-700/80">
-            <div className="font-semibold text-slate-300 mb-1.5 flex items-center justify-between">
+            <div className="font-semibold text-neutral-300 mb-1.5 flex items-center justify-between">
               <span className="flex items-center gap-1">
                 <Ban className="w-3.5 h-3.5 text-rose-400" /> 禁行绕开点 ({nogoPoints.length})
               </span>
@@ -846,7 +964,7 @@ export const PlannerSidebar: React.FC = () => {
                       void removeNogoPoint(np.id)
                     }}
                     title="移除禁行点"
-                    className="text-slate-400 hover:text-rose-400 p-0.5 shrink-0"
+                    className="text-neutral-400 hover:text-rose-400 p-0.5 shrink-0"
                   >
                     <Trash2 className="w-3 h-3" />
                   </button>
@@ -894,7 +1012,7 @@ export const PlannerSidebar: React.FC = () => {
             </select>
             <button
               onClick={handleAddCueAtLastWaypoint}
-              className="px-2 py-1 rounded bg-amber-600 hover:bg-amber-500 text-slate-950 font-medium"
+              className="px-2 py-1 rounded bg-amber-600 hover:bg-amber-500 text-neutral-950 font-medium"
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
@@ -905,17 +1023,17 @@ export const PlannerSidebar: React.FC = () => {
               return (
                 <div
                   key={cp.id}
-                  className="flex items-center gap-1 bg-slate-900 border border-sky-500/60 rounded px-1.5 py-1 mb-1 text-[11px]"
+                  className="flex items-center gap-1 bg-neutral-900 border border-sky-500/60 rounded px-1.5 py-1 mb-1 text-[11px]"
                 >
                   <input
                     value={editCueName}
                     onChange={(e) => setEditCueName(e.target.value)}
-                    className="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-[11px]"
+                    className="flex-1 min-w-0 bg-neutral-950 border border-neutral-700 rounded px-1.5 py-0.5 text-[11px]"
                   />
                   <select
                     value={editCueType}
                     onChange={(e) => setEditCueType(e.target.value as CuePoint['type'])}
-                    className="bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-[10px]"
+                    className="bg-neutral-950 border border-neutral-700 rounded px-1 py-0.5 text-[10px]"
                   >
                     {(Object.keys(CUE_TYPE_META) as CuePoint['type'][]).map((t) => (
                       <option key={t} value={t}>
@@ -938,7 +1056,7 @@ export const PlannerSidebar: React.FC = () => {
                   </button>
                   <button
                     onClick={() => setEditingCueId(null)}
-                    className="p-0.5 text-slate-400 hover:text-white"
+                    className="p-0.5 text-neutral-400 hover:text-white"
                     title="取消"
                   >
                     <X className="w-3.5 h-3.5" />
@@ -951,7 +1069,7 @@ export const PlannerSidebar: React.FC = () => {
                 key={cp.id}
                 onClick={() => flyToCuePoint(cp)}
                 title="点击定位到地图位置"
-                className="flex items-center justify-between bg-slate-900/60 hover:bg-slate-800/80 border border-transparent hover:border-slate-700 rounded px-2 py-1 mb-1 text-[11px] cursor-pointer transition"
+                className="flex items-center justify-between bg-neutral-900/65 hover:bg-neutral-800/80 border border-transparent hover:border-neutral-700 rounded px-2 py-1 mb-1 text-[11px] cursor-pointer transition"
               >
                 <div className="flex items-center gap-1.5 min-w-0">
                   <span
@@ -961,9 +1079,9 @@ export const PlannerSidebar: React.FC = () => {
                     {meta.label}
                   </span>
                   {cp.name.trim() && cp.name.trim() !== meta.label && (
-                    <span className="truncate text-slate-200">{cp.name}</span>
+                    <span className="truncate text-neutral-200">{cp.name}</span>
                   )}
-                  <span className="text-slate-400 tabular-nums shrink-0">
+                  <span className="text-neutral-400 tabular-nums shrink-0">
                     ({(cp.distanceM / 1000).toFixed(1)} km)
                   </span>
                 </div>
@@ -976,7 +1094,7 @@ export const PlannerSidebar: React.FC = () => {
                       setEditCueType(cp.type)
                     }}
                     title="编辑提示"
-                    className="text-slate-400 hover:text-sky-400 p-0.5"
+                    className="text-neutral-400 hover:text-sky-400 p-0.5"
                   >
                     <Edit3 className="w-3 h-3" />
                   </button>
@@ -986,7 +1104,7 @@ export const PlannerSidebar: React.FC = () => {
                       removeCuePoint(cp.id)
                     }}
                     title="删除提示"
-                    className="text-slate-400 hover:text-rose-400 p-0.5"
+                    className="text-neutral-400 hover:text-rose-400 p-0.5"
                   >
                     <Trash2 className="w-3 h-3" />
                   </button>

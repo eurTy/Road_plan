@@ -441,6 +441,27 @@ async function main() {
     await win.locator('[data-testid="elevation-steep-toggle"]').waitFor({ state: 'detached', timeout: 5000 })
     assert.strictEqual(await win.locator('[data-testid="risk-focus-marker"]').count(), 0, 'Dismissing focused steep should clear marker')
 
+    // 6c. Route quality summary bar, restore dismissed risks, and one-click risk bypass ("绕开")
+    await win.locator('[data-testid="route-quality-bar"]').waitFor({ state: 'visible', timeout: 5000 })
+    const restoreRisksBtn = win.locator('[data-testid="restore-dismissed-risks-btn"]')
+    await restoreRisksBtn.waitFor({ state: 'visible', timeout: 5000 })
+    await restoreRisksBtn.click()
+    await win.locator('text=算路中...').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {})
+    await win.locator('[data-testid="sidebar-bridge-toggle"]').first().waitFor({ state: 'visible', timeout: 5000 })
+    await win.locator('[data-testid="elevation-steep-toggle"]').first().waitFor({ state: 'visible', timeout: 5000 })
+
+    if ((await win.locator('[data-avoid-risk="bridge"]').count()) === 0) {
+      await win.locator('[data-testid="sidebar-bridge-toggle"]').first().click()
+    }
+    await win.locator('[data-avoid-risk="bridge"]').first().waitFor({ state: 'visible', timeout: 5000 })
+    await win.locator('[data-avoid-risk="bridge"]').first().click()
+    await win.locator('text=算路中...').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {})
+    await win.locator('[data-nogo-id]').first().waitFor({ state: 'visible', timeout: 5000 })
+    assert.strictEqual(await win.locator('[data-nogo-id]').count(), 1, 'Expected 1 nogo marker after one-click bridge avoid')
+    await win.locator('[data-testid="clear-nogos-btn"]').click()
+    await win.locator('text=算路中...').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {})
+    assert.strictEqual(await win.locator('[data-nogo-id]').count(), 0, 'Expected nogo markers cleared')
+
     // 7. Switch across all 6 basemaps and ensure 0 errors, no extra top-bar contour toggle, and preserved waypoints
     const basemapSelect = win.locator('header select')
     for (const id of ['cyclosm', 'strava-heatmap', 'esri-sat', 'amap-road', 'custom', 'osm']) {

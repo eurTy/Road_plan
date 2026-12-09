@@ -6,9 +6,25 @@
  */
 import fs from 'fs'
 import { Encoder, Profile } from '@garmin/fitsdk'
-import { fastHaversineMeters } from '../../shared/geo'
+import {
+  bearingRadians,
+  computeDistanceAlongRouteMeters,
+  detectSteepGradeRisks,
+  fastHaversineMeters
+} from '../../shared/geo'
 import { CUE_TYPE_META } from '../../shared/opacity'
 import type { Coord, CuePoint, RoutePlan } from '../../shared/types'
+
+export type ExportNavCueType = CuePoint['type'] | 'left' | 'right'
+
+export interface ExportNavCuePoint {
+  id: string
+  name: string
+  type: ExportNavCueType
+  lon: number
+  lat: number
+  distanceM: number
+}
 
 const DEG_TO_SEMICIRCLE = 2147483648 / 180
 
@@ -66,8 +82,124 @@ function flattenRouteCoords(plan: RoutePlan): Coord[] {
   return all
 }
 
+function sampleCoordAtDist(coords: Coord[], cumDist: number[], targetDist: number): [number, number] {
+  if (coords.length === 0) return [0, 0]
+  if (targetDist <= 0) return [coords[0][0], coords[0][1]]
+  const lastIdx = coords.length - 1
+  if (targetDist >= cumDist[lastIdx]) return [coords[lastIdx][0], coords[lastIdx][1]]
+  for (let i = 1; i < coords.length; i++) {
+    if (cumDist[i] >= targetDist) {
+      const span = cumDist[i] - cumDist[i - 1]
+      if (span <= 0) return [coords[i][0], coords[i][1]]
+      const t = (targetDist - cumDist[i - 1]) / span
+      return [
+        coords[i - 1][0] + t * (coords[i][0] - coords[i - 1][0]),
+        coords[i - 1][1] + t * (coords[i][1] - coords[i - 1][1])
+      ]
+    }
+  }
+  return [coords[lastIdx][0], coords[lastIdx][1]]
+}
+
 /**
- * 生成包含 `<wpt>` 补给提示与 `<trkseg>` 高程轨迹点的标准 GPX 1.1 XML 字符串。
+ * Automatically generates Turn-by-Turn (`left`/`right`) and ClimbPro (`summit`) cue points
+ * from route geometry & elevation, deduplicated against user manual `plan.cuePoints`.
+ */
+export function generateAutoNavigationCuePoints(plan: RoutePlan): ExportNavCuePoint[] {
+  const coords = flattenRouteCoords(plan)
+  if (coords.length < 3) return []
+
+  const cumDist: number[] = new Array(coords.length).fill(0)
+  for (let i = 1; i < coords.length; i++) {
+    cumDist[i] =
+      cumDist[i - 1] + fastHaversineMeters(coords[i - 1][0], coords[i - 1][1], coords[i][0], coords[i][1])
+  }
+  const totalLen = cumDist[cumDist.length - 1]
+  if (totalLen < 80) return []
+
+  const candidates: ExportNavCuePoint[] = []
+
+  // 1. Turn-by-Turn detection using 25m pre/post chord bearings
+  let lastTurnDistM = -Infinity
+  for (let i = 1; i < coords.length - 1; i++) {
+    const d = cumDist[i]
+    if (d < 35 || totalLen - d < 35) continue
+    if (d - lastTurnDistM < 180) continue
+
+    const backPt = sampleCoordAtDist(coords, cumDist, Math.max(0, d - 25))
+    const aheadPt = sampleCoordAtDist(coords, cumDist, Math.min(totalLen, d + 25))
+    const bIn = bearingRadians(backPt[0], backPt[1], coords[i][0], coords[i][1])
+    const bOut = bearingRadians(coords[i][0], coords[i][1], aheadPt[0], aheadPt[1])
+    let deltaDeg = ((bOut - bIn) * 180) / Math.PI
+    while (deltaDeg <= -180) deltaDeg += 360
+    while (deltaDeg > 180) deltaDeg -= 360
+
+    if (Math.abs(deltaDeg) >= 48 && Math.abs(deltaDeg) <= 165) {
+      const turnType: 'left' | 'right' = deltaDeg > 0 ? 'right' : 'left'
+      candidates.push({
+        id: `auto_turn_${i}`,
+        name: turnType === 'right' ? '右转' : '左转',
+        type: turnType,
+        lon: coords[i][0],
+        lat: coords[i][1],
+        distanceM: Math.round(d)
+      })
+      lastTurnDistM = d
+    }
+  }
+
+  // 2. ClimbPro summit detection on sustained uphill segments
+  const steepRisks = detectSteepGradeRisks(coords)
+  for (let rIdx = 0; rIdx < steepRisks.length; rIdx++) {
+    const r = steepRisks[rIdx]
+    if (r.label.includes('下坡') || r.coordinates.length < 2) continue
+    const startEle = typeof r.coordinates[0][2] === 'number' ? r.coordinates[0][2]! : 0
+    let peakCoord = r.coordinates[r.coordinates.length - 1]
+    let peakEle = typeof peakCoord[2] === 'number' ? peakCoord[2]! : startEle
+    for (const pt of r.coordinates) {
+      if (typeof pt[2] === 'number' && pt[2] > peakEle) {
+        peakEle = pt[2]
+        peakCoord = pt
+      }
+    }
+    const gain = peakEle - startEle
+    if (gain >= 25 || (typeof r.maxGradePct === 'number' && r.maxGradePct >= 7 && gain >= 20)) {
+      const snapped = computeDistanceAlongRouteMeters(plan.legs, peakCoord[0], peakCoord[1])
+      candidates.push({
+        id: `auto_summit_${rIdx}`,
+        name: `坡顶 +${Math.round(gain)}m`,
+        type: 'summit',
+        lon: peakCoord[0],
+        lat: peakCoord[1],
+        distanceM: Math.round(snapped.distanceM)
+      })
+    }
+  }
+
+  // Deduplicate against manual cues (within 100m) and among auto cues of the same type
+  const kept: ExportNavCuePoint[] = []
+  for (const cand of candidates.sort((a, b) => a.distanceM - b.distanceM)) {
+    const nearManual = plan.cuePoints.some((m) => Math.abs(m.distanceM - cand.distanceM) < 100)
+    if (nearManual) continue
+    const nearSameAuto = kept.some(
+      (k) => k.type === cand.type && Math.abs(k.distanceM - cand.distanceM) < 100
+    )
+    if (nearSameAuto) continue
+    kept.push(cand)
+    if (kept.length >= 80) break
+  }
+
+  return kept
+}
+
+function getAllExportCuePoints(plan: RoutePlan): ExportNavCuePoint[] {
+  const manual: ExportNavCuePoint[] = plan.cuePoints.map((c) => ({ ...c }))
+  const autoCues = generateAutoNavigationCuePoints(plan)
+  return [...manual, ...autoCues].sort((a, b) => a.distanceM - b.distanceM)
+}
+
+/**
+ * 生成包含 `<wpt>` 补给/转向/坡顶提示与 `<trkseg>` 高程轨迹点的标准 GPX 1.1 XML 字符串。
  */
 export function buildRouteGpxXml(plan: RoutePlan): string {
   const coords = flattenRouteCoords(plan)
@@ -75,9 +207,16 @@ export function buildRouteGpxXml(plan: RoutePlan): string {
     throw new Error('路线至少需要 2 个坐标点才能导出 GPX 路书')
   }
   for (const c of coords) assertValidCoordRange(c[0], c[1])
-  const wpts = plan.cuePoints
+  const allCues = getAllExportCuePoints(plan)
+  const wpts = allCues
     .map((cp) => {
-      const wpName = cp.name.trim() || CUE_TYPE_META[cp.type]?.label || 'Waypt'
+      const fallbackLabel =
+        cp.type === 'left'
+          ? '左转'
+          : cp.type === 'right'
+            ? '右转'
+            : CUE_TYPE_META[cp.type]?.label || 'Waypt'
+      const wpName = cp.name.trim() || fallbackLabel
       return `  <wpt lat="${cp.lat.toFixed(7)}" lon="${cp.lon.toFixed(7)}">\n    <name>${escapeXml(wpName)}</name>\n    <type>${escapeXml(cp.type)}</type>\n  </wpt>`
     })
     .join('\n')
@@ -105,12 +244,14 @@ ${trkpts}
 `
 }
 
-const CUE_TO_FIT_TYPE: Record<CuePoint['type'], string> = {
+const CUE_TO_FIT_TYPE: Record<ExportNavCueType, string> = {
   generic: 'generic',
   summit: 'summit',
   water: 'water',
   food: 'food',
-  lodging: 'campsite'
+  lodging: 'campsite',
+  left: 'left',
+  right: 'right'
 }
 
 /**
@@ -172,10 +313,17 @@ export function buildRouteFitBytes(plan: RoutePlan): Uint8Array {
     } as Parameters<Encoder['writeMesg']>[0])
   }
 
-  for (const cp of plan.cuePoints) {
+  const allCues = getAllExportCuePoints(plan)
+  for (const cp of allCues) {
     assertValidCoordRange(cp.lon, cp.lat)
     const cpTime = new Date(startTime.getTime() + Math.round((cp.distanceM / assumedSpeedMps) * 1000))
-    const cpName = cp.name.trim() || CUE_TYPE_META[cp.type]?.label || 'Waypt'
+    const fallbackLabel =
+      cp.type === 'left'
+        ? '左转'
+        : cp.type === 'right'
+          ? '右转'
+          : CUE_TYPE_META[cp.type]?.label || 'Waypt'
+    const cpName = cp.name.trim() || fallbackLabel
     encoder.writeMesg({
       mesgNum: Profile.MesgNum.COURSE_POINT,
       timestamp: cpTime,
@@ -218,7 +366,7 @@ export function buildRouteGeoJson(plan: RoutePlan): GeoJSON.FeatureCollection {
     }
   }))
 
-  for (const cp of plan.cuePoints) {
+  for (const cp of getAllExportCuePoints(plan)) {
     features.push({
       type: 'Feature',
       properties: {

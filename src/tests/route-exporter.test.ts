@@ -1,6 +1,11 @@
 import { Decoder, Stream } from '@garmin/fitsdk'
 import { describe, expect, it } from 'vitest'
-import { buildRouteFitBytes, buildRouteGpxXml, truncateUtf8Bytes } from '../main/io/route-exporter'
+import {
+  buildRouteFitBytes,
+  buildRouteGpxXml,
+  generateAutoNavigationCuePoints,
+  truncateUtf8Bytes
+} from '../main/io/route-exporter'
 import { computeDistanceAlongRouteMeters } from '../shared/geo'
 import { inferCueTypeFromText, formatCueDisplayText } from '../shared/opacity'
 import type { RoutePlan } from '../shared/types'
@@ -103,5 +108,72 @@ describe('Route Exporter (GPX & Garmin FIT Course Round-Trip)', () => {
     const snapped = computeDistanceAlongRouteMeters(SAMPLE_PLAN.legs, 116.4, 39.9082)
     expect(snapped.distanceM).toBeGreaterThan(700)
     expect(snapped.distanceM).toBeLessThan(1000)
+  })
+
+  it('auto-generates Turn-by-Turn (left/right) and ClimbPro (summit) points and deduplicates against manual cues', () => {
+    // 1. L-shaped 90-degree right turn (Northbound -> Eastbound) + sustained 10% climb -> summit
+    const turnAndClimbPlan: RoutePlan = {
+      id: 'plan_nav',
+      name: '导航自动生成测试',
+      waypoints: [
+        { id: 'w0', lon: 118.100, lat: 24.500 },
+        { id: 'w1', lon: 118.105, lat: 24.502 }
+      ],
+      legs: [
+        {
+          id: 'l0',
+          fromIndex: 0,
+          toIndex: 1,
+          mode: 'cycle-main',
+          coordinates: [
+            [118.1000, 24.5000, 10],
+            [118.1000, 24.5020, 10], // ~222m north, sharp 90° right turn at vertex 1
+            [118.1020, 24.5020, 15], // ~202m east
+            [118.1035, 24.5020, 32], // ~152m, +17m (~11%)
+            [118.1050, 24.5020, 62]  // ~152m, +30m (~19.7%, total +47m -> ClimbPro summit)
+          ],
+          distanceM: 728,
+          ascentM: 52,
+          descentM: 0
+        }
+      ],
+      cuePoints: [],
+      totalDistanceM: 728,
+      totalAscentM: 52,
+      totalDescentM: 0
+    }
+
+    const autoCues = generateAutoNavigationCuePoints(turnAndClimbPlan)
+    expect(autoCues.some((c) => c.type === 'right')).toBe(true)
+    expect(autoCues.some((c) => c.type === 'summit')).toBe(true)
+
+    const gpx = buildRouteGpxXml(turnAndClimbPlan)
+    expect(gpx).toContain('<type>right</type>')
+    expect(gpx).toContain('<type>summit</type>')
+
+    const fitBytes = buildRouteFitBytes(turnAndClimbPlan)
+    const decoded = new Decoder(Stream.fromByteArray(Array.from(fitBytes))).read()
+    expect(decoded.errors.length).toBe(0)
+    const types = (decoded.messages.coursePointMesgs ?? []).map((m) => m.type)
+    expect(types).toContain('right')
+    expect(types).toContain('summit')
+
+    // Manual cue within 100m of turn vertex (~222m) deduplicates auto right turn
+    const withManualTurn: RoutePlan = {
+      ...turnAndClimbPlan,
+      cuePoints: [
+        {
+          id: 'manual_turn',
+          name: '路口补给',
+          type: 'water',
+          lon: 118.1000,
+          lat: 24.5020,
+          distanceM: 222
+        }
+      ]
+    }
+    const deduped = generateAutoNavigationCuePoints(withManualTurn)
+    expect(deduped.some((c) => c.type === 'right')).toBe(false)
+    expect(deduped.some((c) => c.type === 'summit')).toBe(true)
   })
 })
