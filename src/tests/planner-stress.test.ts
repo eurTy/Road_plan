@@ -524,4 +524,148 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     expect(st.legs.length).toBe(7)
     expect(st.legs[6].coordinates.length).toBeGreaterThan(50)
   })
+
+  it('maintains leg-waypoint invariants across merge, split, move, reverse, undo, redo, climb pref, and nogos', async () => {
+    const assertInvariant = () => {
+      const s = useAppStore.getState()
+      expect(s.legs.length).toBe(Math.max(0, s.waypoints.length - 1))
+      for (let i = 0; i < s.legs.length; i++) {
+        expect(s.legs[i].fromIndex).toBe(i)
+        expect(s.legs[i].toIndex).toBe(i + 1)
+        expect(s.legs[i].fromWaypointId).toBe(s.waypoints[i].id)
+        expect(s.legs[i].toWaypointId).toBe(s.waypoints[i + 1].id)
+      }
+      expect(s.isRouting).toBe(false)
+    }
+
+    await useAppStore.getState().addWaypoint(118.10, 24.55, 'W0')
+    await useAppStore.getState().addWaypoint(118.08, 24.50, 'W1')
+    await useAppStore.getState().addWaypoint(118.06, 24.46, 'W2')
+    await useAppStore.getState().addWaypoint(118.04, 24.42, 'W3')
+    assertInvariant()
+
+    useAppStore.getState().mergeLegs(0, 1)
+    expect(useAppStore.getState().waypoints.length).toBe(3)
+    assertInvariant()
+
+    await useAppStore.getState().insertWaypointAtLeg(1, 118.05, 24.44, 'MidSplit')
+    expect(useAppStore.getState().waypoints.length).toBe(4)
+    assertInvariant()
+
+    await useAppStore.getState().moveWaypoint(1, 118.065, 24.465)
+    assertInvariant()
+
+    await useAppStore.getState().reverseRoute()
+    expect(useAppStore.getState().waypoints[0].label).toBe('W3')
+    assertInvariant()
+
+    useAppStore.getState().undoPlanner()
+    assertInvariant()
+    useAppStore.getState().redoPlanner()
+    assertInvariant()
+
+    await useAppStore.getState().setClimbPreference('flat')
+    assertInvariant()
+    await useAppStore.getState().addNogoPoint(118.05, 24.44, '避让测试', 150)
+    expect(useAppStore.getState().nogoPoints.length).toBe(1)
+    assertInvariant()
+    await useAppStore.getState().removeNogoPoint(useAppStore.getState().nogoPoints[0].id)
+    expect(useAppStore.getState().nogoPoints.length).toBe(0)
+    assertInvariant()
+    await useAppStore.getState().addNogoPoint(118.05, 24.44, '避让测试2', 150)
+    await useAppStore.getState().clearNogoPoints()
+    expect(useAppStore.getState().nogoPoints.length).toBe(0)
+    assertInvariant()
+  })
+
+  it('persists dismissed risks across re-routes and restores them cleanly via restoreDismissedRisks', async () => {
+    const storeMem = new Map<string, string>()
+    ;(globalThis as unknown as { localStorage?: unknown }).localStorage = {
+      getItem: (k: string) => storeMem.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storeMem.set(k, v)
+      },
+      removeItem: (k: string) => {
+        storeMem.delete(k)
+      }
+    }
+    clearLegCacheForTests()
+
+    let callNum = 0
+    const mockBridgeRisk = {
+      kind: 'bridge' as const,
+      label: '厦门大桥',
+      distanceM: 2100,
+      coordinates: [
+        [118.101, 24.551],
+        [118.105, 24.540]
+      ] as [number, number][]
+    }
+    const mockApi = {
+      computeRoute: async () => {
+        callNum++
+        if (callNum === 1) {
+          return {
+            coordinates: [
+              [118.10, 24.55, 10],
+              [118.11, 24.53, 12]
+            ] as Coord[],
+            distanceM: 3200,
+            ascentM: 5,
+            descentM: 3,
+            source: 'direct' as const,
+            needsManualVerify: true,
+            warning: '算路退回直连',
+            risks: [mockBridgeRisk]
+          }
+        }
+        return {
+          coordinates: [
+            [118.10, 24.55, 10],
+            [118.105, 24.54, 15],
+            [118.11, 24.53, 12]
+          ] as Coord[],
+          distanceM: 3200,
+          ascentM: 8,
+          descentM: 6,
+          source: 'online-brouter' as const,
+          needsManualVerify: true,
+          risks: [mockBridgeRisk]
+        }
+      },
+      previewRoute: async () => ({ aborted: false, coordinatesList: [] }),
+      cancelPreviewRoute: async () => {},
+      cancelRoute: async () => {}
+    }
+    ;(globalThis as unknown as { window: { roadplan: typeof mockApi } }).window = {
+      roadplan: mockApi
+    }
+
+    await useAppStore.getState().addWaypoint(118.10, 24.55, 'Start')
+    await useAppStore.getState().addWaypoint(118.11, 24.53, 'End')
+
+    expect(useAppStore.getState().legs[0].isDirectFallback).toBe(true)
+    expect(useAppStore.getState().legs[0].risks?.length).toBe(1)
+
+    // Retry direct-fallback leg -> resolves via online-brouter and clears isDirectFallback
+    await useAppStore.getState().setLegMode(0, 'cycle-main')
+    expect(useAppStore.getState().legs[0].isDirectFallback).toBeUndefined()
+    expect(useAppStore.getState().legs[0].risks?.length).toBe(1)
+
+    // Dismiss risk -> saved to localStorage and survives climb preference re-route
+    useAppStore.getState().dismissLegRisk(0, mockBridgeRisk)
+    expect(useAppStore.getState().legs[0].risks?.length).toBe(0)
+    expect(useAppStore.getState().dismissedRiskKeys.length).toBe(1)
+    expect(storeMem.get('roadplan_dismissed_risks')).toBeTruthy()
+
+    await useAppStore.getState().setClimbPreference('flat')
+    expect(useAppStore.getState().legs[0].risks?.length).toBe(0)
+
+    // Restore dismissed risks -> re-appears
+    await useAppStore.getState().restoreDismissedRisks()
+    expect(useAppStore.getState().dismissedRiskKeys.length).toBe(0)
+    expect(useAppStore.getState().legs[0].risks?.length).toBe(1)
+
+    delete (globalThis as unknown as { localStorage?: unknown }).localStorage
+  })
 })

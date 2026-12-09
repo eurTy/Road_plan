@@ -219,6 +219,7 @@ export interface RouteLeg {
   distanceM: number
   ascentM: number
   descentM: number
+  isDirectFallback?: boolean
   needsManualVerify?: boolean
   warning?: string
   risks?: RouteRiskSegment[]

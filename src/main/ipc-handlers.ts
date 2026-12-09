@@ -254,12 +254,14 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
         }
       }
       let acceptedSegments: FootprintSegment[] = []
+      let privacyZones: PrivacyZone[] = []
       try {
         acceptedSegments = store.listSegments().filter((s) => s.status === 'accepted')
+        privacyZones = store.listPrivacyZones().filter((z) => z.enabled)
       } catch {
         // Store not yet initialized
       }
-      return brouter.route(waypoints, mode, requestKeyOrOpts, acceptedSegments)
+      return brouter.route(waypoints, mode, requestKeyOrOpts, acceptedSegments, privacyZones)
     }
   )
 
@@ -275,7 +277,13 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
       options?: { climbPreference?: ClimbPreference; nogos?: NogoPoint[] }
     ) => {
       if (!Array.isArray(legs)) return { aborted: true, coordinatesList: [] }
-      return brouter.previewLegs(legs, options)
+      let privacyZones: PrivacyZone[] = []
+      try {
+        privacyZones = store.listPrivacyZones().filter((z) => z.enabled)
+      } catch {
+        // Store not yet initialized
+      }
+      return brouter.previewLegs(legs, { ...options, privacyZones })
     }
   )
 
@@ -325,7 +333,8 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
         webPreferences: {
           partition: 'persist:strava',
           contextIsolation: true,
-          nodeIntegration: false
+          nodeIntegration: false,
+          sandbox: true
         }
       })
 

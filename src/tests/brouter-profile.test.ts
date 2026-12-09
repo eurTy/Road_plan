@@ -6,7 +6,9 @@ import {
   applyClimbPreferenceToBrf,
   auditRouteRisks,
   BRouterService,
-  formatNogosParam
+  formatNogosParam,
+  resolveOnlineBRouterUrl,
+  sanitizeWaypointsForOnlineRouting
 } from '../main/routing/brouter-service'
 import * as netFetch from '../main/routing/net-fetch'
 import { detectSteepGradeRisks, resolveRiskDistanceSpan } from '../shared/geo'
@@ -297,5 +299,129 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
     // Dismiss steep warning -> risks becomes explicit [] (not undefined) so it stays dismissed
     useAppStore.getState().dismissLegRisk(0, steepRisk)
     expect(useAppStore.getState().legs[0].risks).toEqual([])
+  })
+
+  it('restricts ROADPLAN_BROUTER_URL override to test/multi-instance loopback and sanitizes online endpoints inside PrivacyZones', async () => {
+    expect(
+      resolveOnlineBRouterUrl({
+        NODE_ENV: 'production',
+        ROADPLAN_BROUTER_URL: 'http://127.0.0.1:18080/brouter'
+      } as NodeJS.ProcessEnv)
+    ).toBe('https://brouter.de/brouter')
+
+    expect(
+      resolveOnlineBRouterUrl({
+        NODE_ENV: 'test',
+        ROADPLAN_BROUTER_URL: 'https://evil.example.com/brouter'
+      } as NodeJS.ProcessEnv)
+    ).toBe('https://brouter.de/brouter')
+
+    expect(
+      resolveOnlineBRouterUrl({
+        ROADPLAN_ALLOW_MULTI_INSTANCE: '1',
+        ROADPLAN_BROUTER_URL: 'http://127.0.0.1:18080/brouter/'
+      } as NodeJS.ProcessEnv)
+    ).toBe('http://127.0.0.1:18080/brouter')
+
+    const zones = [
+      {
+        zoneId: 'pz_home',
+        name: 'Home Circle',
+        shapeType: 'circle' as const,
+        coordinates: [[121.48, 31.23]] as [number, number][],
+        radiusM: 500,
+        exitGates: [[121.486, 31.23]] as [number, number][],
+        enabled: true,
+        createdAt: new Date().toISOString()
+      },
+      {
+        zoneId: 'pz_work',
+        name: 'Work Poly',
+        shapeType: 'polygon' as const,
+        coordinates: [
+          [121.52, 31.24],
+          [121.53, 31.24],
+          [121.53, 31.25],
+          [121.52, 31.25],
+          [121.52, 31.24]
+        ] as [number, number][],
+        radiusM: 0,
+        exitGates: [],
+        enabled: true,
+        createdAt: new Date().toISOString()
+      }
+    ]
+
+    // Start inside circle privacy zone (uses exitGate), end inside polygon privacy zone (projected outside), mid unchanged
+    const san = sanitizeWaypointsForOnlineRouting(
+      [
+        [121.4805, 31.2302],
+        [121.505, 31.238],
+        [121.525, 31.245]
+      ],
+      zones
+    )
+    expect(san.redactedCount).toBe(2)
+    expect(san.startStub).toEqual([121.4805, 31.2302])
+    expect(san.endStub).toEqual([121.525, 31.245])
+    expect(san.sanitizedWaypoints[0]).toEqual([121.486, 31.23])
+    expect(san.sanitizedWaypoints[1]).toEqual([121.505, 31.238])
+    // Projected polygon endpoint must lie outside [121.52..121.53, 31.24..31.25]
+    expect(
+      san.sanitizedWaypoints[2][0] < 121.52 ||
+        san.sanitizedWaypoints[2][0] > 121.53 ||
+        san.sanitizedWaypoints[2][1] < 31.24 ||
+        san.sanitizedWaypoints[2][1] > 31.25
+    ).toBe(true)
+
+    // Verify BRouterService.route sends sanitized coords remotely & splices home stub locally
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'roadplan-priv-route-'))
+    const svc = new BRouterService(tmpDir, profilesDir)
+    let queriedUrl = ''
+    vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url) => {
+      if (url.includes('/brouter/profile/')) {
+        return new Response(JSON.stringify({ profileid: 'custom_rp_priv' }), { status: 200 })
+      }
+      queriedUrl = url
+      return new Response(
+        JSON.stringify({
+          type: 'FeatureCollection',
+          features: [
+            {
+              type: 'Feature',
+              properties: {},
+              geometry: {
+                type: 'LineString',
+                coordinates: [
+                  [121.486, 31.23, 12],
+                  [121.505, 31.238, 15]
+                ]
+              }
+            }
+          ]
+        }),
+        { status: 200 }
+      )
+    })
+
+    const routed = await svc.route(
+      [
+        [121.4805, 31.2302],
+        [121.505, 31.238]
+      ],
+      'cycle-main',
+      undefined,
+      undefined,
+      [zones[0]]
+    )
+    expect(queriedUrl).not.toContain('121.4805')
+    expect(queriedUrl).toContain('121.486000,31.230000')
+    expect(routed.privacySanitized).toBe(true)
+    expect(routed.warning).toBeUndefined()
+    expect(routed.coordinates[0][0]).toBeCloseTo(121.4805, 4)
+    expect(routed.coordinates[0][1]).toBeCloseTo(31.2302, 4)
+    expect(routed.coordinates[0][2]).toBe(12)
+
+    fs.rmSync(tmpDir, { recursive: true, force: true })
   })
 })

@@ -14,10 +14,13 @@ import path from 'path'
 import { promisify } from 'util'
 import JSZip from 'jszip'
 import {
+  bearingRadians,
   computeElevationStats,
   computeGeodesicLengthMeters,
+  destinationPointMeters,
   detectSteepGradeRisks,
-  fastHaversineMeters
+  fastHaversineMeters,
+  isPointInPolygonRing
 } from '../../shared/geo'
 import type {
   BRouterStatus,
@@ -25,6 +28,7 @@ import type {
   Coord,
   FootprintSegment,
   NogoPoint,
+  PrivacyZone,
   RouteComputeOptions,
   RouteRiskSegment,
   RoutingMode
@@ -35,11 +39,147 @@ const execFileAsync = promisify(execFile)
 
 const LOCAL_HOST = '127.0.0.1'
 const LOCAL_PORT = 17777
-const ONLINE_BROUTER_URL = process.env.ROADPLAN_BROUTER_URL || 'https://brouter.de/brouter'
+const DEFAULT_ONLINE_BROUTER_URL = 'https://brouter.de/brouter'
 const BROUTER_RELEASE_ZIP = 'https://github.com/abrensch/brouter/releases/download/v1.7.10/brouter-1.7.10.zip'
 const SEGMENTS_BASE_URL = 'https://brouter.de/brouter/segments4'
 const PREVIEW_MAX_SPAN_M = 60000
 const MAX_ONLINE_CONCURRENCY = 2
+
+export function resolveOnlineBRouterUrl(env: NodeJS.ProcessEnv = process.env): string {
+  const isTestMode =
+    env.ROADPLAN_ALLOW_MULTI_INSTANCE === '1' ||
+    env.NODE_ENV === 'test' ||
+    Boolean(env.VITEST)
+  const override = env.ROADPLAN_BROUTER_URL?.trim()
+  if (
+    isTestMode &&
+    override &&
+    /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(override)
+  ) {
+    return override.replace(/\/+$/, '')
+  }
+  return DEFAULT_ONLINE_BROUTER_URL
+}
+
+export interface SanitizedOnlineWaypoints {
+  sanitizedWaypoints: [number, number][]
+  startStub?: [number, number]
+  endStub?: [number, number]
+  redactedCount: number
+}
+
+function isPointInsidePrivacyZone(pt: [number, number], zone: PrivacyZone): boolean {
+  if (!zone.enabled) return false
+  if (zone.shapeType === 'circle' && zone.coordinates.length >= 1) {
+    const center = zone.coordinates[0]
+    return fastHaversineMeters(center[0], center[1], pt[0], pt[1]) <= zone.radiusM
+  }
+  if (zone.shapeType === 'polygon' && zone.coordinates.length >= 3) {
+    return isPointInPolygonRing(pt, zone.coordinates)
+  }
+  return false
+}
+
+function projectOutsidePrivacyZone(
+  pt: [number, number],
+  neighbor: [number, number] | undefined,
+  zone: PrivacyZone
+): [number, number] {
+  if (zone.exitGates && zone.exitGates.length > 0) {
+    if (!neighbor) return [zone.exitGates[0][0], zone.exitGates[0][1]]
+    let best = zone.exitGates[0]
+    let bestDist = Infinity
+    for (const gate of zone.exitGates) {
+      const d = fastHaversineMeters(gate[0], gate[1], neighbor[0], neighbor[1])
+      if (d < bestDist) {
+        bestDist = d
+        best = gate
+      }
+    }
+    return [best[0], best[1]]
+  }
+
+  if (zone.shapeType === 'circle' && zone.coordinates.length >= 1) {
+    const center = zone.coordinates[0]
+    const targetRef = neighbor && fastHaversineMeters(center[0], center[1], neighbor[0], neighbor[1]) > 1
+      ? neighbor
+      : pt
+    const bearing =
+      fastHaversineMeters(center[0], center[1], targetRef[0], targetRef[1]) > 1
+        ? bearingRadians(center[0], center[1], targetRef[0], targetRef[1])
+        : Math.PI / 2
+    return destinationPointMeters(center[0], center[1], bearing, Math.max(20, zone.radiusM) + 40)
+  }
+
+  if (zone.shapeType === 'polygon' && zone.coordinates.length >= 3) {
+    let sumLon = 0
+    let sumLat = 0
+    for (const c of zone.coordinates) {
+      sumLon += c[0]
+      sumLat += c[1]
+    }
+    const cLon = sumLon / zone.coordinates.length
+    const cLat = sumLat / zone.coordinates.length
+
+    let maxRadius = 40
+    for (const c of zone.coordinates) {
+      const d = fastHaversineMeters(cLon, cLat, c[0], c[1])
+      if (d > maxRadius) maxRadius = d
+    }
+
+    const bearing =
+      neighbor && fastHaversineMeters(cLon, cLat, neighbor[0], neighbor[1]) > 1
+        ? bearingRadians(cLon, cLat, neighbor[0], neighbor[1])
+        : Math.PI / 2
+
+    let candidate = destinationPointMeters(cLon, cLat, bearing, maxRadius + 40)
+    let step = 1
+    while (isPointInPolygonRing(candidate, zone.coordinates) && step <= 4) {
+      candidate = destinationPointMeters(cLon, cLat, bearing, maxRadius + 40 + step * 80)
+      step++
+    }
+    return candidate
+  }
+
+  return pt
+}
+
+/**
+ * Replaces any waypoint inside an enabled PrivacyZone with a public boundary/exit-gate
+ * coordinate before querying online brouter.de, returning stubs for local splicing.
+ */
+export function sanitizeWaypointsForOnlineRouting(
+  waypoints: [number, number][],
+  privacyZones?: PrivacyZone[]
+): SanitizedOnlineWaypoints {
+  const activeZones = (privacyZones ?? []).filter((z) => z.enabled)
+  if (activeZones.length === 0 || waypoints.length === 0) {
+    return { sanitizedWaypoints: waypoints, redactedCount: 0 }
+  }
+
+  const sanitized: [number, number][] = waypoints.map((w) => [w[0], w[1]])
+  let startStub: [number, number] | undefined
+  let endStub: [number, number] | undefined
+  let redactedCount = 0
+
+  for (let i = 0; i < waypoints.length; i++) {
+    const pt = waypoints[i]
+    const matchedZone = activeZones.find((z) => isPointInsidePrivacyZone(pt, z))
+    if (!matchedZone) continue
+    const neighbor = i === 0 ? waypoints[1] : waypoints[i - 1]
+    sanitized[i] = projectOutsidePrivacyZone(pt, neighbor, matchedZone)
+    redactedCount++
+    if (i === 0) startStub = [pt[0], pt[1]]
+    if (i === waypoints.length - 1) endStub = [pt[0], pt[1]]
+  }
+
+  return {
+    sanitizedWaypoints: sanitized,
+    startStub,
+    endStub,
+    redactedCount
+  }
+}
 
 export interface SingleRouteResult {
   coordinates: Coord[]
@@ -50,6 +190,7 @@ export interface SingleRouteResult {
   aborted?: boolean
   warning?: string
   needsManualVerify?: boolean
+  privacySanitized?: boolean
   risks?: RouteRiskSegment[]
 }
 
@@ -615,7 +756,7 @@ export class BRouterService {
 
     const job = (async () => {
       try {
-        const res = await fetchWithProxy(`${ONLINE_BROUTER_URL}/profile/${customId}`, {
+        const res = await fetchWithProxy(`${resolveOnlineBRouterUrl()}/profile/${customId}`, {
           method: 'POST',
           body: brfContent,
           signal: AbortSignal.timeout(8000)
@@ -703,7 +844,11 @@ export class BRouterService {
 
   async previewLegs(
     legs: { waypoints: [number, number][]; mode: RoutingMode }[],
-    options?: { climbPreference?: ClimbPreference; nogos?: NogoPoint[] }
+    options?: {
+      climbPreference?: ClimbPreference
+      nogos?: NogoPoint[]
+      privacyZones?: PrivacyZone[]
+    }
   ): Promise<{ aborted: boolean; coordinatesList: Coord[][] }> {
     this.cancelPreview()
     const controller = new AbortController()
@@ -731,7 +876,9 @@ export class BRouterService {
             leg.mode,
             controller.signal,
             true,
-            options
+            options,
+            undefined,
+            options?.privacyZones
           )
           return res.aborted || res.source === 'direct' ? ([] as Coord[]) : res.coordinates
         })
@@ -754,7 +901,8 @@ export class BRouterService {
     waypoints: [number, number][],
     mode: RoutingMode,
     requestKeyOrOpts?: string | RouteComputeOptions,
-    acceptedSegments?: FootprintSegment[]
+    acceptedSegments?: FootprintSegment[],
+    privacyZones?: PrivacyZone[]
   ): Promise<SingleRouteResult> {
     const opts: RouteComputeOptions =
       typeof requestKeyOrOpts === 'string'
@@ -778,7 +926,8 @@ export class BRouterService {
         controller?.signal,
         false,
         opts,
-        acceptedSegments
+        acceptedSegments,
+        privacyZones
       )
       if (controller?.signal.aborted) {
         return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
@@ -797,7 +946,8 @@ export class BRouterService {
     signal?: AbortSignal,
     isPreview = false,
     options?: RouteComputeOptions,
-    acceptedSegments?: FootprintSegment[]
+    acceptedSegments?: FootprintSegment[],
+    privacyZones?: PrivacyZone[]
   ): Promise<SingleRouteResult> {
     if (signal?.aborted) {
       return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
@@ -820,16 +970,24 @@ export class BRouterService {
 
     // Split multi-via routes into <= 3-waypoint chunks so long merged corridors never hit BRouter CPU limits
     if (waypoints.length > 3) {
+      const sanitizedOuter =
+        !this.localRunning && privacyZones?.length
+          ? sanitizeWaypointsForOnlineRouting(waypoints, privacyZones)
+          : undefined
+      const effectiveWaypoints = sanitizedOuter?.sanitizedWaypoints ?? waypoints
+      const zonesForSingleSpan = sanitizedOuter ? undefined : privacyZones
+
       const combinedCoords: Coord[] = []
       const combinedRisks: RouteRiskSegment[] = []
       let needsManualVerify = false
+      let anyPrivacySanitized = Boolean(sanitizedOuter && sanitizedOuter.redactedCount > 0)
       let source: 'local-brouter' | 'online-brouter' | 'direct' = 'local-brouter'
       let fallbackCount = 0
       let totalChunks = 0
 
-      for (let i = 0; i < waypoints.length - 1; ) {
-        const end = Math.min(waypoints.length - 1, i + 2)
-        const chunk = waypoints.slice(i, end + 1)
+      for (let i = 0; i < effectiveWaypoints.length - 1; ) {
+        const end = Math.min(effectiveWaypoints.length - 1, i + 2)
+        const chunk = effectiveWaypoints.slice(i, end + 1)
         totalChunks += 1
         const res = await this.routeSingleSpan(
           chunk,
@@ -837,7 +995,8 @@ export class BRouterService {
           signal,
           isPreview,
           options,
-          acceptedSegments
+          acceptedSegments,
+          zonesForSingleSpan
         )
         if (signal?.aborted || res.aborted) {
           return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
@@ -845,6 +1004,7 @@ export class BRouterService {
         if (res.source === 'direct') fallbackCount++
         else if (res.source === 'online-brouter') source = 'online-brouter'
         if (res.needsManualVerify) needsManualVerify = true
+        if (res.privacySanitized) anyPrivacySanitized = true
         if (res.risks?.length) combinedRisks.push(...res.risks)
         for (const c of res.coordinates) {
           if (combinedCoords.length > 0) {
@@ -857,6 +1017,27 @@ export class BRouterService {
       }
 
       if (combinedCoords.length >= 2) {
+        if (sanitizedOuter?.startStub && fallbackCount < totalChunks) {
+          const firstEle = combinedCoords[0]?.[2]
+          const stub: Coord =
+            typeof firstEle === 'number'
+              ? [sanitizedOuter.startStub[0], sanitizedOuter.startStub[1], firstEle]
+              : [sanitizedOuter.startStub[0], sanitizedOuter.startStub[1]]
+          if (fastHaversineMeters(stub[0], stub[1], combinedCoords[0][0], combinedCoords[0][1]) > 1) {
+            combinedCoords.unshift(stub)
+          }
+        }
+        if (sanitizedOuter?.endStub && fallbackCount < totalChunks) {
+          const lastCoord = combinedCoords[combinedCoords.length - 1]
+          const lastEle = lastCoord?.[2]
+          const stub: Coord =
+            typeof lastEle === 'number'
+              ? [sanitizedOuter.endStub[0], sanitizedOuter.endStub[1], lastEle]
+              : [sanitizedOuter.endStub[0], sanitizedOuter.endStub[1]]
+          if (lastCoord && fastHaversineMeters(stub[0], stub[1], lastCoord[0], lastCoord[1]) > 1) {
+            combinedCoords.push(stub)
+          }
+        }
         const eleStats = computeElevationStats(combinedCoords)
         const importantRisks = combinedRisks.filter(
           (r) =>
@@ -881,12 +1062,21 @@ export class BRouterService {
           source: fallbackCount === totalChunks ? 'direct' : source,
           warning: chunkWarning,
           needsManualVerify,
+          privacySanitized: anyPrivacySanitized || undefined,
           risks: combinedRisks.length > 0 ? combinedRisks : undefined
         }
       }
     }
 
-    return this.routeSingleSpan(waypoints, mode, signal, isPreview, options, acceptedSegments)
+    return this.routeSingleSpan(
+      waypoints,
+      mode,
+      signal,
+      isPreview,
+      options,
+      acceptedSegments,
+      privacyZones
+    )
   }
 
   private async routeSingleSpan(
@@ -895,7 +1085,8 @@ export class BRouterService {
     externalSignal?: AbortSignal,
     isPreview = false,
     options?: RouteComputeOptions,
-    acceptedSegments?: FootprintSegment[]
+    acceptedSegments?: FootprintSegment[],
+    privacyZones?: PrivacyZone[]
   ): Promise<SingleRouteResult> {
     if (externalSignal?.aborted) {
       return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
@@ -905,7 +1096,7 @@ export class BRouterService {
     const nogosParam = formatNogosParam(waypoints, options?.nogos)
     const nogosQuery = nogosParam ? `&nogos=${nogosParam}` : ''
 
-    const lonlats = waypoints.map((w) => `${w[0].toFixed(6)},${w[1].toFixed(6)}`).join('|')
+    const rawLonlats = waypoints.map((w) => `${w[0].toFixed(6)},${w[1].toFixed(6)}`).join('|')
     const profileMode: 'cycle-frontage' | 'cycle-main' =
       mode === 'cycle-main' ? 'cycle-main' : 'cycle-frontage'
     const profileLocal = this.getLocalProfileName(profileMode, climbPref)
@@ -927,34 +1118,61 @@ export class BRouterService {
       gj: GeoJSON.FeatureCollection,
       coords: Coord[],
       source: 'local-brouter' | 'online-brouter',
-      baseWarning?: string
+      baseWarning?: string,
+      privacyStubs?: SanitizedOnlineWaypoints
     ): SingleRouteResult => {
-      const eleStats = computeElevationStats(coords)
+      const finalCoords = [...coords]
+      if (privacyStubs?.startStub && finalCoords.length > 0) {
+        const firstEle = finalCoords[0][2]
+        const stub: Coord =
+          typeof firstEle === 'number'
+            ? [privacyStubs.startStub[0], privacyStubs.startStub[1], firstEle]
+            : [privacyStubs.startStub[0], privacyStubs.startStub[1]]
+        if (fastHaversineMeters(stub[0], stub[1], finalCoords[0][0], finalCoords[0][1]) > 1) {
+          finalCoords.unshift(stub)
+        }
+      }
+      if (privacyStubs?.endStub && finalCoords.length > 0) {
+        const lastCoord = finalCoords[finalCoords.length - 1]
+        const lastEle = lastCoord[2]
+        const stub: Coord =
+          typeof lastEle === 'number'
+            ? [privacyStubs.endStub[0], privacyStubs.endStub[1], lastEle]
+            : [privacyStubs.endStub[0], privacyStubs.endStub[1]]
+        if (fastHaversineMeters(stub[0], stub[1], lastCoord[0], lastCoord[1]) > 1) {
+          finalCoords.push(stub)
+        }
+      }
+
+      const eleStats = computeElevationStats(finalCoords)
+      const privacySanitized = Boolean(privacyStubs && privacyStubs.redactedCount > 0)
       if (isPreview) {
         return {
-          coordinates: coords,
-          distanceM: Math.round(computeGeodesicLengthMeters(coords)),
+          coordinates: finalCoords,
+          distanceM: Math.round(computeGeodesicLengthMeters(finalCoords)),
           ascentM: eleStats.ascentM,
           descentM: eleStats.descentM,
+          privacySanitized: privacySanitized || undefined,
           source
         }
       }
-      const audit = auditRouteRisks(gj, coords, acceptedSegments)
+      const audit = auditRouteRisks(gj, finalCoords, acceptedSegments)
       return {
-        coordinates: coords,
-        distanceM: Math.round(computeGeodesicLengthMeters(coords)),
+        coordinates: finalCoords,
+        distanceM: Math.round(computeGeodesicLengthMeters(finalCoords)),
         ascentM: eleStats.ascentM,
         descentM: eleStats.descentM,
         source,
         warning: baseWarning ?? audit.riskSummary,
         needsManualVerify: audit.needsManualVerify || undefined,
+        privacySanitized: privacySanitized || undefined,
         risks: audit.risks.length > 0 ? audit.risks : undefined
       }
     }
 
     if (this.localRunning) {
       try {
-        const url = `http://${LOCAL_HOST}:${LOCAL_PORT}/brouter?lonlats=${lonlats}${nogosQuery}&profile=${profileLocal}&alternativeidx=0&format=geojson`
+        const url = `http://${LOCAL_HOST}:${LOCAL_PORT}/brouter?lonlats=${rawLonlats}${nogosQuery}&profile=${profileLocal}&alternativeidx=0&format=geojson`
         const res = await fetchWithProxy(url, { signal: makeSignal(isPreview ? 2500 : 12000) })
         if (res.ok) {
           const gj = (await res.json()) as GeoJSON.FeatureCollection
@@ -971,10 +1189,16 @@ export class BRouterService {
       }
     }
 
+    const onlineBaseUrl = resolveOnlineBRouterUrl()
+    const sanitized = sanitizeWaypointsForOnlineRouting(waypoints, privacyZones)
+    const onlineLonlats = sanitized.sanitizedWaypoints
+      .map((w) => `${w[0].toFixed(6)},${w[1].toFixed(6)}`)
+      .join('|')
+
     // Fast path for live drag previews: bypass custom profile uploads & route semaphore using compiled native profile
     if (isPreview) {
       try {
-        const url = `${ONLINE_BROUTER_URL}?lonlats=${lonlats}${nogosQuery}&profile=${nativeProfile}&alternativeidx=0&format=geojson`
+        const url = `${onlineBaseUrl}?lonlats=${onlineLonlats}${nogosQuery}&profile=${nativeProfile}&alternativeidx=0&format=geojson`
         const res = await fetchWithProxy(url, { signal: makeSignal(onlineTimeoutMs) })
         if (externalSignal?.aborted) {
           return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
@@ -983,7 +1207,7 @@ export class BRouterService {
           const gj = (await res.json()) as GeoJSON.FeatureCollection
           const coords = extractLineCoords(gj)
           if (coords.length >= 2) {
-            return finalizeGeoJsonRoute(gj, coords, 'online-brouter')
+            return finalizeGeoJsonRoute(gj, coords, 'online-brouter', undefined, sanitized)
           }
         }
       } catch {
@@ -1010,7 +1234,7 @@ export class BRouterService {
       }
 
       let res = await this.runWithOnlineSlot(externalSignal, () => {
-        const url = `${ONLINE_BROUTER_URL}?lonlats=${lonlats}${nogosQuery}&profile=${profileOnline}&alternativeidx=0&format=geojson`
+        const url = `${onlineBaseUrl}?lonlats=${onlineLonlats}${nogosQuery}&profile=${profileOnline}&alternativeidx=0&format=geojson`
         return fetchWithProxy(url, { signal: makeSignal(onlineTimeoutMs) })
       })
 
@@ -1030,7 +1254,7 @@ export class BRouterService {
           return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
         }
         res = await this.runWithOnlineSlot(externalSignal, () => {
-          const url = `${ONLINE_BROUTER_URL}?lonlats=${lonlats}${nogosQuery}&profile=${profileOnline}&alternativeidx=0&format=geojson`
+          const url = `${onlineBaseUrl}?lonlats=${onlineLonlats}${nogosQuery}&profile=${profileOnline}&alternativeidx=0&format=geojson`
           return fetchWithProxy(url, { signal: makeSignal(onlineTimeoutMs) })
         })
         if (!res.ok) {
@@ -1042,7 +1266,7 @@ export class BRouterService {
         const gj = (await res.json()) as GeoJSON.FeatureCollection
         const coords = extractLineCoords(gj)
         if (coords.length >= 2) {
-          return finalizeGeoJsonRoute(gj, coords, 'online-brouter')
+          return finalizeGeoJsonRoute(gj, coords, 'online-brouter', undefined, sanitized)
         }
       }
 
@@ -1053,7 +1277,7 @@ export class BRouterService {
         (directSpanM > 80000 || /watchdog|timeout/i.test(lastErrText))
       ) {
         const fallbackRes = await this.runWithOnlineSlot(externalSignal, () => {
-          const fallbackUrl = `${ONLINE_BROUTER_URL}?lonlats=${lonlats}${nogosQuery}&profile=${nativeProfile}&alternativeidx=0&format=geojson`
+          const fallbackUrl = `${onlineBaseUrl}?lonlats=${onlineLonlats}${nogosQuery}&profile=${nativeProfile}&alternativeidx=0&format=geojson`
           return fetchWithProxy(fallbackUrl, { signal: makeSignal(22000) })
         })
         if (fallbackRes.ok) {
@@ -1064,7 +1288,8 @@ export class BRouterService {
               gj,
               coords,
               'online-brouter',
-              '超长跨区路段已切换服务器高速路网模型算路'
+              '超长跨区路段已切换服务器高速路网模型算路',
+              sanitized
             )
           }
         } else {

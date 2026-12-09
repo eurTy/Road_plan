@@ -7,11 +7,9 @@
  * - 停表/超时/漂移异常检测与防复活规范化几何哈希（`computeGeometryHash`）
  * - 陡坡风险扫描（`detectSteepGradeRisks`）与路点累计里程映射
  */
-import * as turf from '@turf/turf'
 import type {
   Coord,
   ElevationSample,
-  PrivacyZone,
   RouteLeg,
   RouteRiskSegment,
   SegmentKind,
@@ -21,6 +19,68 @@ import type {
 
 const EARTH_RADIUS_M = 6371008.8
 const DEG_TO_RAD = Math.PI / 180
+const RAD_TO_DEG = 180 / Math.PI
+
+/**
+ * Computes initial WGS-84 forward bearing in radians from (lon1, lat1) to (lon2, lat2).
+ */
+export function bearingRadians(lon1: number, lat1: number, lon2: number, lat2: number): number {
+  const phi1 = lat1 * DEG_TO_RAD
+  const phi2 = lat2 * DEG_TO_RAD
+  const dLambda = (lon2 - lon1) * DEG_TO_RAD
+  const y = Math.sin(dLambda) * Math.cos(phi2)
+  const x =
+    Math.cos(phi1) * Math.sin(phi2) -
+    Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLambda)
+  return Math.atan2(y, x)
+}
+
+/**
+ * Projects a WGS-84 coordinate by angular distance along a bearing (radians).
+ */
+export function destinationPointMeters(
+  lon: number,
+  lat: number,
+  bearingRad: number,
+  distanceM: number
+): [number, number] {
+  const angDist = distanceM / EARTH_RADIUS_M
+  const phi1 = lat * DEG_TO_RAD
+  const lambda1 = lon * DEG_TO_RAD
+  const sinPhi1 = Math.sin(phi1)
+  const cosPhi1 = Math.cos(phi1)
+  const sinAng = Math.sin(angDist)
+  const cosAng = Math.cos(angDist)
+
+  const sinPhi2 = sinPhi1 * cosAng + cosPhi1 * sinAng * Math.cos(bearingRad)
+  const phi2 = Math.asin(Math.max(-1, Math.min(1, sinPhi2)))
+  const y = Math.sin(bearingRad) * sinAng * cosPhi1
+  const x = cosAng - sinPhi1 * sinPhi2
+  const lambda2 = lambda1 + Math.atan2(y, x)
+  const outLon = ((((lambda2 * RAD_TO_DEG) + 540) % 360) - 180)
+  return [outLon, phi2 * RAD_TO_DEG]
+}
+
+/**
+ * Ray-casting point-in-polygon check in WGS-84 lon/lat coordinates.
+ */
+export function isPointInPolygonRing(pt: [number, number], ring: [number, number][]): boolean {
+  if (ring.length < 3) return false
+  const px = pt[0]
+  const py = pt[1]
+  let inside = false
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0]
+    const yi = ring[i][1]
+    const xj = ring[j][0]
+    const yj = ring[j][1]
+    if (yi === yj) continue
+    const intersect =
+      yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi
+    if (intersect) inside = !inside
+  }
+  return inside
+}
 
 /**
  * Zero-allocation Float64 Haversine distance in meters (never Web Mercator).
@@ -97,72 +157,30 @@ export function computeElevationStats(coords: Coord[]): {
   }
 }
 
-function buildPrivacyPolygon(zone: PrivacyZone): GeoJSON.Feature<GeoJSON.Polygon> | null {
-  if (!zone.enabled) return null
-  if (zone.shapeType === 'circle' && zone.coordinates.length >= 1) {
-    const center = zone.coordinates[0]
-    const radiusKm = Math.max(0.02, zone.radiusM / 1000)
-    return turf.circle(center, radiusKm, { steps: 48, units: 'kilometers' })
-  }
-  if (zone.shapeType === 'polygon' && zone.coordinates.length >= 3) {
-    const ring = [...zone.coordinates]
-    const first = ring[0]
-    const last = ring[ring.length - 1]
-    if (first[0] !== last[0] || first[1] !== last[1]) {
-      ring.push([first[0], first[1]])
-    }
-    return turf.polygon([ring])
-  }
-  return null
-}
-
 /**
- * Full-segment privacy zone clipping (Section 7):
- * Checks whole segments (not just vertices!) against active privacy zones.
- * If a line passes straight through a zone with zero interior vertices, it is still
- * split at the polygon boundary and only the exterior pieces are returned, leaving clean gaps.
+ * Creates a closed WGS-84 geodesic circle GeoJSON Polygon feature without external Turf bloat.
  */
-export function clipLineByPrivacyZones(
-  lineCoords: Coord[],
-  zones: PrivacyZone[]
-): [number, number][][] {
-  const coords2d: [number, number][] = lineCoords.map((c) => [c[0], c[1]])
-  if (coords2d.length < 2) return []
-
-  const polygons = zones.map(buildPrivacyPolygon).filter((p): p is GeoJSON.Feature<GeoJSON.Polygon> => p !== null)
-  if (polygons.length === 0) return [coords2d]
-
-  let pieces: GeoJSON.Feature<GeoJSON.LineString>[] = [turf.lineString(coords2d)]
-
-  for (const poly of polygons) {
-    const nextPieces: GeoJSON.Feature<GeoJSON.LineString>[] = []
-    for (const piece of pieces) {
-      if (!turf.booleanIntersects(piece, poly)) {
-        nextPieces.push(piece)
-        continue
-      }
-
-      const splitResult = turf.lineSplit(piece, poly)
-      const candidates =
-        splitResult.features.length > 0 ? splitResult.features : [piece]
-
-      for (const seg of candidates) {
-        const segLenM = turf.length(seg, { units: 'meters' })
-        if (segLenM < 1) continue
-        // Sample midpoint along the split segment to test if it lies inside the privacy polygon
-        const midPt = turf.along(seg, segLenM / 2000, { units: 'kilometers' })
-        const inside = turf.booleanPointInPolygon(midPt, poly)
-        if (!inside) {
-          nextPieces.push(seg)
-        }
-      }
-    }
-    pieces = nextPieces
+export function createCirclePolygonFeature(
+  center: [number, number],
+  radiusM: number,
+  steps = 48,
+  properties: Record<string, unknown> = {}
+): GeoJSON.Feature<GeoJSON.Polygon> {
+  const safeRadius = Math.max(20, radiusM)
+  const ring: [number, number][] = []
+  for (let i = 0; i < steps; i++) {
+    const angle = (i / steps) * 2 * Math.PI
+    ring.push(destinationPointMeters(center[0], center[1], angle, safeRadius))
   }
-
-  return pieces
-    .map((p) => p.geometry.coordinates as [number, number][])
-    .filter((c) => c.length >= 2)
+  ring.push([ring[0][0], ring[0][1]])
+  return {
+    type: 'Feature',
+    properties,
+    geometry: {
+      type: 'Polygon',
+      coordinates: [ring]
+    }
+  }
 }
 
 /**
@@ -462,6 +480,22 @@ export function detectSteepGradeRisks(coords: Coord[]): RouteRiskSegment[] {
   if (steepDist > 0) flushSteep()
 
   return risks
+}
+
+/**
+ * Generates a deterministic deduplication/persistence key for a RouteRiskSegment
+ * based on its risk kind and rounded endpoints (~11m precision).
+ */
+export function computeRiskKey(
+  risk: Pick<RouteRiskSegment, 'kind' | 'label' | 'coordinates'>
+): string {
+  const coords = risk.coordinates
+  if (!coords || coords.length === 0) {
+    return `${risk.kind}|${risk.label}`
+  }
+  const first = coords[0]
+  const last = coords[coords.length - 1] ?? first
+  return `${risk.kind}|${first[0].toFixed(4)},${first[1].toFixed(4)}|${last[0].toFixed(4)},${last[1].toFixed(4)}`
 }
 
 /**
