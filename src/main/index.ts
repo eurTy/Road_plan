@@ -24,12 +24,12 @@ function createWindow(): void {
     minWidth: 1024,
     minHeight: 700,
     title: 'RoadPlan Studio · 迹路工作台',
-    backgroundColor: '#0f172a',
+    backgroundColor: '#1e1f22',
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: true
     }
   })
 

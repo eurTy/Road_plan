@@ -4,8 +4,8 @@
  * 支持离线经纬度直解析（自动识别 lat,lon / lon,lat）、高德 POI 检索（GCJ-02 自动转 WGS-84），
  * 以及 OSM Nominatim / Photon 兜底查询，并对近距离同名结果执行空间去重。
  */
-import * as turf from '@turf/turf'
 import { gcj02ToWgs84Coord } from '../../shared/coords'
+import { fastHaversineMeters } from '../../shared/geo'
 import type { SearchPlaceOptions, SearchPlaceResult } from '../../shared/types'
 import { fetchWithProxy } from './net-fetch'
 
@@ -243,9 +243,7 @@ function deduplicatePlaces(places: SearchPlaceResult[], thresholdMeters = 35): S
   const kept: SearchPlaceResult[] = []
   for (const cand of places) {
     const dup = kept.some((existing) => {
-      const distM = turf.distance([existing.lon, existing.lat], [cand.lon, cand.lat], {
-        units: 'meters'
-      })
+      const distM = fastHaversineMeters(existing.lon, existing.lat, cand.lon, cand.lat)
       return distM < thresholdMeters && existing.name.toLowerCase() === cand.name.toLowerCase()
     })
     if (!dup) kept.push(cand)

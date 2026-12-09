@@ -13,9 +13,12 @@ import maplibreWorkerCode from 'maplibre-gl/dist/maplibre-gl-worker.mjs?raw'
 import mlcontour from 'maplibre-contour'
 import { TerraDraw, TerraDrawLineStringMode, TerraDrawPolygonMode } from 'terra-draw'
 import { TerraDrawMapLibreGLAdapter } from 'terra-draw-maplibre-gl-adapter'
-import * as turf from '@turf/turf'
 import { gcj02ToWgs84Coord, transformGeoJSONForDisplay, wgs84ToGcj02Coord } from '@shared/coords'
-import { computeDistanceAlongRouteMeters, fastHaversineMeters } from '@shared/geo'
+import {
+  computeDistanceAlongRouteMeters,
+  createCirclePolygonFeature,
+  fastHaversineMeters
+} from '@shared/geo'
 import {
   applyHeatmapVisibility,
   buildStyleForBasemap,
@@ -474,15 +477,18 @@ export const MapCanvas: React.FC = () => {
       }
       const st = useAppStore.getState()
       if (st.mode !== 'planner' || st.legs.length === 0) return
-      if (!map.getLayer('planner-route-line')) return
+      if (!map.getLayer('planner-route-line') && !map.getLayer('planner-route-fallback-line')) return
       const box: [maplibregl.PointLike, maplibregl.PointLike] = [
         [e.point.x - 8, e.point.y - 8],
         [e.point.x + 8, e.point.y + 8]
       ]
       const hits = map.queryRenderedFeatures(box, {
-        layers: ['planner-risks-line', 'planner-route-line', 'planner-route-casing'].filter((id) =>
-          Boolean(map.getLayer(id))
-        )
+        layers: [
+          'planner-risks-line',
+          'planner-route-line',
+          'planner-route-fallback-line',
+          'planner-route-casing'
+        ].filter((id) => Boolean(map.getLayer(id)))
       })
       if (hits.length === 0) return
       e.preventDefault()
@@ -523,9 +529,12 @@ export const MapCanvas: React.FC = () => {
         return
       }
       if (!styleLoadedRef.current) return
-      const checkLayers = ['draft-segments-line', 'planner-risks-line', 'planner-route-line'].filter((id) =>
-        Boolean(map.getLayer(id))
-      )
+      const checkLayers = [
+        'draft-segments-line',
+        'planner-risks-line',
+        'planner-route-line',
+        'planner-route-fallback-line'
+      ].filter((id) => Boolean(map.getLayer(id)))
       if (checkLayers.length === 0) {
         map.getCanvas().style.cursor = ''
         return
@@ -533,7 +542,14 @@ export const MapCanvas: React.FC = () => {
       const hits = map.queryRenderedFeatures(e.point, { layers: checkLayers })
       if (hits.some((h) => h.layer.id === 'draft-segments-line')) {
         map.getCanvas().style.cursor = 'pointer'
-      } else if (hits.some((h) => h.layer.id === 'planner-route-line' || h.layer.id === 'planner-risks-line')) {
+      } else if (
+        hits.some(
+          (h) =>
+            h.layer.id === 'planner-route-line' ||
+            h.layer.id === 'planner-route-fallback-line' ||
+            h.layer.id === 'planner-risks-line'
+        )
+      ) {
         map.getCanvas().style.cursor = 'crosshair'
       } else {
         map.getCanvas().style.cursor = ''
@@ -596,12 +612,15 @@ export const MapCanvas: React.FC = () => {
         return
       }
 
-      if (map.getLayer('planner-route-line')) {
+      const routeHitLayers = ['planner-route-line', 'planner-route-fallback-line'].filter((id) =>
+        Boolean(map.getLayer(id))
+      )
+      if (routeHitLayers.length > 0) {
         const box: [maplibregl.PointLike, maplibregl.PointLike] = [
           [e.point.x - 5, e.point.y - 5],
           [e.point.x + 5, e.point.y + 5]
         ]
-        const legHits = map.queryRenderedFeatures(box, { layers: ['planner-route-line'] })
+        const legHits = map.queryRenderedFeatures(box, { layers: routeHitLayers })
         if (legHits.length > 0 && typeof legHits[0].properties?.legIndex === 'number') {
           void st.insertWaypointAtLeg(legHits[0].properties.legIndex, wgsClick[0], wgsClick[1])
           return
@@ -924,18 +943,17 @@ export const MapCanvas: React.FC = () => {
       for (const z of zones) {
         if (!z.enabled) continue
         if (z.shapeType === 'circle' && z.coordinates.length > 0) {
-          zFeats.push(
-            turf.circle(z.coordinates[0], Math.max(0.02, z.radiusM / 1000), {
-              steps: 36,
-              units: 'kilometers'
-            })
-          )
+          zFeats.push(createCirclePolygonFeature(z.coordinates[0], z.radiusM, 36))
         } else if (z.shapeType === 'polygon' && z.coordinates.length >= 3) {
           const ring = [...z.coordinates]
           if (ring[0][0] !== ring[ring.length - 1][0] || ring[0][1] !== ring[ring.length - 1][1]) {
             ring.push(ring[0])
           }
-          zFeats.push(turf.polygon([ring]))
+          zFeats.push({
+            type: 'Feature',
+            properties: {},
+            geometry: { type: 'Polygon', coordinates: [ring] }
+          })
         }
       }
       setSourceData('privacy-zones', { type: 'FeatureCollection', features: zFeats })
@@ -1037,7 +1055,8 @@ export const MapCanvas: React.FC = () => {
           properties: {
             legIndex: idx,
             mode: l.mode,
-            color: modeColorMap[l.mode]
+            color: modeColorMap[l.mode],
+            isDirectFallback: Boolean(l.isDirectFallback)
           },
           geometry: {
             type: 'LineString',
@@ -1085,12 +1104,7 @@ export const MapCanvas: React.FC = () => {
       if (nogoSrc) {
         const feats: GeoJSON.Feature[] =
           mode === 'planner'
-            ? nogoPoints.map((n) =>
-                turf.circle([n.lon, n.lat], Math.max(0.02, (n.radiusM || 120) / 1000), {
-                  steps: 32,
-                  units: 'kilometers'
-                })
-              )
+            ? nogoPoints.map((n) => createCirclePolygonFeature([n.lon, n.lat], n.radiusM || 120, 32))
             : []
         nogoSrc.setData(
           transformGeoJSONForDisplay({ type: 'FeatureCollection', features: feats }, activeCrs)

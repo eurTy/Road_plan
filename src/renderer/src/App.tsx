@@ -4,7 +4,7 @@
  * 负责顶部工具栏（模式切换、底图与图层面板、项目打开/新建/保存、BRouter 离线管理入口）、
  * 全局快捷键（`Ctrl+Z` / `Ctrl+Y` 撤销重做）绑定，以及左侧边栏、主地图画布与底部海拔抽屉布局。
  */
-import React, { useEffect, useState } from 'react'
+import React, { Suspense, lazy, useEffect, useState } from 'react'
 import {
   ChevronDown,
   ChevronUp,
@@ -22,12 +22,15 @@ import { gcj02ToWgs84Coord } from '@shared/coords'
 import { BASEMAPS } from '@shared/opacity'
 import type { BasemapId } from '@shared/types'
 import { ElevationChart, ElevationHeaderBadges } from './components/ElevationChart'
-import { FootprintSidebar } from './components/FootprintSidebar'
 import { MapCanvas } from './components/MapCanvas'
-import { Modals } from './components/Modals'
 import { PlannerSidebar } from './components/PlannerSidebar'
 import { SearchBox } from './components/SearchBox'
 import { useAppStore } from './store/useAppStore'
+
+const FootprintSidebar = lazy(() =>
+  import('./components/FootprintSidebar').then((m) => ({ default: m.FootprintSidebar }))
+)
+const Modals = lazy(() => import('./components/Modals').then((m) => ({ default: m.Modals })))
 
 export const App: React.FC = () => {
   const mode = useAppStore((s) => s.mode)
@@ -208,8 +211,18 @@ export const App: React.FC = () => {
       {/* Main Split Body */}
       <div className="flex-1 flex min-h-0">
         {/* Left Workbench Sidebar */}
-        <aside className="w-80 shrink-0 border-r border-neutral-700/80 bg-[#262729] text-neutral-100 flex flex-col min-h-0">
-          {mode === 'planner' ? <PlannerSidebar /> : <FootprintSidebar />}
+        <aside
+          className={`w-80 shrink-0 border-r text-neutral-100 flex flex-col min-h-0 ${
+            isDark ? 'bg-[#262729] border-neutral-700/80' : 'bg-[#323438] border-neutral-600'
+          }`}
+        >
+          {mode === 'planner' ? (
+            <PlannerSidebar />
+          ) : (
+            <Suspense fallback={<div className="p-3 text-xs text-neutral-400">加载足迹台账...</div>}>
+              <FootprintSidebar />
+            </Suspense>
+          )}
         </aside>
 
         {/* Right Map + Elevation Area */}
@@ -396,7 +409,9 @@ export const App: React.FC = () => {
         </main>
       </div>
 
-      <Modals />
+      <Suspense fallback={null}>
+        <Modals />
+      </Suspense>
     </div>
   )
 }

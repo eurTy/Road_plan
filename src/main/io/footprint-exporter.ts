@@ -10,9 +10,10 @@ import fs from 'fs'
 import path from 'path'
 import initSqlJs from 'sql.js'
 import { createRequire } from 'module'
-import { clipLineByPrivacyZones, computeGeodesicLengthMeters } from '../../shared/geo'
+import { computeGeodesicLengthMeters } from '../../shared/geo'
 import type { AuditReportSummary } from '../../shared/types'
 import { encodeGpkgGeometry, type GeoPackageStore, sha256Buffer } from '../db/geopackage'
+import { clipLineByPrivacyZones } from './privacy-clip'
 
 const require = createRequire(import.meta.url)
 

@@ -6,7 +6,8 @@ import initSqlJs from 'sql.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import { GeoPackageStore } from '../main/db/geopackage'
 import { exportSanitizedFootprints } from '../main/io/footprint-exporter'
-import { clipLineByPrivacyZones, computeGeometryHash } from '../shared/geo'
+import { clipLineByPrivacyZones } from '../main/io/privacy-clip'
+import { computeGeometryHash } from '../shared/geo'
 import type { PrivacyZone } from '../shared/types'
 
 const require = createRequire(import.meta.url)
