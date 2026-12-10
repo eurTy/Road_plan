@@ -470,7 +470,7 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
       'cycle-main'
     )
 
-    expect(seenProfiles).toEqual(['custom_rp_slow', 'fastbike-lowtraffic'])
+    expect(seenProfiles).toEqual(['custom_rp_slow', 'fastbike-asia-pacific'])
     expect(res.source).toBe('online-brouter')
     expect(res.coordinates.length).toBe(3)
 

@@ -115,7 +115,7 @@ assign base_cost =
   else if route=ferry then 2.2
   else if highway=steps then 9.0
   else if is_cycleway then 0.95
-  else if is_motor_trunk then 2.10
+  else if is_motor_trunk then 1.32
   else if highway=trunk|trunk_link then
     ( if or bridge=yes tunnel=yes then 1.35 else 1.15 )
   else if highway=primary|primary_link then

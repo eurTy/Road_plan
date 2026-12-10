@@ -328,4 +328,31 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
     expect(flat.uphillcutoff).toBeLessThan(balanced.uphillcutoff)
     expect(balanced.uphillcutoff).toBeLessThan(climber.uphillcutoff)
   })
+
+  it('Scenario 6 (China National Highway G228 vs Mountain Detour): keeps ground-level trunk highways cheaper than mountain tertiary/unclassified roads while penalizing trunk bridges', () => {
+    const trunkGround = evaluateBrfWayVars(mainRoadBrf, {
+      highway: 'trunk',
+      lanes: '3',
+      oneway: 'yes'
+    })
+    const tertiary = evaluateBrfWayVars(mainRoadBrf, {
+      highway: 'tertiary'
+    })
+    const unclassified = evaluateBrfWayVars(mainRoadBrf, {
+      highway: 'unclassified'
+    })
+    const trunkBridge = evaluateBrfWayVars(mainRoadBrf, {
+      highway: 'trunk',
+      lanes: '3',
+      bridge: 'yes',
+      oneway: 'yes'
+    })
+
+    expect(trunkGround.is_motor_trunk).toBe(1)
+    expect(trunkGround.costfactor).toBeLessThan(tertiary.costfactor)
+    expect(tertiary.costfactor).toBeLessThan(unclassified.costfactor)
+    expect(trunkBridge.is_motor_bridge).toBe(1)
+    expect(trunkBridge.costfactor).toBeGreaterThanOrEqual(2.65)
+    expect(trunkBridge.initialcost).toBeGreaterThanOrEqual(1400)
+  })
 })

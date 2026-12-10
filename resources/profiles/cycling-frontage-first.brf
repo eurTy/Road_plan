@@ -118,7 +118,7 @@ assign base_cost =
   else if highway=secondary|secondary_link then 1.05
   else if highway=tertiary|tertiary_link then 1.14
   else if highway=unclassified|residential then 1.32
-  else if is_motor_trunk then 2.20
+  else if is_motor_trunk then 1.55
   else if highway=primary|primary_link then
     ( if or bridge=yes tunnel=yes then 1.30 else 1.12 )
   else if highway=trunk|trunk_link then

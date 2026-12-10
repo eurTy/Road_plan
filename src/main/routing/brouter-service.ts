@@ -769,11 +769,11 @@ export class BRouterService {
           }
         }
       } catch {
-        // Fallback to trekking if custom profile upload is unavailable
+        // Fallback to native regional cycling profile if custom profile upload is unavailable
       } finally {
         this.onlineProfilePromises.delete(cacheKey)
       }
-      return 'trekking'
+      return mode === 'cycle-main' ? 'fastbike-asia-pacific' : 'trekking'
     })()
 
     this.onlineProfilePromises.set(cacheKey, job)
@@ -1107,7 +1107,7 @@ export class BRouterService {
       waypoints[waypoints.length - 1][1]
     )
     const onlineTimeoutMs = isPreview ? 4200 : directSpanM > 100000 ? 24000 : 14000
-    const nativeProfile = profileMode === 'cycle-main' ? 'fastbike-lowtraffic' : 'trekking'
+    const nativeProfile = profileMode === 'cycle-main' ? 'fastbike-asia-pacific' : 'trekking'
 
     const makeSignal = (ms: number): AbortSignal => {
       const tSig = AbortSignal.timeout(ms)
@@ -1195,10 +1195,11 @@ export class BRouterService {
       .map((w) => `${w[0].toFixed(6)},${w[1].toFixed(6)}`)
       .join('|')
 
-    // Fast path for live drag previews: bypass custom profile uploads & route semaphore using compiled native profile
+    // Fast path for live drag previews: bypass custom profile uploads & route semaphore using cached custom or compiled native profile
     if (isPreview) {
       try {
-        const url = `${onlineBaseUrl}?lonlats=${onlineLonlats}${nogosQuery}&profile=${nativeProfile}&alternativeidx=0&format=geojson`
+        const previewProfile = this.onlineProfileCache.get(`${profileMode}:${climbPref}`) ?? nativeProfile
+        const url = `${onlineBaseUrl}?lonlats=${onlineLonlats}${nogosQuery}&profile=${previewProfile}&alternativeidx=0&format=geojson`
         const res = await fetchWithProxy(url, { signal: makeSignal(onlineTimeoutMs) })
         if (externalSignal?.aborted) {
           return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
