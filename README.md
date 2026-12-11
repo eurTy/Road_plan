@@ -8,14 +8,18 @@ Windows 桌面端 **二合一骑行路线规划与个人历史足迹重建工作
 
 ### 1. 路书规划模式（Planner）
 - **高响应交互式标点与改道**
-  - 左键点击地图连续标点、拖拽节点实时路线预览（220 ms 防抖、`> 60 km` 大跨度自动切换轻量橡皮筋预览、并发算路可中止与限流）。
-  - **右键点击已有路线**：弹出上下文菜单，支持 **在此增加途经点**（沿路网原位切分、零远程请求）、**移动/改道该路段**（鼠标拖动实时预览，左键确认落点，`Esc` 或右键取消）与 **添加路点提示**。
+  - 空路书双击地图设起点，开始后单击空白处加点。
+  - 按住已有骑行路线拖动。拖动时显示连接预览，停留约 100 ms 后请求道路预览，松手重算该段。`Esc` 取消。
+  - 右键可显式插入途经点或添加路点提示。指南针复位为北向上（`N`），俯视按钮重置倾斜角（`U`）。
   - **途经点管理与合并**：支持点位互换排序、插入中间控制点、合并两段及以上连续路线、返程反转及 `Ctrl+Z` / `Ctrl+Y` 多步撤销重做。
 - **多策略骑行算路**
-  - **骑行 · 辅路优先**（`resources/profiles/cycling-frontage-first.brf`）：优先专用自行车道与二/三级辅路，允许短距离合理通行并抑制无意义绕村。
-  - **骑行 · 顺畅主路**（`resources/profiles/cycling-main-road.brf`）：按实际距离算路，优先连续可骑的国道路段。国内疑似桥隧和明显国道绕行可调用高德普通自行车做局部复核。
+  - **本地 Go 算路**。导入对应地区的 OpenStreetMap 路网后即可离线规划。途经点、路网和路线在本机处理。
+  - **最近距离**。以可骑道路的实际长度为代价，生成三档共享的距离基准。
+  - **大路优先**。对可骑普通干线、一级道路和二级道路应用距离折算。候选的实际绕行上限为基准的 8% 与 8 公里中的较小值。
+  - **最小爬坡**。使用同源高程比较少爬与多骑的收益。候选的实际绕行上限为基准的 5% 与 5 公里中的较小值。缺少可比高程时使用最短基准。
   - **轮渡 / 手绘折线**：两岸实际道路接通时，骑行路线可自动选中轮渡并显示携车条件。`水上（手绘）` 和无路网区域的手绘折线可用来记录草稿。
   - **路线备选**：在地图点击浅色路线或编号，比较完整分段里程。`隐藏备选` 可只显示当前路线，侧栏支持独立重算一段。
+  - **高德复核**。配置高德 Web 服务 Key 后，可核对中国大陆通行存疑的桥隧。高德支持绕行时，由本地 Go 路网复算并验证接道。隐私区内的复核点会跳过查询。 [高德普通自行车接口](https://lbs.amap.com/api/webservice/guide/api/newroute)
 - **码表路点提示 & 海拔坡度剖面图**
   - 支持 `住宿`、`补水`、`补给`、`垭口`、`提示` 5 类彩色分类徽标；支持右键点位/路线新增或二次编辑，留空备注时仅显示纯分类标签，点击列表项可自动飞往对应位置。
   - 底部海拔与坡度剖面图（Chart.js）支持鼠标悬停实时联动地图标记点位置。
@@ -37,8 +41,18 @@ Windows 桌面端 **二合一骑行路线规划与个人历史足迹重建工作
   - **自定义 XYZ 瓦片源**：支持用户填写任意 `{z}/{x}/{y}` 瓦片地址。
 - **名称语言策略**：境内统一中文优先，境外统一显示中文或英文（不回退当地非拉丁小语种）。
 
-### 4. 本地离线算路（BRouter）
-- 内置离线引擎管理器，支持在界面中一键下载 `brouter.jar` 与 5°×5° `.rd5` 离线网格并启动 `127.0.0.1:17777` 本地算路服务（需本机安装 Java）；未启动本地服务时自动回退在线 `brouter.de`。
+### 4. 导入本地路网
+
+- 本地数据覆盖不足时，可在「离线算路」下载本次路线所需的公开区域数据。应用在本机按整段路线选择区域，只向 Geofabrik 请求公开目录和区域文件，下载后用 Go 合并相邻地区并重算原点位。 [全球 OSM 地区数据](https://download.geofabrik.de/) · [OpenStreetMap 数据许可](https://www.openstreetmap.org/copyright)
+- 也可手动选择一个或多个地区的 `.osm.pbf` 或 `.osm`。覆盖不足、250 米内没有可骑接点、接点间不连通会分别提示。跨区规划可一起导入相邻地区，按共享的 OSM 节点连接。
+- 可将 `.hgt` 或 `.hgt.gz` 高程放在路网文件所在目录，或同级的 `elevation` 子目录。导入时采样高程，供坡度和爬坡比较使用。 [公开地形数据](https://registry.opendata.aws/terrain-tiles/)
+- 手动导入会重建手动路网，并与内置及已下载的路网一同参与算路。已下载的区域数据会缓存，可用于以后合并新的跨区路线。在线底图的加载需要网络。
+
+### 算路架构
+
+Go 将 OSM 道路构建成有向路网，用空间索引吸附途经点，以 A* 搜索路径。搜索沿实际道路边推进，保留经过转向限制所需的状态。单行、通行权限和避让先于策略代价。路面、道路等级和高程在相应的骑行策略中参与比较。实现参考了 Valhalla 的道路吸附和 A* 设计，以及 GraphHopper 的道路属性和骑行代价模型。 [Valhalla 算法](https://github.com/valhalla/valhalla/blob/master/docs/docs/contributing/architecture/thor/path-algorithm.md) · [GraphHopper 代价模型](https://github.com/graphhopper/graphhopper/blob/master/docs/core/custom-models.md)
+
+桌面端通过标准输入输出调用同一个 Go 进程完成规划、拖线预览及足迹草线吸附。正式算路优先于预览，取消请求会结束相应搜索。桌面路网按地区导入，内存用量随导入范围增长。
 
 ---
 
@@ -47,12 +61,12 @@ Windows 桌面端 **二合一骑行路线规划与个人历史足迹重建工作
 ```text
 Road_plan/
 ├── src/
-│   ├── main/               # Electron 主进程（GeoPackage 存储、轨迹解析/导出、BRouter/地名检索、IPC）
+│   ├── main/               # Electron 主进程（GeoPackage、轨迹解析/导出、算路和 IPC）
 │   ├── preload/            # ContextBridge 安全接口暴露
 │   ├── renderer/           # React 19 + Zustand + MapLibre GL + Chart.js 前端界面
 │   ├── shared/             # 共享类型、坐标纠偏、测地线几何、OpenFreeMap 样式与分级配色
 │   └── tests/              # Vitest 单元测试与高强度压力测试
-├── resources/profiles/     # BRouter 自定义骑行规则（.brf）
+├── engine/                 # Go OSM 路网导入、A* 搜索、请求调度和几何匹配
 ├── e2e/                    # Playwright Electron 真实界面端到端测试
 └── docs/                   # 架构设计方案、产品方向分析与功能测试规划
 ```
@@ -63,11 +77,12 @@ Road_plan/
 
 ### 环境要求
 - **Node.js** 20+（自带 `npm`）
-- **Java** 11+（可选，仅启用本地离线 BRouter 引擎时需要）
+- **Go** 1.24+（编译新版时需要，桌面运行使用随包提供的可执行文件）
 
 ### 安装依赖与启动开发模式
 ```powershell
 npm ci
+npm run build:engine
 npm run dev
 ```
 
@@ -80,7 +95,12 @@ npm run typecheck
 npm test
 npx vitest run --config e2e/route-audit.config.ts
 
-# 构建主进程、Preload 与渲染进程产物
+# Go 算路核心测试
+Push-Location engine
+go test ./...
+Pop-Location
+
+# 构建 Go 核心和桌面应用
 npm run build
 
 # 运行 Playwright Electron 真实界面端到端测试（需先 npm run build）
@@ -99,18 +119,18 @@ $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win
 ```
 
-目录版的 EXE 和相邻资源共同运行。桌面快捷方式的目标应指向完整 `win-unpacked` 目录里的 `RoadPlan Studio.exe`。使用本地 BRouter 可在目标后添加 `--local-routing`。
+目录版的 EXE 和相邻资源共同运行。打开完整 `win-unpacked` 目录里的 `RoadPlan Studio.exe`。
 
 ### 真实路网复测
 
-先在软件的离线算路界面下载 BRouter 和测试区域网格。高德对照使用已在本机配置的 Web 服务 Key，也可由当前终端提供 `AMAP_WEB_SERVICE_KEY`。运行器复制必要文件到测试实例，并按清单点击真实地图点位。
+构建后可从地区文件生成需随应用分发的路网，或用同一个路网运行桌面复测。放在 `dist/engine/road-network.rpg` 的路网将随 Windows 包提供。以下复测参数使用已合并福建、广岛和开普敦的验收路网。
 
 ```powershell
-node e2e/real-route-review.mjs "dist/win-unpacked/RoadPlan Studio.exe" "$env:APPDATA/roadplan-studio" "out/live-check" shantou --random-domestic "docs/test-plan/fixtures/2026-12-11-shantou-shanghai.json"
-node e2e/real-route-review.mjs "dist/win-unpacked/RoadPlan Studio.exe" "$env:APPDATA/roadplan-studio" "out/ferry-check" ferries --ferry-crossings "docs/test-plan/fixtures/crossing-facilities.geojson"
+dist/engine/roadplan-router.exe --import-osm dist/engine/road-network.rpg fujian.osm.pbf hiroshima.osm.pbf capetown.osm.pbf
+npm run test:e2e -- dist/engine/road-network.rpg
 ```
 
-复测已有路书时，可在最后一个参数提供本机 JSON 文件，使用 `shantou` 或 `quanzhou` 字段传入按顺序排列的 WGS 84 `[经度, 纬度]` 点。公开测试点及桥隧渡线来自 [OpenStreetMap 贡献者](https://www.openstreetmap.org/copyright)，适用开放数据库许可证。
+桌面测试还在隔离路网中验证导入、预览、覆盖外提示，以及模拟高德绕行结果时的本地复算。发布包可在「离线算路」查看数据来源。 [OpenStreetMap 贡献者](https://www.openstreetmap.org/copyright)
 
 ---
 

@@ -21,6 +21,18 @@ const STUB_PNG = Buffer.from(
 // A connected fixture graph. All three corridors have the same two junctions
 // and shared approaches. Local queries and full queries traverse the same edges.
 const reviewStops = [[116.34, 39.90], [116.50, 39.90]]
+function fixtureRoadPath(pairs) {
+  const coordinates = [pairs[0]]
+  for (let i = 1; i < pairs.length; i++) {
+    const a = pairs[i - 1], b = pairs[i]
+    for (let step = 1; step <= 12; step++) {
+      const t = step / 12
+      coordinates.push([a[0] + (b[0] - a[0]) * t + Math.sin(t * Math.PI) * .002, a[1] + (b[1] - a[1]) * t])
+    }
+  }
+  return coordinates
+}
+
 function reviewNetworkPath(pairs, alternativeIndex) {
   const [[startX, y], [endX]] = reviewStops
   const fraction = (p) => Math.max(0, Math.min(1, (p[0] - startX) / (endX - startX)))
@@ -95,6 +107,9 @@ async function main() {
   let allowBridgeBypass = false
   let reviewBridge = false
   let mainFerry
+  let graphUnavailable = false
+  let overLimitDetour = false
+  let graphRequests = 0
   const runtimeErrors = []
   try {
     const entry = path.join(rootDir, 'out/main/index.js')
@@ -109,9 +124,21 @@ async function main() {
         const query = new URL(reqUrl, 'http://127.0.0.1').searchParams
         const [a, b] = ['origin', 'destination'].map((key) => gcoord.transform(query.get(key).split(',').map(Number), gcoord.GCJ02, gcoord.WGS84))
         const points = Array.from({ length: 25 }, (_, i) => a.map((v, j) => v + (b[j] - v) * i / 24))
-        const polyline = points.map((p) => gcoord.transform(p, gcoord.WGS84, gcoord.GCJ02).map((v) => v.toFixed(6)).join(',')).join(';')
+        const polyline = (line) => line.map((p) => gcoord.transform(p, gcoord.WGS84, gcoord.GCJ02).map((v) => v.toFixed(6)).join(',')).join(';')
+        const distanceM = (line) => String(Math.round(length({ type: 'LineString', coordinates: line }, { units: 'meters' })))
+        const paths = [{ distance: distanceM(points), steps: [{ polyline: polyline(points) }] }]
+        if (reviewBridge) {
+          const ferry = reviewNetworkPath([a, b], '1').coordinates
+          const board = ferry.findIndex((p) => p[0] > 116.405)
+          const land = ferry.findIndex((p) => p[0] > 116.425)
+          if (board > 0 && land > board && land < ferry.length - 1) paths.push({ distance: distanceM(ferry), steps: [
+            { polyline: polyline(ferry.slice(0, board + 1)) },
+            { polyline: polyline(ferry.slice(board, land + 1)), navi: { walk_type: '30' }, instruction: '允许携带自行车登船' },
+            { polyline: polyline(ferry.slice(land)) }
+          ] })
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ status: '1', count: '1', route: { paths: [{ distance: String(Math.round(length({ type: 'LineString', coordinates: points }, { units: 'meters' }))), steps: [{ polyline }] }] } }))
+        res.end(JSON.stringify({ status: '1', count: String(paths.length), route: { paths } }))
         return
       }
       if (reqUrl.includes('/brouter/profile/')) {
@@ -120,22 +147,16 @@ async function main() {
         return
       }
       if (reqUrl.includes('/brouter?lonlats=')) {
+        graphRequests++
         if (routeGate) await routeGate
         if (res.destroyed) return
+        if (graphUnavailable) { res.writeHead(503); res.end('Routing service unavailable'); return }
         const parsed = new URL(reqUrl, 'http://127.0.0.1')
         const rawLonlats = parsed.searchParams.get('lonlats') || '116.39,39.9|116.41,39.91'
         const pairs = rawLonlats.split('|').map((p) => p.split(',').map(Number))
-        const a = pairs[0] || [116.39, 39.9]
-        const b = pairs[pairs.length - 1] || [116.41, 39.91]
         const network = reviewBridge ? reviewNetworkPath(pairs, parsed.searchParams.get('alternativeidx')) : null
-        const pts2d = network?.coordinates ?? []
-        for (let i = 0; !network && i <= 12; i++) {
-          const t = i / 12
-          pts2d.push([
-            a[0] + (b[0] - a[0]) * t + Math.sin(t * Math.PI) * 0.002,
-            a[1] + (b[1] - a[1]) * t
-          ])
-        }
+        const pts2d = overLimitDetour ? fixtureRoadPath([pairs[0], [pairs[0][0], pairs[0][1] + 1.20],
+          [pairs.at(-1)[0], pairs.at(-1)[1] + 1.20], ...pairs.slice(1)]) : network?.coordinates ?? fixtureRoadPath(pairs)
         let ele = 45
         const coords = pts2d.map((pt, i) => {
           if (i >= 4 && i <= 8) {
@@ -262,16 +283,7 @@ async function main() {
         const pairs = (m ? decodeURIComponent(m[1]) : '116.39,39.9|116.41,39.91')
           .split('|')
           .map((p) => p.split(',').map(Number))
-        const a = pairs[0] || [116.39, 39.9]
-        const b = pairs[pairs.length - 1] || [116.41, 39.91]
-        const pts2d = []
-        for (let i = 0; i <= 12; i++) {
-          const t = i / 12
-          pts2d.push([
-            a[0] + (b[0] - a[0]) * t + Math.sin(t * Math.PI) * 0.002,
-            a[1] + (b[1] - a[1]) * t
-          ])
-        }
+        const pts2d = fixtureRoadPath(pairs)
         let ele = 45
         const coords = pts2d.map((pt, i) => {
           if (i >= 4 && i <= 8) {
@@ -319,6 +331,7 @@ async function main() {
     })
 
     const win = await app.firstWindow()
+    win.setDefaultTimeout(15000)
     win.on('pageerror', (err) => runtimeErrors.push(`pageerror: ${err.message}`))
     win.on('console', (msg) => {
       if (msg.type() === 'error' && !msg.text().includes('Failed to load resource')) {
@@ -337,6 +350,32 @@ async function main() {
     const visibilityToggle = win.getByTestId('toggle-route-alternatives')
     const toDraft = win.getByRole('button', { name: '转为历史足迹“待核草线”' })
     assert.equal(await visibilityToggle.count(), 0, 'Ordinary routes do not need an alternatives toggle')
+    const readCamera = () => win.evaluate(() => {
+      const map = window.__roadplanMap
+      return { center: map.getCenter().toArray(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing() }
+    })
+    const initialCamera = await readCamera()
+    for (const shortcut of [false, true]) {
+      for (const action of ['north', 'top']) {
+        await win.evaluate(() => window.__roadplanMap.jumpTo({ bearing: 52, pitch: 43 }))
+        if (shortcut) {
+          await canvas.focus()
+          await win.keyboard.press(action === 'north' ? 'n' : 'u')
+        } else {
+          await win.getByTestId(action === 'north' ? 'map-north-up' : 'map-top-down').click()
+        }
+        await win.waitForFunction((action) => {
+          const map = window.__roadplanMap
+          return !map.isMoving() && Math.abs(action === 'north' ? map.getBearing() : map.getPitch()) < .01
+        }, action)
+        const observed = await readCamera()
+        assert(Math.abs(action === 'north' ? observed.pitch - 43 : observed.bearing - 52) < .01)
+        assert(Math.abs(observed.zoom - initialCamera.zoom) < .001)
+        assert(observed.center.every((axis, i) => Math.abs(axis - initialCamera.center[i]) < .000001))
+      }
+    }
+    await win.evaluate((view) => window.__roadplanMap.jumpTo(view), initialCamera)
+    console.log('E2E: camera buttons and shortcuts passed')
     const traceWaypoints = async (stage) => {
       if (process.env.ROADPLAN_TRACE_FIXTURE_WAYPOINTS !== '1') return
       const points = await win.evaluate(() => [...document.querySelectorAll('[title="点击定位到该途经点"] .tabular-nums')].map((el) => {
@@ -347,42 +386,106 @@ async function main() {
       console.log('FIXTURE_WAYPOINTS ' + JSON.stringify({ stage, points }))
     }
 
-    // An outgoing strategy lives on the waypoint row, including a lone start or an endpoint.
-    const globalMode = win.getByRole('combobox', { name: '新路段策略' })
-    await globalMode.selectOption('cycle-main')
-    await win.mouse.click(box.x + box.width * 0.32, box.y + box.height * 0.60)
-    const pointMode = (i) => win.locator('[data-waypoint-mode="' + i + '"]')
-    await pointMode(0).selectOption({ label: '水上（手绘）' })
-    assert.equal(await globalMode.inputValue(), 'cycle-main')
-    assert.equal(await pointMode(0).locator('option', { hasText: /^手绘$/ }).count(), 1)
-    await win.mouse.click(box.x + box.width * 0.50, box.y + box.height * 0.62)
-    await pointMode(1).waitFor()
-    assert.equal(await pointMode(0).inputValue(), 'ferry')
-    await win.getByTestId('ferry-status-0').waitFor()
-    assert.equal(await win.getByTestId('ferry-status-0').innerText(), '手绘水上 · 渡线待核')
-    await win.getByRole('button', { name: 'GPX', exact: true }).click()
-    await win.getByText('手绘水上段缺少实际渡线，请改用骑行算路或用 GeoJSON 保存草稿').waitFor()
-    assert.equal(await pointMode(1).inputValue(), '')
-    await win.mouse.click(box.x + box.width * 0.68, box.y + box.height * 0.43)
-    await pointMode(2).waitFor()
-    assert.equal(await pointMode(1).inputValue(), 'cycle-main')
-    await pointMode(1).selectOption('cycle-frontage')
-    assert.equal(await globalMode.inputValue(), 'cycle-main')
-    await win.getByTitle('撤销 (Ctrl+Z)').click()
-    assert.equal(await pointMode(1).inputValue(), 'cycle-main')
-    await win.getByTitle('重做 (Ctrl+Y)').click()
-    assert.equal(await pointMode(1).inputValue(), 'cycle-frontage')
-    assert.equal(await pointMode(1).locator('option:checked').innerText(), '骑行 · 辅路优先')
-    await win.mouse.click(box.x + box.width * 0.73, box.y + box.height * 0.70)
-    await pointMode(3).waitFor()
-    await win.waitForFunction(async () => (await window.__roadplanMap.getSource('planner-route').getData()).features.length === 3)
+    const strategyGroup = win.getByRole('group', { name: '骑行路线策略' })
+    const strategy = (mode) => strategyGroup.locator('[data-cycling-strategy="' + mode + '"]')
+    const scope = (value) => win.locator('[data-strategy-scope="' + value + '"]')
+    const legSelector = (index) => win.getByRole('combobox', { name: '第 ' + (index + 1) + ' 段骑行策略', exact: true })
+    const legLabels = win.locator('[data-leg-mode]')
     const allLegLines = () => win.evaluate(async () => (await window.__roadplanMap.getSource('planner-route').getData()).features)
+    const colors = { 'cycle-main': '#F97316', 'cycle-low-climb': '#10B981', 'cycle-shortest': '#2563EB' }
+    const waitForLegModes = async (expected) => {
+      const started = Date.now()
+      for (;;) {
+        const lines = await allLegLines()
+        const rows = await legLabels.evaluateAll((elements) => elements.map((el) => el.dataset.legMode))
+        const busy = await win.locator('[data-testid^="retry-leg-"][aria-busy="true"]').count()
+        if (!busy && expected.length === rows.length && lines.length === expected.length && expected.every((mode, i) =>
+          rows[i] === mode && lines.some((f) => f.properties.legIndex === i && f.properties.mode === mode &&
+            f.properties.color === (mode === 'freehand' ? '#EC4899' : colors[mode])))) return
+        assert(Date.now() - started < 12000, 'Route modes did not settle: ' + JSON.stringify({ expected, rows, busy, drawn: lines.map((f) => f.properties) }))
+        await win.waitForTimeout(35)
+      }
+    }
+    const waitForMode = (mode, count) => waitForLegModes(Array(count).fill(mode))
+    assert.deepEqual(await strategyGroup.getByRole('button').allTextContents(), ['大路优先', '最小爬坡', '最近距离'])
+    assert.equal(await scope('all').getAttribute('aria-pressed'), 'true')
+    assert.equal(await scope('next').getAttribute('aria-pressed'), 'false')
+    assert.equal(await strategyGroup.locator('button svg').count(), 3)
+    assert.equal(new Set(await strategyGroup.locator('button').evaluateAll((els) => els.map((el) => getComputedStyle(el).color))).size, 3)
+    assert.equal(await strategy('cycle-main').getAttribute('aria-pressed'), 'true')
+    assert.equal(await win.locator('[data-climb-pref], [data-waypoint-mode]').count(), 0)
+    await win.getByText('双击地图设起点，单击添加途经点').waitFor()
+    const firstX = box.x + box.width * .32, firstY = box.y + box.height * .6
+    const startingZoom = await win.evaluate(() => window.__roadplanMap.getZoom())
+    await win.mouse.click(firstX, firstY)
+    await win.waitForTimeout(350)
+    assert.equal(await win.locator('[data-waypoint-index]').count(), 0, 'Clicking an empty map must not start a route')
+    await win.mouse.dblclick(firstX, firstY)
+    await win.locator('[data-waypoint-index="0"]').waitFor()
+    assert.equal(await win.locator('[data-waypoint-index]').count(), 1)
+    assert.equal(await win.evaluate(() => window.__roadplanMap.getZoom()), startingZoom)
+    for (const [fx, fy] of [[.50, .62], [.68, .43]]) {
+      await win.mouse.click(box.x + box.width * fx, box.y + box.height * fy)
+    }
+    await waitForMode('cycle-main', 2)
+    const firstTwo = await allLegLines(), beforeNext = graphRequests
+    await scope('next').click()
+    await strategy('cycle-shortest').click()
+    assert.equal(await strategy('cycle-shortest').getAttribute('aria-pressed'), 'true')
+    assert.equal(await win.locator('[data-testid^="retry-leg-"][aria-busy="true"]').count(), 0)
+    assert.deepEqual(await allLegLines(), firstTwo)
+    assert.equal(graphRequests, beforeNext, 'Changing the next segment must leave completed segments alone')
+    await win.mouse.click(box.x + box.width * .73, box.y + box.height * .70)
+    await waitForLegModes(['cycle-main', 'cycle-main', 'cycle-shortest'])
+    assert.deepEqual((await allLegLines()).slice(0, 2), firstTwo)
+    await scope('all').click()
+    assert.equal(await strategyGroup.locator('[aria-pressed="true"]').count(), 0, 'Mixed routes must not claim that all legs share one strategy')
+    const mixed = await allLegLines()
+    assert.deepEqual(await legSelector(1).locator('option:enabled').evaluateAll((els) => els.map((el) => el.value)), Object.keys(colors))
+    graphUnavailable = true
+    try {
+      await legSelector(1).selectOption('cycle-low-climb')
+      const pending = win.getByTestId('leg-strategy-status-1')
+      await pending.waitFor({ timeout: 20000 })
+      assert.equal(await pending.innerText(), '待重算')
+      assert((await pending.getAttribute('title')).length > 0)
+      assert.equal(await legSelector(1).inputValue(), 'cycle-low-climb')
+      assert.equal(await legSelector(1).getAttribute('data-leg-mode'), 'cycle-main')
+      assert.deepEqual(await allLegLines(), mixed, 'A failed strategy change must retain the old road and its actual color')
+    } finally { graphUnavailable = false }
+    await win.getByTestId('retry-leg-1').click()
+    await waitForLegModes(['cycle-main', 'cycle-low-climb', 'cycle-shortest'])
+    assert.equal(await win.getByTestId('leg-strategy-status-1').count(), 0)
+    const repainted = await allLegLines()
+    assert.deepEqual([repainted[0], repainted[2]], [mixed[0], mixed[2]])
+    await strategy('cycle-main').click()
+    await waitForMode('cycle-main', 3)
+    await scope('next').click()
+    assert.equal(await strategy('cycle-shortest').getAttribute('aria-pressed'), 'true', 'Changing all existing legs overwrote the choice for the next leg')
+    await scope('all').click()
+    assert.equal(await strategy('cycle-main').getAttribute('aria-pressed'), 'true')
+    const mainLines = await allLegLines()
+    routeGate = new Promise((resolve) => { releaseRouteGate = resolve })
+    await strategy('cycle-low-climb').click()
+    await win.locator('[data-testid^="retry-leg-"][aria-busy="true"]').first().waitFor()
+    assert.deepEqual((await allLegLines()).map((f) => f.geometry), mainLines.map((f) => f.geometry),
+      'The currently drawn route survives until the new strategy finishes')
+    releaseRouteGate()
+    routeGate = undefined
+    await waitForMode('cycle-low-climb', 3)
+    await strategy('cycle-shortest').click()
+    await waitForMode('cycle-shortest', 3)
+    await win.getByTitle('撤销 (Ctrl+Z)').click()
+    await waitForMode('cycle-low-climb', 3)
+    await win.getByTitle('重做 (Ctrl+Y)').click()
+    await waitForMode('cycle-shortest', 3)
+    await win.waitForFunction(async () => (await window.__roadplanMap.getSource('planner-route').getData()).features.length === 3)
     const originalLines = await allLegLines()
     assert.deepEqual(originalLines.map(({ properties }) => properties.legIndex), [0, 1, 2])
     const originalTotal = await win.getByTestId('plan-distance').innerText()
     const retry = win.getByTestId('retry-leg-1')
     assert.equal(await retry.getAttribute('title'), '重算本段')
-    assert.equal(await pointMode(2).locator('option:checked').innerText(), '骑行 · 顺畅主路')
+    assert.equal(await legSelector(2).inputValue(), 'cycle-shortest')
     routeGate = new Promise((resolve) => { releaseRouteGate = resolve })
     await retry.click()
     await win.locator('[data-testid="retry-leg-1"][aria-busy="true"]:disabled').waitFor()
@@ -395,9 +498,67 @@ async function main() {
     await win.locator('[data-testid="retry-leg-1"][aria-busy="false"]:enabled').waitFor()
     const replacementLines = await allLegLines()
     assert.deepEqual([replacementLines[0], replacementLines[2]], [originalLines[0], originalLines[2]])
-    assert.equal(await pointMode(1).inputValue(), 'cycle-frontage')
+    assert.equal(await legSelector(1).inputValue(), 'cycle-shortest')
     await win.getByTitle('清空路线').click()
-    await pointMode(0).waitFor({ state: 'detached' })
+    await legLabels.first().waitFor({ state: 'detached' })
+    await strategy('cycle-main').click()
+    console.log('E2E: all/next/single-leg scope, three route colors, transient failure, retry and undo passed')
+
+    // Nearby clicks can be far apart on the road graph. Keep the two editable points
+    // but do not publish the unreasonably long detour as a completed cycling leg.
+    overLimitDetour = true
+    try {
+      await win.mouse.dblclick(box.x + box.width * .29, box.y + box.height * .61)
+      await win.locator('[data-waypoint-index="0"]').waitFor()
+      await win.mouse.click(box.x + box.width * .59, box.y + box.height * .57)
+      const overLimit = win.getByTestId('leg-limit-0')
+      await overLimit.waitFor()
+      assert((await overLimit.innerText()).includes('单段超过 250 km'))
+      assert.equal(await win.locator('[data-waypoint-index]').count(), 2)
+      assert.equal((await allLegLines()).length, 0)
+      assert.equal(await win.getByTestId('plan-distance').innerText(), '—')
+      await overLimit.getByRole('button', { name: '就近添加途经点' }).click()
+      await win.getByText(/在地图选点，插入第/).waitFor()
+    } finally { overLimitDetour = false }
+    await win.mouse.click(box.x + box.width * .45, box.y + box.height * .64)
+    await waitForMode('cycle-main', 2)
+    assert.equal(await win.locator('[data-waypoint-index]').count(), 3)
+    assert.equal(await win.locator('[data-testid^="leg-limit-"]').count(), 0)
+    await win.getByTitle('清空路线').click()
+    await legLabels.first().waitFor({ state: 'detached' })
+
+    // Existing hand-drawn water plans still use the ordinary navigation export guard.
+    const previousWaterPlan = {
+      id: 'saved-water', name: '手绘水上', cuePoints: [], totalDistanceM: 854, totalAscentM: 0, totalDescentM: 0,
+      waypoints: [{ id: 'a', lon: 116.39, lat: 39.9 }, { id: 'b', lon: 116.40, lat: 39.9 }],
+      legs: [{ id: 'ab', fromIndex: 0, toIndex: 1, mode: 'ferry', coordinates: [[116.39, 39.9], [116.4, 39.9]],
+        distanceM: 854, ascentM: 0, descentM: 0 }]
+    }
+    await assert.rejects(win.evaluate((plan) => window.roadplan.exportRoute(plan, 'gpx'), previousWaterPlan),
+      /手绘水上段缺少实际渡线/)
+    await win.getByRole('button', { name: /地图手绘无路网折线/ }).click()
+    await win.getByRole('button', { name: /正在手绘折线/ }).waitFor()
+    await win.mouse.click(box.x + box.width * .38, box.y + box.height * .56)
+    await win.mouse.click(box.x + box.width * .48, box.y + box.height * .46)
+    await win.mouse.dblclick(box.x + box.width * .60, box.y + box.height * .57)
+    await win.locator('[data-leg-mode="freehand"]').waitFor()
+    assert.equal(await legSelector(0).count(), 0)
+    await waitForLegModes(['freehand'])
+    const handDrawnGeometry = (await allLegLines()).map((f) => f.geometry)
+    assert(await strategy('cycle-low-climb').isDisabled())
+    await scope('next').click()
+    await strategy('cycle-low-climb').click()
+    assert.equal(await legLabels.first().getAttribute('data-leg-mode'), 'freehand')
+    assert.deepEqual((await allLegLines()).map((f) => f.geometry), handDrawnGeometry)
+    await win.mouse.click(box.x + box.width * .74, box.y + box.height * .68)
+    await waitForLegModes(['freehand', 'cycle-low-climb'])
+    await scope('all').click()
+    await strategy('cycle-main').click()
+    await waitForLegModes(['freehand', 'cycle-main'])
+    assert.deepEqual((await allLegLines()).filter((f) => f.properties.legIndex === 0).map((f) => f.geometry), handDrawnGeometry)
+    await win.getByTitle('清空路线').click()
+    await legLabels.first().waitFor({ state: 'detached' })
+    await strategy('cycle-main').click()
 
     // 1. Rapidly click 5 distinct coordinates on map canvas without waiting between clicks (fast-click test)
     const offsets = [
@@ -407,21 +568,18 @@ async function main() {
       [0.6, 0.55],
       [0.72, 0.45]
     ]
-    for (const [fx, fy] of offsets) {
-      await win.mouse.click(box.x + box.width * fx, box.y + box.height * fy)
+    for (const [i, [fx, fy]] of offsets.entries()) {
+      const x = box.x + box.width * fx, y = box.y + box.height * fy
+      if (i === 0) await win.mouse.dblclick(x, y)
+      else await win.mouse.click(x, y)
       await win.waitForTimeout(40)
     }
 
     await win.waitForSelector('text=途经点 (5)', { timeout: 8000 })
     await traceWaypoints('five-clicks')
     await win.locator('text=算路中...').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {})
-    // Four current departures and one selector for the next leg.
-    await win.waitForFunction(
-      () => document.querySelectorAll('[data-waypoint-mode]').length === 5 &&
-        document.querySelector('[data-waypoint-mode="4"]').value === '',
-      null,
-      { timeout: 8000 }
-    )
+    await waitForMode('cycle-main', 4)
+    assert.equal(await win.locator('[data-waypoint-mode]').count(), 0)
 
     // 2. Left-clicking directly on a waypoint marker MUST NOT spawn a phantom 6th waypoint
     const wp1 = win.locator('[data-waypoint-index="1"]').first()
@@ -449,7 +607,7 @@ async function main() {
     assert.strictEqual(await win.locator('text=途经点 (5)').count(), 1, '12x waypoint drags spawned/dropped waypoints')
     await traceWaypoints('after-drags')
 
-    // 3b. Right-click route line -> insert mid-route waypoint + interactive segment reshape (Esc cancel + click drop stress)
+    // Right-click inserts an explicit stop. Dragging a road changes its geometry without adding a stop.
     const findRouteMidpointScreen = async () => {
       await win.locator('text=算路中...').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {})
       await win.waitForTimeout(180)
@@ -490,14 +648,15 @@ async function main() {
             ],
             { layers: ['planner-route-line'] }
           )
-          if (hitCheck.length === 0) continue
+          const indices = new Set(hitCheck.map((hit) => hit.properties.legIndex))
+          if (indices.size !== 1) continue
           const minD = markerCenters.reduce(
             (min, mc) => Math.min(min, Math.hypot(vx - mc.x, vy - mc.y)),
             Infinity
           )
           if (minD > 28 && minD > bestDist) {
             bestDist = minD
-            best = { x: vx, y: vy }
+            best = { x: vx, y: vy, legIndex: hitCheck[0].properties.legIndex }
           }
         }
         return best
@@ -509,46 +668,67 @@ async function main() {
     await win.mouse.click(midPt1.x, midPt1.y, { button: 'right' })
     const routeMenu = win.locator('[data-testid="route-context-menu"]')
     await routeMenu.waitFor({ state: 'visible', timeout: 5000 })
+    assert.equal(await routeMenu.locator('[data-action="reshape-leg"]').count(), 0)
     await routeMenu.locator('[data-action="insert-waypoint"]').click()
     await win.waitForSelector('text=途经点 (6)', { timeout: 5000 })
     await traceWaypoints('insert-six')
 
-    // Test interactive segment reshape + Esc cancellation -> count reverts from 7 back to 6
-    const midPt2 = await findRouteMidpointScreen()
-    assert(midPt2, 'Expected rendered route midpoint for reshape Esc test')
-    await win.mouse.click(midPt2.x, midPt2.y, { button: 'right' })
-    await routeMenu.waitFor({ state: 'visible', timeout: 5000 })
-    await routeMenu.locator('[data-action="reshape-leg"]').click()
-    await win.locator('[data-testid="reshape-banner"]').waitFor({ state: 'visible', timeout: 5000 })
-    await win.mouse.move(midPt2.x + 60, midPt2.y - 40, { steps: 6 })
-    await win.keyboard.press('Escape')
-    await win.waitForSelector('text=途经点 (6)', { timeout: 5000 })
-
-    // Repeat 4 consecutive right-click segment reshape & drop cycles under rapid cursor movement
-    for (let r = 0; r < 4; r++) {
-      const mPt = await findRouteMidpointScreen()
-      assert(mPt, `Expected rendered route midpoint on reshape cycle ${r}`)
-      await win.mouse.click(mPt.x, mPt.y, { button: 'right' })
-      await routeMenu.waitFor({ state: 'visible', timeout: 5000 })
-      await routeMenu.locator('[data-action="reshape-leg"]').click()
-      await win.locator('[data-testid="reshape-banner"]').waitFor({ state: 'visible', timeout: 5000 })
-      const ddx = (r % 2 === 0 ? 1 : -1) * (35 + r * 12)
-      const ddy = (r % 2 === 0 ? -1 : 1) * (25 + r * 8)
-      await win.mouse.move(mPt.x + ddx * 0.5, mPt.y + ddy * 0.5, { steps: 3 })
-      await win.mouse.move(mPt.x + ddx, mPt.y + ddy, { steps: 4 })
-      await win.mouse.click(mPt.x + ddx, mPt.y + ddy)
-      await win.waitForSelector(`text=途经点 (${7 + r})`, { timeout: 5000 })
-      if (r === 0) await traceWaypoints('reshape-seven')
-    }
-    // Undo the reshape drop/insert snapshots cleanly back to 5 waypoints
-    for (let u = 0; u < 12; u++) {
-      if ((await win.locator('text=途经点 (5)').count()) > 0) break
+    const explicitStops = () => win.locator('[title="点击定位到该途经点"] .tabular-nums').allTextContents()
+    const unchangedStops = await explicitStops()
+    for (const finish of ['cancel', 'release']) {
+      const hit = await findRouteMidpointScreen()
+      assert(hit, 'Expected an isolated point on a visible road to drag')
+      const before = await allLegLines()
+      routeGate = new Promise((resolve) => { releaseRouteGate = resolve })
+      await win.mouse.move(hit.x, hit.y)
+      await win.mouse.down()
+      await win.mouse.move(hit.x + 25, hit.y - 18, { steps: 4 })
+      await win.mouse.move(hit.x + 48, hit.y - 36, { steps: 4 })
+      await win.locator('[data-testid="route-map"][data-bending="true"]').waitFor()
+      await win.waitForFunction(async () => {
+        const preview = await window.__roadplanMap.getSource('planner-preview').getData()
+        return preview.features.some((f) => f.properties.provisional === true && f.geometry.coordinates.length === 3)
+      })
+      assert.deepEqual(await allLegLines(), before, 'Dragging must not modify the original route while the road preview loads')
+      assert.deepEqual(await explicitStops(), unchangedStops)
+      releaseRouteGate()
+      routeGate = undefined
+      await win.waitForFunction(async () => {
+        const preview = await window.__roadplanMap.getSource('planner-preview').getData()
+        return preview.features.length === 2 && preview.features.every((f) =>
+          f.properties.provisional === false && f.geometry.coordinates.length > 2)
+      })
+      assert.deepEqual(await allLegLines(), before, 'The calculated road preview is still separate from the committed geometry')
+      if (finish === 'cancel') await win.keyboard.press('Escape')
+      await win.mouse.up()
+      await win.locator('[data-testid="route-map"][data-bending="true"]').waitFor({ state: 'detached' })
+      await win.waitForFunction(async () => (await window.__roadplanMap.getSource('planner-preview').getData()).features.length === 0)
+      assert.deepEqual(await explicitStops(), unchangedStops)
+      if (finish === 'cancel') {
+        assert.deepEqual(await allLegLines(), before, 'Escape must restore the road visible before the drag')
+        continue
+      }
+      const currentLeg = before.filter((f) => f.properties.legIndex === hit.legIndex).map((f) => f.geometry.coordinates)
+      await win.waitForFunction(async ({ index, previous }) => {
+        const data = await window.__roadplanMap.getSource('planner-route').getData()
+        const now = data.features.filter((f) => f.properties.legIndex === index).map((f) => f.geometry.coordinates)
+        return now.length > 0 && JSON.stringify(now) !== JSON.stringify(previous) &&
+          document.querySelector('[data-testid="retry-leg-' + index + '"]')?.getAttribute('aria-busy') === 'false'
+      }, { index: hit.legIndex, previous: currentLeg })
+      const adjacent = (features) => features.filter((f) => f.properties.legIndex !== hit.legIndex)
+      assert.deepEqual(adjacent(await allLegLines()), adjacent(before), 'Dropping a bend must only update the dragged leg')
       await win.getByTitle('撤销 (Ctrl+Z)').click()
-      await win.waitForTimeout(50)
+      await win.waitForFunction(async (previous) => {
+        const data = await window.__roadplanMap.getSource('planner-route').getData()
+        return JSON.stringify(data.features) === JSON.stringify(previous)
+      }, before)
+      assert.deepEqual(await explicitStops(), unchangedStops)
     }
+    await win.getByTitle('撤销 (Ctrl+Z)').click() // Undo the explicit insertion.
     await win.waitForSelector('text=途经点 (5)', { timeout: 5000 })
+    console.log('E2E: dragging, two preview states, cancellation, commit and undo passed')
 
-    // 3c. Right-click dynamic Nogo blacklist loop & Climb preference tiers
+    // Right-click avoidance and switching the strategy on all current cycling legs.
     await win.locator('text=算路中...').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {})
     const midPtNogo = await findRouteMidpointScreen()
     assert(midPtNogo, 'Expected rendered route midpoint for add-nogo test')
@@ -561,12 +741,10 @@ async function main() {
     await win.waitForTimeout(200)
     assert.strictEqual(await win.locator('[data-nogo-id]').count(), 0, 'Expected nogo markers cleared')
 
-    await win.locator('[data-climb-pref="flat"]').click()
-    await win.waitForTimeout(120)
-    await win.locator('[data-climb-pref="climber"]').click()
-    await win.waitForTimeout(120)
-    await win.locator('[data-climb-pref="balanced"]').click()
-    await win.locator('text=算路中...').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {})
+    await strategy('cycle-low-climb').click()
+    await waitForMode('cycle-low-climb', 4)
+    await strategy('cycle-main').click()
+    await waitForMode('cycle-main', 4)
 
     // 4. Right-click waypoint 1 -> inspect cue options (no 危险/左转/右转/直行), save empty remark -> verify clean single badge
     await wp1.click({ button: 'right' })
@@ -607,14 +785,10 @@ async function main() {
 
     // 6b. An unresolved bridge stays a draft, while ordinary elevation warnings can be dismissed.
     bridgeNeedsReview = true
-    const changeFirstLegMode = async () => {
-      const defaultMode = win.getByRole('combobox', { name: '新路段策略' })
-      const originalDefault = await defaultMode.inputValue()
-      const legMode = win.getByRole('combobox', { name: '第 1 个点的出发策略' })
-      await legMode.selectOption((await legMode.inputValue()) === 'cycle-main' ? 'cycle-frontage' : 'cycle-main')
-      assert.equal(await defaultMode.inputValue(), originalDefault)
-    }
-    await changeFirstLegMode()
+    await win.getByTitle('清空路线').click()
+    await win.mouse.dblclick(box.x + box.width * .37, box.y + box.height * .47)
+    await win.locator('[data-waypoint-index="0"]').waitFor()
+    await win.mouse.click(box.x + box.width * .61, box.y + box.height * .62)
     await win.getByText('桥隧通行受限', { exact: true }).waitFor({ timeout: 8000 })
     assert(await toDraft.isDisabled(), 'A failed cycling leg has no footprint to convert')
     assert.strictEqual(
@@ -687,13 +861,14 @@ async function main() {
     await win.locator('[data-testid="elevation-steep-toggle"]').first().waitFor({ state: 'visible', timeout: 5000 })
 
     // The fixture has one ambiguous carriageway and two connected alternative corridors.
+    console.log('E2E: stop editing, blocked bridge and elevation passed')
     await app.evaluate(({ shell }) => {
       globalThis.reviewTestOpenedUrls = []
       shell.openExternal = async (url) => { globalThis.reviewTestOpenedUrls.push(url) }
       process.env.AMAP_WEB_SERVICE_KEY = 'fixture-local-only'
     })
     await win.getByTitle('清空路线').click()
-    await win.getByRole('combobox', { name: '新路段策略' }).selectOption('cycle-main')
+    await strategy('cycle-main').click()
     reviewBridge = true
     routeGate = new Promise((resolve) => { releaseRouteGate = resolve })
     for (const [index, point] of reviewStops.entries()) {
@@ -703,7 +878,8 @@ async function main() {
         const p = m.project(point), rect = m.getCanvas().getBoundingClientRect()
         return { x: rect.x + p.x, y: rect.y + p.y }
       }, point)
-      await win.mouse.click(pixel.x, pixel.y)
+      if (index === 0) await win.mouse.dblclick(pixel.x, pixel.y)
+      else await win.mouse.click(pixel.x, pixel.y)
       await win.locator('[data-waypoint-index="' + index + '"]').waitFor()
     }
     await win.getByText('算路中…', { exact: true }).first().waitFor()
@@ -721,9 +897,9 @@ async function main() {
     const reviewCard = win.getByTestId('route-review').first()
     await reviewCard.waitFor({ timeout: 20000 })
     const badges = win.getByTestId('route-choice-badge')
-    await badges.nth(1).waitFor()
+    await badges.first().waitFor()
     const count = await badges.count()
-    assert.equal(count, 2, 'Equivalent corridors should share a badge, and the original should have none')
+    assert.equal(count, 1, 'Keep the most useful alternative and leave the original unnumbered')
     const detailedCamera = await win.evaluate(() => {
       const m = window.__roadplanMap
       return { zoom: m.getZoom(), center: m.getCenter().toArray() }
@@ -754,7 +930,7 @@ async function main() {
     await win.waitForFunction((zoom) => !window.__roadplanMap.isMoving() && window.__roadplanMap.getZoom() > zoom, detailedCamera.zoom)
     await win.getByRole('button', { name: '恢复原路线' }).click()
     await win.evaluate((camera) => window.__roadplanMap.jumpTo(camera), detailedCamera)
-    await badges.nth(1).waitFor()
+    await badges.first().waitFor()
     assert.equal(candidates.length, count)
     assert.equal(new Set(candidates.map((f) => f.properties.color)).size, 1, 'All inactive choices share a strategy tint')
     for (const feature of candidates) {
@@ -795,7 +971,7 @@ async function main() {
     assert.equal(await distance.innerText(), chosenDistance)
     assert.equal(await visibilityToggle.innerText(), '显示备选')
     await visibilityToggle.click()
-    await badges.nth(1).waitFor()
+    await badges.first().waitFor()
     assert.equal(await badges.first().getAttribute('aria-pressed'), 'true')
     assert.equal((await source('planner-route-review')).length, count)
     await win.mouse.move(box.x + 8, box.y + box.height - 8)
@@ -881,7 +1057,7 @@ async function main() {
     }
     assert(hiddenSelection, 'A visible branch in a crowded view must remain selectable when its number cannot fit')
     await frame(detailedCamera)
-    await badges.nth(1).waitFor()
+    await badges.first().waitFor()
     assert.equal(await win.locator('[data-choice-id="' + hiddenSelection + '"][aria-pressed="true"]').count(), 1,
       'Returning to a detailed zoom should restore the selected badge')
     await checkBadgeFootprints(win)
@@ -906,18 +1082,18 @@ async function main() {
     await reviewCard.waitFor({ state: 'detached' })
     await win.getByTitle('撤销 (Ctrl+Z)').click()
     await reviewCard.waitFor({ state: 'visible' })
-    await changeFirstLegMode()
-    await win.waitForFunction((previousTint) => {
+    await strategy('cycle-low-climb').click()
+    await win.waitForFunction(({ previousTint, count }) => {
       const features = window.__roadplanMap.queryRenderedFeatures({ layers: ['planner-route-review-line'] })
-      return new Set(features.map((f) => f.properties.choiceId)).size === 2 && features.every((f) => f.properties.color !== previousTint) &&
+      return new Set(features.map((f) => f.properties.choiceId)).size === count && features.every((f) => f.properties.color !== previousTint) &&
         new Set(features.map((f) => f.properties.color)).size === 1
-    }, candidates[0].properties.color)
+    }, { previousTint: candidates[0].properties.color, count })
     await win.waitForFunction((expected) =>
       document.querySelector('[data-testid="plan-distance"]')?.textContent === expected, baselineDistance)
     assert.equal(await win.locator('[data-testid="route-choice-badge"][aria-pressed="true"]').count(), 0,
       'Recomputing a strategy starts with its original route')
     reviewBridge = false
-    await changeFirstLegMode()
+    await strategy('cycle-main').click()
     await reviewCard.waitFor({ state: 'detached', timeout: 8000 })
     for (const [policy, text] of [['yes', '轮渡 · 可携车'], ['unknown', '轮渡 · 携车待核']]) {
       mainFerry = policy
@@ -981,6 +1157,8 @@ async function main() {
     await win.keyboard.press('Control+y')
     await win.waitForSelector('text=途经点 (3)', { timeout: 5000 })
     await win.getByTestId('route-quality-bar').getByText('待算 1 段').waitFor({ timeout: 5000 })
+    await win.getByTestId('leg-progress-1').waitFor({ timeout: 5000 })
+    assert.equal(await win.getByTestId('leg-progress-0').count(), 0, 'Completed neighbours do not show an active calculation')
     await win.getByText('已算里程', { exact: true }).waitFor()
     assert.equal(await distance.innerText(), finishedDistance, 'A pending leg cannot add a straight-line distance')
     assert.equal(await win.getByTestId('plan-ascent').innerText(), finishedAscent)
@@ -1000,6 +1178,7 @@ async function main() {
     releaseRouteGate()
     routeGate = undefined
     await win.getByTestId('route-quality-bar').getByText('待算 1 段').waitFor({ state: 'hidden', timeout: 5000 })
+    await win.getByTestId('leg-progress-1').waitFor({ state: 'detached', timeout: 5000 })
 
     // 9. Open Privacy & BRouter modals from the Footprint workspace.
     await win.locator('button:has-text("历史足迹台账")').click()
@@ -1009,12 +1188,19 @@ async function main() {
     await win.locator('div.fixed button:has(svg.lucide-x)').first().click()
 
     await win.locator('button:has-text("离线算路")').click()
-    await win.waitForSelector('text=本地 BRouter 离线算路引擎', { timeout: 5000 })
+    await win.getByText('BRouter 算路服务', { exact: true }).waitFor({ timeout: 5000 })
+    const backupInput = win.getByLabel('备用 BRouter 地址', { exact: true })
+    await backupInput.waitFor()
+    assert(await backupInput.isEditable())
+    const publicStatus = win.getByTestId('brouter-public-status')
+    await publicStatus.waitFor()
+    assert.match(await publicStatus.innerText(), /^公共 BRouter · .+/)
 
     await assertIsolated()
     assert.strictEqual(runtimeErrors.length, 0, `Runtime errors observed:\n${runtimeErrors.join('\n')}`)
     console.log('E2E PASS: hidden window, planner edits, road and ferry choices, export guards, six basemaps and workspace dialogs. No runtime errors.')
   } catch (error) {
+    console.error('E2E assertion failed before teardown:', error)
     if (runtimeErrors.length) console.error(runtimeErrors.join('\n'))
     throw error
   } finally {
@@ -1030,6 +1216,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('❌ E2E FAILED:', err)
+  console.error('E2E failed:', err.message)
   process.exit(1)
 })

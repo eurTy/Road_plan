@@ -1,4 +1,5 @@
 import { completedRouteParts, computeDistanceAlongRouteMeters, computeElevationStats, fastHaversineMeters } from './geo'
+import { isCyclingMode } from './route-choices'
 import { ferryStatus, FERRY_LABELS } from './route-ferry'
 import type { Coord, ElevationSample, RouteLeg, RoadRole, SegmentKind } from './types'
 
@@ -131,6 +132,27 @@ export function projectOnCompletedRoute(legs: RouteLeg[], lon: number, lat: numb
     }
   }
   return best
+}
+
+/** Read the adjacent road anchors and locate a new bend among the existing hidden via points. */
+export function prepareLegBend(leg: RouteLeg, picked: [number, number]):
+  { viaIndex: number; replace: boolean; from: [number, number]; to: [number, number] } | undefined {
+  if (!isCyclingMode(leg.mode) || leg.isPending || leg.isDirectFallback || leg.coordinates.length < 2) return
+  const hit = computeDistanceAlongRouteMeters([leg], ...picked)
+  if (!hit.segmentEndIndex || leg.parts?.some((part) =>
+    (part.ferry || part.source === 'direct') && part.startIndex < hit.segmentEndIndex && part.endIndex >= hit.segmentEndIndex)) return
+
+  const controls = (leg.viaCoords ?? []).map((point) => computeDistanceAlongRouteMeters([leg], ...point))
+  const touchRadiusM = 15
+  const next = controls.findIndex(({ distanceM }) => distanceM >= hit.distanceM - touchRadiusM)
+  const viaIndex = next < 0 ? controls.length : next
+  const replace = next >= 0 && Math.abs(controls[next].distanceM - hit.distanceM) <= touchRadiusM
+  const previous = controls[viaIndex - 1]
+  const following = controls[viaIndex + Number(replace)]
+  const [startLon, startLat] = leg.coordinates[0]
+  const [endLon, endLat] = leg.coordinates[leg.coordinates.length - 1]
+  return { viaIndex, replace, from: previous ? [previous.snappedLon, previous.snappedLat] : [startLon, startLat],
+    to: following ? [following.snappedLon, following.snappedLat] : [endLon, endLat] }
 }
 
 /** Convert the audit's original distance axis to the axis of calculated roads.

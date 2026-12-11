@@ -1,11 +1,14 @@
+import { setTimeout as requestDelay } from 'node:timers/promises'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { wgs84ToGcj02Coord } from '../shared/coords'
 import { computeGeodesicLengthMeters } from '../shared/geo'
 import type { Coord, RouteReviewOption } from '../shared/types'
 import { sameDirectedCrossing, usesRestrictedCarriageway, verifyAmapCycling } from '../main/routing/amap-cycling-review'
 import { amapCyclingReviewUrl, isMainlandPoint, structureReviewWindow, type ReviewWindow } from '../main/routing/local-route-review'
-import { auditStructureAccess, carriagewayReviewCrossings, type StructureAuditRow } from '../main/routing/structure-access'
+import { auditStructureAccess, carriagewayReviewCrossings, parseTags, taggedAccess, type StructureAuditRow } from '../main/routing/structure-access'
 import * as network from '../main/routing/net-fetch'
+
+vi.mock('node:timers/promises', () => ({ setTimeout: vi.fn(async () => undefined) }))
 
 const crossing: Coord[] = [[116.41, 39.94], [116.416, 39.942], [116.422, 39.94]]
 const route: Coord[] = [[116.405, 39.939], ...crossing, [116.428, 39.939]]
@@ -21,6 +24,31 @@ const run = (options: RouteReviewOption[] = []) =>
 afterEach(() => { vi.restoreAllMocks() })
 
 describe('ordinary bicycle route evidence', () => {
+  it.each([
+    ['highway=primary bridge=yes', undefined],
+    ['highway=secondary tunnel=yes', undefined],
+    ['highway=footway bridge=yes layer=1', undefined],
+    ['highway=footway footway=sidewalk bridge=yes', 'unverified'],
+    ['highway=footway footway=sidewalk bicycle=designated', undefined],
+    ['highway=footway foot=only bridge=yes', 'prohibited'],
+    ['highway=steps tunnel=yes bicycle=yes', 'prohibited'],
+    ['highway=primary motorroad=true bridge=yes', 'prohibited'],
+    ['highway=secondary tunnel=yes bicycle:forward=no', 'prohibited'],
+    ['highway=primary bridge=yes bicycle:conditional=no @ (Mo-Fr)', 'unverified']
+  ] as const)('applies bicycle access evidence to %s', (tags, access) => {
+    expect(taggedAccess(parseTags(tags))).toBe(access)
+  })
+
+  it('uses continuous same-direction overlap when checking a previously selected road', () => {
+    const selected: Coord[] = [[116.4, 39.94], [116.47, 39.94]]
+    const joinsMidway: Coord[] = [[116.41, 39.941], [116.42, 39.94], [116.45, 39.94]]
+    const crossesThreeTimes: Coord[] = [[116.41, 39.94], [116.418, 39.941],
+      [116.426, 39.94], [116.434, 39.941], [116.442, 39.94]]
+    expect(usesRestrictedCarriageway(joinsMidway, selected)).toBe(true)
+    expect(usesRestrictedCarriageway([...joinsMidway].reverse(), selected)).toBe(false)
+    expect(usesRestrictedCarriageway(crossesThreeTimes, selected)).toBe(false)
+  })
+
   it('separates advisory lane evidence from access, including a split bridge and a separate path beside a tunnel', () => {
     const tags = ['highway=trunk lanes=4 oneway=yes', 'highway=trunk bridge=yes oneway=yes',
       'highway=trunk bridge=yes oneway=yes', 'highway=primary tunnel=yes cycleway:both=separate']
@@ -50,6 +78,79 @@ describe('ordinary bicycle route evidence', () => {
   it('recognizes an actual detour without inferring a prohibition', async () => {
     respond({ status: '1', count: '1', route: { paths: [path(bypass)] } })
     expect((await run()).status).toBe('detour')
+  })
+
+  it('backs off on account throttling and accepts numeric success fields on the retry', async () => {
+    vi.mocked(requestDelay).mockClear()
+    const fetch = vi.spyOn(network, 'fetchWithProxy')
+      .mockResolvedValueOnce(Response.json({ status: 0, infocode: 10021 }))
+      .mockResolvedValueOnce(Response.json({ status: 1, infocode: 10000, count: 1, route: { paths: [path(bypass)] } }))
+    expect((await run()).status).toBe('detour')
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(requestDelay).mock.lastCall?.[0]).toBeGreaterThan(1100)
+  })
+
+  it('reports continued throttling and never treats a service limit as crossing evidence', async () => {
+    const fetch = vi.spyOn(network, 'fetchWithProxy').mockImplementation(async () => new Response(null, { status: 429 }))
+    const options: RouteReviewOption[] = []
+    expect((await run(options)).status).toBe('rate-limited')
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(options).toEqual([])
+  })
+
+  it('skips a cancelled request in the shared provider queue', async () => {
+    let release!: (response: Response) => void
+    const fetch = vi.spyOn(network, 'fetchWithProxy')
+      .mockImplementationOnce(() => new Promise((resolve) => { release = resolve }))
+    const first = run()
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce())
+    const cancel = new AbortController()
+    const obsolete = verifyAmapCycling(window, 'cycle-main', [], 'test-only', cancel.signal)
+    cancel.abort()
+    expect((await obsolete).status).toBe('unavailable')
+    release(Response.json({ status: '1', route: { paths: [path(route)] } }))
+    expect((await first).status).toBe('corroborated')
+    expect(fetch).toHaveBeenCalledOnce()
+  })
+
+  it('reports daily quota and invalid JSON without retrying them', async () => {
+    const fetch = vi.spyOn(network, 'fetchWithProxy')
+      .mockResolvedValueOnce(Response.json({ status: '0', infocode: 10003 }))
+      .mockResolvedValueOnce(new Response('<html>temporarily unavailable</html>'))
+    expect(await run()).toEqual({ status: 'unavailable', detail: '高德接口日调用额度已用完' })
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(await run()).toEqual({ status: 'unavailable', detail: '高德返回数据格式有误' })
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+  it('accepts a complete same-stop comparison close to its frozen graph endpoint after a large pin snap', async () => {
+    const pin: [number,number] = [116.402, 39.939]
+    const frozen: [[number,number],[number,number]] = [[116.40490,39.939], [116.428,39.939]]
+    const request = { ...window, coordinates: [pin, route.at(-1)!] }
+    const check = async (graphEnds?: typeof frozen) => {
+      respond({ status: '1', route: { paths: [path(route)] } })
+      const paths: RouteReviewOption[] = []
+      await verifyAmapCycling(request, 'cycle-main', [], 'test-only', new AbortController().signal, paths, undefined, graphEnds)
+      return paths.length
+    }
+    expect(await check()).toBe(0)
+    expect(await check(frozen)).toBe(1)
+    expect(await check([[116.40465,39.939], frozen[1]])).toBe(0)
+  })
+
+  it('releases a cancelled lookup even if the provider never finishes sending its body', async () => {
+    const controller = new AbortController()
+    const options: RouteReviewOption[] = []
+    const response = Response.json({})
+    let finishBody!: (body: unknown) => void
+    const json = vi.spyOn(response, 'json').mockReturnValue(new Promise((resolve) => { finishBody = resolve }))
+    vi.spyOn(network, 'fetchWithProxy').mockResolvedValue(response)
+    const result = verifyAmapCycling(window, 'cycle-main', options, 'test-only', controller.signal)
+    await vi.waitFor(() => expect(json).toHaveBeenCalledOnce())
+    controller.abort()
+    expect(await result).toMatchObject({ status: 'unavailable' })
+    finishBody({ status: '1', route: { paths: [path(bypass)] } })
+    await Promise.resolve()
+    expect(options).toEqual([])
   })
 
   it('reads the v5 navigation codes and keeps the exact boarding and landing geometry', async () => {

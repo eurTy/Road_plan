@@ -3,13 +3,13 @@ import type { Coord, RouteGeometry } from '../../shared/types'
 import { parseTags, structureKind, type StructureAuditRow } from './structure-access'
 
 export type AuditedGeometry = RouteGeometry & { auditRows?: readonly (StructureAuditRow | null)[] }
+type PathEvidence = Pick<AuditedGeometry, 'coordinates' | 'auditRows' | 'parts' | 'risks'>
 type Comparison = { kind: 'same' | 'near' } | { kind: 'different'; point?: Coord }
 const same: Comparison = { kind: 'same' }
 const nearby: Comparison = { kind: 'near' }
 type RoadFacts = {
-  name?: string; ref?: string; structureName?: string; structure?: string; layer?: string
-  cycleFacility?: string; motorCarriageway?: boolean; bicycle?: string; roadAccess?: string; restriction?: string
-  ferry?: boolean
+  structure?: string; layer?: string; protectedCycleway?: boolean; motorCarriageway?: boolean
+  restriction?: string; ferry?: boolean
 }
 interface Profile {
   coords: Coord[]
@@ -20,33 +20,27 @@ interface Profile {
 // These tolerances apply locally between shared graph nodes. A long shared approach
 // never dilutes a different crossing or a turn onto another street.
 const SAME_TRACE_M = 4
-const PARALLEL_CORRIDOR_M = 18
+const MIN_BRANCH_M = 650
+export const MIN_MEANINGFUL_SAVING_M = 500
 const empty: RoadFacts = {}
-const profiles = new WeakMap<RouteGeometry, Profile>()
+const profiles = new WeakMap<PathEvidence, Profile>()
 const xyKey = (p: Coord) => p[0] + ',' + p[1]
 const gap = (a: Coord, b: Coord) => fastHaversineMeters(a[0], a[1], b[0], b[1])
-const clean = (v?: string) => v?.normalize('NFKC').trim().toLowerCase() || undefined
 
 function facts(tags: Map<string, string>): RoadFacts {
   const highway = tags.get('highway')
   const direction = tags.get('reversedirection') === 'yes' ? 'backward' : 'forward'
   const bicycle = tags.get('bicycle:' + direction) ?? tags.get('bicycle')
-  const condition = tags.get('bicycle:' + direction + ':conditional') ?? tags.get('bicycle:conditional')
-  const facilities = ['cycleway', 'cycleway:left', 'cycleway:right', 'cycleway:both']
-    .map((key) => tags.get(key)).filter((v) => v && /^(?:(?:opposite_)?(?:lane|track)|share_busway|shared_lane)$/.test(v))
-  const cycleFacility = highway === 'cycleway' || (highway === 'path' && bicycle === 'designated')
-    ? 'cycleway' : facilities.length ? [...new Set(facilities)].sort().join(';') : undefined
+  const side = direction === 'forward' ? 'right' : 'left'
+  const facility = tags.get('cycleway:' + side) ?? tags.get('cycleway:both') ?? tags.get('cycleway')
   return {
-    name: clean(tags.get('name')), ref: clean(tags.get('ref'))?.replace(/\s/g, ''),
-    structureName: clean(tags.get('bridge:name') ?? tags.get('tunnel:name')), structure: structureKind(tags),
-    layer: tags.get('layer') ?? tags.get('level'), cycleFacility, bicycle: condition ?? bicycle,
-    motorCarriageway: /^(?:trunk|primary|secondary|tertiary|residential|unclassified|service)(?:_link)?$/.test(highway ?? ''),
-    roadAccess: condition ?? bicycle ?? tags.get('vehicle:' + direction) ?? tags.get('vehicle:conditional') ??
-      tags.get('vehicle') ?? tags.get('access:' + direction) ?? tags.get('access:conditional') ?? tags.get('access')
+    structure: structureKind(tags), layer: tags.get('layer') ?? tags.get('level'),
+    protectedCycleway: highway === 'cycleway' || (highway === 'path' && bicycle === 'designated') || facility === 'track',
+    motorCarriageway: /^(?:trunk|primary|secondary|tertiary)(?:_link)?$/.test(highway ?? '')
   }
 }
 
-function geometryProfile(path: AuditedGeometry, knownEdges?: RoadFacts[]): Profile {
+function geometryProfile(path: PathEvidence, knownEdges?: RoadFacts[]): Profile {
   const previous = profiles.get(path)
   if (previous) return previous
   const coords = path.coordinates, along = [0], unique = new Map<string, number>()
@@ -66,9 +60,9 @@ function geometryProfile(path: AuditedGeometry, knownEdges?: RoadFacts[]): Profi
     }
     edges = coords.map((c) => byEnd.get(c) ?? empty)
     for (const part of path.parts ?? []) {
-      if (!part.roadRef && !part.ferry) continue
+      if (!part.ferry) continue
       for (let i = part.startIndex + 1; i <= part.endIndex && i < edges.length; i++) {
-        edges[i] = { ...edges[i], ref: edges[i].ref ?? clean(part.roadRef)?.replace(/\s/g, ''), ferry: !!part.ferry || edges[i].ferry }
+        edges[i] = { ...edges[i], ferry: true }
       }
     }
     const riskEdges = new Map<string, string>()
@@ -98,23 +92,10 @@ export function retainRoadEvidence(input: AuditedGeometry, normalized: RouteGeom
   geometryProfile(normalized, geometryProfile(input).edges)
 }
 
-const disagree = (a?: string, b?: string) => !!a && !!b && a !== b && !a.split(';').some((v) => b.split(';').includes(v))
-
-function travelDifference(a: RoadFacts, b: RoadFacts, separate: boolean): 'access' | 'street' | undefined {
-  if (a === b) return
-  if (!!a.ferry !== !!b.ferry) return 'access'
-  if (a.restriction !== b.restriction || disagree(a.structure, b.structure) || disagree(a.structureName, b.structureName) ||
-      ((a.structure || b.structure) && disagree(a.layer, b.layer))) return 'access'
-  if ((a.cycleFacility === 'cycleway' && b.motorCarriageway) || (b.cycleFacility === 'cycleway' && a.motorCarriageway)) return 'access'
-  if (disagree(a.roadAccess, b.roadAccess)) return 'access'
-  // A missing name, bridge flag or differing highway class alone is inconclusive.
-  // On two different traces an explicitly mapped bicycle facility or permission
-  // is relevant even if the other carriageway has no bicycle-specific tags.
-  if (separate && (a.cycleFacility !== b.cycleFacility || a.bicycle !== b.bicycle)) return 'access'
-  if (separate && (disagree(a.name, b.name) || disagree(a.ref, b.ref))) {
-    return a.structure && b.structure ? 'access' : 'street'
-  }
-}
+const accessDifference = (a: RoadFacts, b: RoadFacts) => !!a.ferry !== !!b.ferry || a.restriction !== b.restriction
+const differentDeck = (a: RoadFacts, b: RoadFacts) => a.structure && b.structure &&
+  (a.structure !== b.structure || (a.layer !== undefined && b.layer !== undefined && a.layer !== b.layer))
+const protectedFromTraffic = (a: RoadFacts, b: RoadFacts) => a.protectedCycleway && !b.protectedCycleway && b.motorCarriageway
 
 function fractionAbove(a: number, b: number, threshold: number): number {
   const low = Math.min(a, b), high = Math.max(a, b)
@@ -127,7 +108,8 @@ function interval(a: Profile, startA: number, endA: number, b: Profile, startB: 
   if (endA === startA + 1 && endB === startB + 1) {
     const p = a.coords[startA], q = b.coords[startB], x = a.coords[endA], y = b.coords[endB]
     if (p[0] === q[0] && p[1] === q[1] && x[0] === y[0] && x[1] === y[1]) {
-      return travelDifference(a.edges[endA], b.edges[endB], false) === 'access'
+      const left = a.edges[endA], right = b.edges[endB]
+      return accessDifference(left, right) || (differentDeck(left, right) && a.along[endA] - a.along[startA] >= 120)
         ? { kind: 'different', point: interpolateRouteCoordinate(p, x, 0.5) } : same
     }
   }
@@ -135,7 +117,7 @@ function interval(a: Profile, startA: number, endA: number, b: Profile, startB: 
   if (lengthA === 0 || lengthB === 0) return same
   const branchM = Math.max(lengthA, lengthB)
   let i = startA + 1, j = startB + 1, from = 0, previousGap = 0
-  let outsideM = 0, wideM = 0, streetM = 0, maxGap = 0
+  let outsideM = 0, wideM = 0, deckM = 0, protectedM = 0, maxGap = 0
   let furthest = a.coords[startA]
   while (i <= endA && j <= endB) {
     const nextA = (a.along[i] - a.along[startA]) / lengthA, nextB = (b.along[j] - b.along[startB]) / lengthB
@@ -146,16 +128,19 @@ function interval(a: Profile, startA: number, endA: number, b: Profile, startB: 
       const q = interpolateRouteCoordinate(b.coords[j - 1], b.coords[j],
         (to * lengthB + b.along[startB] - b.along[j - 1]) / (b.along[j] - b.along[j - 1]))
       const distance = gap(p, q)
-      const use = travelDifference(a.edges[i], b.edges[j], Math.max(distance, previousGap) > 1)
-      if (use === 'access') {
+      const left = a.edges[i], right = b.edges[j]
+      if (accessDifference(left, right)) {
         const witness = interpolateRouteCoordinate(a.coords[i - 1], a.coords[i],
           ((from + to) * 0.5 * lengthA + a.along[startA] - a.along[i - 1]) / (a.along[i] - a.along[i - 1]))
         return { kind: 'different', point: witness }
       }
       const meters = (to - from) * branchM
-      outsideM += meters * fractionAbove(previousGap, distance, PARALLEL_CORRIDOR_M)
-      wideM += meters * fractionAbove(previousGap, distance, 40)
-      if (use === 'street') streetM += meters
+      outsideM += meters * fractionAbove(previousGap, distance, 25)
+      wideM += meters * fractionAbove(previousGap, distance, 50)
+      if (differentDeck(left, right)) deckM += meters
+      if (protectedFromTraffic(left, right) || protectedFromTraffic(right, left)) {
+        protectedM += meters * fractionAbove(previousGap, distance, 2)
+      }
       if (maxGap < distance) { maxGap = distance; furthest = p }
       previousGap = distance
       from = to
@@ -163,14 +148,17 @@ function interval(a: Profile, startA: number, endA: number, b: Profile, startB: 
     if (nextA <= to) i++
     if (nextB <= to) j++
   }
-  // Price small geometry changes at the scale of this actual departure/rejoin,
-  // regardless of how far the rider travels elsewhere on the leg.
-  if (branchM >= 650 && (streetM >= 600 || outsideM >= 1100 || (wideM >= 450 && maxGap >= 65) ||
-      (Math.abs(lengthA - lengthB) >= 500 && outsideM >= 200))) return { kind: 'different', point: furthest }
+  // Assess the departure and rejoin, even on a very long leg. Road labels and
+  // bicycle=yes versus an unset tag do not make a short approach a new choice.
+  if (deckM >= 120 || protectedM >= 350 || (branchM >= MIN_BRANCH_M &&
+      ((wideM >= 400 && maxGap >= 70) || (Math.min(lengthA, lengthB) >= 400 &&
+        Math.abs(lengthA - lengthB) >= Math.max(MIN_MEANINGFUL_SAVING_M, 0.12 * Math.min(lengthA, lengthB)) && outsideM >= 200)))) {
+    return { kind: 'different', point: furthest }
+  }
   return maxGap > SAME_TRACE_M ? nearby : same
 }
 
-export function compareRoutePaths(left: AuditedGeometry, right: AuditedGeometry): Comparison {
+export function compareRoutePaths(left: PathEvidence, right: PathEvidence): Comparison {
   const a = geometryProfile(left), b = geometryProfile(right)
   if (a.coords.length < 2 || b.coords.length < 2) return { kind: 'different' }
   let startA = 0, startB = 0, result: Comparison = same

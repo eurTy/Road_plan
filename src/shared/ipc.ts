@@ -4,7 +4,7 @@
  */
 import type {
   AuditReportSummary,
-  BRouterStatus,
+  LocalRoutingStatus,
   ClimbPreference,
   Coord,
   FootprintSegment,
@@ -56,11 +56,9 @@ export const IPC = {
   PLACE_SEARCH: 'place:search',
   STRAVA_OPEN_HEATMAP: 'strava:open-heatmap',
 
-  BROUTER_STATUS: 'brouter:status',
-  BROUTER_INSTALL_JAR: 'brouter:install-jar',
-  BROUTER_DOWNLOAD_SEGMENT: 'brouter:download-segment',
-  BROUTER_START_LOCAL: 'brouter:start-local',
-  BROUTER_STOP_LOCAL: 'brouter:stop-local'
+  LOCAL_ROUTING_STATUS: 'routing:local-status',
+  LOCAL_ROUTING_IMPORT: 'routing:import-osm',
+  LOCAL_ROUTING_PREPARE_COVERAGE: 'routing:prepare-local-coverage'
 } as const
 
 export interface RoadPlanAPI {
@@ -118,9 +116,7 @@ export interface RoadPlanAPI {
   searchPlace: (query: string, options?: SearchPlaceOptions) => Promise<SearchPlaceResult[]>
   openStravaHeatmapWindow: (view: { lon: number; lat: number; zoom: number }) => Promise<void>
 
-  getBRouterStatus: () => Promise<BRouterStatus>
-  installBRouterJar: () => Promise<BRouterStatus>
-  downloadBRouterSegment: (segmentName: string) => Promise<BRouterStatus>
-  startLocalBRouter: () => Promise<BRouterStatus>
-  stopLocalBRouter: () => Promise<BRouterStatus>
+  getLocalRoutingStatus: () => Promise<LocalRoutingStatus>
+  importLocalRoadMap: () => Promise<LocalRoutingStatus | null>
+  prepareLocalRoutingCoverage: (routes: [number, number][][]) => Promise<LocalRoutingStatus>
 }

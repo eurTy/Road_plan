@@ -1,7 +1,7 @@
 /**
  * @file src/renderer/src/App.tsx
  * @description RoadPlan Studio 顶层应用外壳组件。
- * 负责顶部工具栏（模式切换、底图与图层面板、项目打开/新建/保存、BRouter 离线管理入口）、
+ * 负责顶部工具栏（模式切换、底图与图层面板、项目打开/新建/保存、本地路网入口）、
  * 全局快捷键（`Ctrl+Z` / `Ctrl+Y` 撤销重做）绑定，以及左侧边栏、主地图画布与底部海拔抽屉布局。
  */
 import React, { Suspense, lazy, useEffect, useState } from 'react'
@@ -64,6 +64,7 @@ export const App: React.FC = () => {
   const hasDrafts = showDraftLayer && project?.segments.some((s) => s.status === 'draft' && s.coordinates.length >= 2)
   const setProject = useAppStore((s) => s.setProject)
   const setActiveModal = useAppStore((s) => s.setActiveModal)
+  const setLocalRoutingStatus = useAppStore((s) => s.setLocalRoutingStatus)
   const undoPlanner = useAppStore((s) => s.undoPlanner)
   const redoPlanner = useAppStore((s) => s.redoPlanner)
   const toasts = useAppStore((s) => s.toasts)
@@ -83,6 +84,10 @@ export const App: React.FC = () => {
         pushToast(`加载默认主档失败: ${(err as Error).message}`, 'error')
       })
   }, [])
+
+  useEffect(() => {
+    void window.roadplan.getLocalRoutingStatus().then(setLocalRoutingStatus)
+  }, [setLocalRoutingStatus])
 
   // Keyboard shortcuts Ctrl+Z / Ctrl+Y
   useEffect(() => {
@@ -204,7 +209,7 @@ export const App: React.FC = () => {
           )}
 
           <button
-            onClick={() => setActiveModal('brouter')}
+            onClick={() => setActiveModal('local-routing')}
             className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200"
           >
             <Cpu className="w-3.5 h-3.5 text-emerald-400" /> 离线算路

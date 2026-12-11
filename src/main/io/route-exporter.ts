@@ -356,9 +356,9 @@ export function buildRouteFitBytes(plan: RoutePlan): Uint8Array {
   return encoder.close()
 }
 
-export function buildRouteGeoJson(plan: RoutePlan): GeoJSON.FeatureCollection {
+export function buildRouteGeoJson(plan: RoutePlan): GeoJSON.FeatureCollection<GeoJSON.Geometry | null> {
   const measurements = measureCompletedRoutes(plan.legs)
-  const features: GeoJSON.Feature[] = plan.legs.map((leg, idx) => ({
+  const features: GeoJSON.Feature<GeoJSON.Geometry | null>[] = plan.legs.map((leg, idx) => ({
     type: 'Feature',
     properties: {
       legIndex: idx,
@@ -366,6 +366,10 @@ export function buildRouteGeoJson(plan: RoutePlan): GeoJSON.FeatureCollection {
       distanceM: measurements.legs[idx].distanceM,
       ascentM: measurements.legs[idx].ascentM,
       descentM: measurements.legs[idx].descentM,
+      limitExceededM: leg.limitExceededM,
+      waypoints: leg.limitExceededM && !leg.coordinates.length
+        ? [plan.waypoints[leg.fromIndex], plan.waypoints[leg.toIndex]].filter(Boolean).map(({ lon, lat }) => [lon, lat])
+        : undefined,
       pending: !!leg.isPending,
       directFallback: !!leg.isDirectFallback,
       auditIncomplete: !!leg.auditIncomplete,
@@ -374,10 +378,10 @@ export function buildRouteGeoJson(plan: RoutePlan): GeoJSON.FeatureCollection {
       risks: leg.risks,
       warning: leg.warning
     },
-    geometry: {
+    geometry: leg.coordinates.length >= 2 ? {
       type: 'LineString',
       coordinates: leg.coordinates
-    }
+    } : null
   }))
 
   // The draft keeps its control geometry for recovery. Do not generate turns

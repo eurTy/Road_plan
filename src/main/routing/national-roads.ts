@@ -50,7 +50,7 @@ function tileExtent(coordinates: Coord[]) {
   const latPadding = SNAP_RADIUS_M / 111132
   const lonPadding = latPadding / Math.max(0.1, Math.cos((north * Math.PI) / 180))
   const tiles = []
-  for (const z of [12, 11, 10]) {
+  for (const z of [12, 11, 10, 9, 8]) {
     const size = 2 ** z
     const index = (value: number) => Math.max(0, Math.min(size - 1, Math.floor(value * size)))
     const x = (lon: number) => index((lon + 180) / 360)
@@ -146,7 +146,9 @@ export class NationalRoadTiles implements NationalRoadSource {
       this.tiles.set(url, roads)
       return roads
     }))
-    return { roads: output.flat(), toleranceM: 16 * (2 ** (12 - extent[0].z)) }
+    // Country-scale labels are suitable for finding a numbered corridor. They
+    // must not widen the carriageway tolerance enough to include another street.
+    return { roads: output.flat(), toleranceM: Math.min(64, 16 * (2 ** (12 - extent[0].z))) }
   }
 }
 
@@ -177,6 +179,45 @@ export function nationalRoadsBetweenWaypoints(
     isNearRoad(point, lines, SNAP_RADIUS_M)
   )))
   return nearby.slice(1).map((end, i) => new Map([...nearby[i]].filter(([ref]) => end.has(ref))))
+}
+
+/** Choose a few numbered-road hints across a long start-to-finish corridor.
+ * A city approach can be on a different road number. The tiles only suggest
+ * places to try; the directed bicycle graph must connect all of them itself. */
+export function longNationalRoadGuides(from: [number, number], to: [number, number], roads: NationalRoadLine[]): [number, number][] {
+  const distanceM = fastHaversineMeters(...from, ...to)
+  const intervals = Math.min(6, Math.ceil(distanceM / 35000))
+  if (intervals < 3 || !roads.length) return []
+  const heading = bearingRadians(...from, ...to)
+  const reachM = Math.min(25000, distanceM / 6)
+  const guides: [number, number][] = []
+  let lastRef: string | undefined
+  let lastProgress = 0
+  for (let i = 0; i <= intervals; i++) {
+    const sample = interpolateRouteCoordinate(from, to, i / intervals)
+    const endpoint = i === 0 || i === intervals
+    let best: { point: [number, number]; ref: string; score: number; progress: number } | undefined
+    for (const road of roads) {
+      const match = computeDistanceAlongRouteMeters([{ coordinates: road.coordinates }], sample[0], sample[1])
+      if (!match.segmentEndIndex) continue
+      const a = road.coordinates[match.segmentEndIndex - 1], b = road.coordinates[match.segmentEndIndex]
+      if (!endpoint && road.oneway && road.oneway * Math.cos(bearingRadians(...a, ...b) - heading) < 0) continue
+      const p: [number, number] = [match.snappedLon, match.snappedLat]
+      const gap = fastHaversineMeters(sample[0], sample[1], ...p)
+      if (gap > (endpoint ? Math.min(12000, reachM) : reachM)) continue
+      const progress = computeDistanceAlongRouteMeters([{ coordinates: [from, to] }], ...p).distanceM
+      if (!endpoint && (progress <= lastProgress + 1000 || progress >= distanceM - 1000)) continue
+      const score = gap + (lastRef && road.ref !== lastRef ? 1500 : 0)
+      if (!best || score < best.score) best = { point: p, ref: road.ref, score, progress }
+    }
+    if (!best) return []
+    lastRef = best.ref
+    if (!endpoint) {
+      guides.push(best.point)
+      lastProgress = best.progress
+    }
+  }
+  return guides
 }
 
 function sampleRoute(coordinates: Coord[], structureEnds: ReadonlySet<Coord>) {

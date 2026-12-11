@@ -18,10 +18,14 @@ import type {
   TrackPoint
 } from './types'
 import { ferryStatus } from './route-ferry'
+import { isCyclingMode, lacksRoutingCoverage } from './route-choices'
 
 const EARTH_RADIUS_M = 6371008.8
 const DEG_TO_RAD = Math.PI / 180
 const RAD_TO_DEG = 180 / Math.PI
+
+export const ROUTE_LEG_LIMIT_M = 250_000
+export const ROUTE_LEG_LIMIT_MESSAGE = '单段超过 250 km，建议设置更密集的途经点'
 
 /**
  * Computes initial WGS-84 forward bearing in radians from (lon1, lat1) to (lon2, lat2).
@@ -124,6 +128,9 @@ export function computeGeodesicLengthMeters(coords: Coord[]): number {
   return total
 }
 
+/** Same per-edge noise threshold for full and relative elevation comparisons. */
+export const elevationGainForDelta = (deltaM: number): number => deltaM > 1.5 ? deltaM : 0
+
 export function computeElevationStats(coords: Coord[]): {
   ascentM: number
   descentM: number
@@ -151,8 +158,8 @@ export function computeElevationStats(coords: Coord[]): {
         gradePct = Math.max(-45, Math.min(45, (dEle / segDist) * 100))
       }
       // 1.5m hysteresis threshold to avoid GPS elevation jitter inflation
-      if (dEle > 1.5) ascentM += dEle
-      else if (dEle < -1.5) descentM += Math.abs(dEle)
+      ascentM += elevationGainForDelta(dEle)
+      descentM += elevationGainForDelta(-dEle)
     }
 
     samples[i] = {
@@ -396,7 +403,8 @@ export function computeDistanceAlongRouteMeters(
  * Older completed legs have no source metadata. Preserve their supplied geometry. */
 export function completedRouteParts(leg: RouteLeg): (Omit<RoutePart, 'source'> & { source?: RoutePart['source'] })[] {
   if (leg.isPending || leg.coordinates.length < 2) return []
-  const cycling = leg.mode === 'cycle-main' || leg.mode === 'cycle-frontage'
+  const cycling = isCyclingMode(leg.mode)
+  if (cycling && (leg.limitExceededM || leg.distanceM > ROUTE_LEG_LIMIT_M)) return []
   if (leg.parts?.length) {
     return leg.parts.filter((part) =>
       (!cycling || part.source !== 'direct') && Number.isInteger(part.startIndex) && Number.isInteger(part.endIndex) &&
@@ -408,6 +416,9 @@ export function completedRouteParts(leg: RouteLeg): (Omit<RoutePart, 'source'> &
 
 export function navigationExportIssue(legs: RouteLeg[]): string | undefined {
   if (legs.some((leg) => leg.isPending)) return '路线仍有未完成的分段，请先完成算路'
+  if (legs.some((leg) => isCyclingMode(leg.mode) && (leg.limitExceededM || leg.distanceM > ROUTE_LEG_LIMIT_M))) {
+    return ROUTE_LEG_LIMIT_MESSAGE
+  }
   if (legs.some((leg) => leg.risks?.some((risk) => risk.access))) {
     return '路线包含禁骑或通行待核实的桥隧，请绕行或使用 GeoJSON 保存草稿'
   }
@@ -416,13 +427,19 @@ export function navigationExportIssue(legs: RouteLeg[]): string | undefined {
     if (status === 'manual') return '手绘水上段缺少实际渡线，请改用骑行算路或用 GeoJSON 保存草稿'
     if (status === 'unknown') return '轮渡携车条件待核，请选择可携车路线或用 GeoJSON 保存草稿'
   }
-  if (legs.some((leg) => (leg.mode === 'cycle-frontage' || leg.mode === 'cycle-main') &&
+  if (legs.some((leg) => isCyclingMode(leg.mode) && lacksRoutingCoverage(leg.routingIssue))) {
+    return '路线缺少部分地区的路网，请在「离线算路」补齐后重算'
+  }
+  if (legs.some((leg) => isCyclingMode(leg.mode) && leg.coordinates.length < 2)) {
+    return '路线有未接通的骑行分段，请先重算该段'
+  }
+  if (legs.some((leg) => isCyclingMode(leg.mode) &&
     (leg.isDirectFallback || leg.parts?.some((part) => part.source === 'direct')))) {
     return '路线存在未经算路确认的骑行直连，请先重算该段，或使用 GeoJSON 保存草稿'
   }
   for (let i = 1; i < legs.length; i++) {
     const previous = legs[i - 1], current = legs[i]
-    if (![previous, current].every((leg) => leg.mode === 'cycle-main' || leg.mode === 'cycle-frontage')) continue
+    if (![previous, current].every((leg) => isCyclingMode(leg.mode))) continue
     const end = previous.coordinates.at(-1), start = current.coordinates[0]
     if (!end || !start) return '骑行路线缺少路段，请重新算路'
     const distance = fastHaversineMeters(end[0], end[1], start[0], start[1])

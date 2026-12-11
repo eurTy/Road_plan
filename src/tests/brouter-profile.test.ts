@@ -119,6 +119,47 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
     expect(auditStructureAccess([{ distM: 3000, tags: 'route=ferry bicycle=yes', slice }], slice)).toEqual([])
   })
 
+  it('keeps the ground street that crosses both deep tunnel bores between their portals, in either direction', () => {
+    // OSM 933875106 is an ordinary tertiary road above the two Haicang tunnel bores.
+    const street: Coord[] = [[118.105604, 24.521503], [118.105029, 24.521430], [118.104855, 24.521430],
+      [118.104293, 24.521489], [118.103987, 24.521503], [118.103734, 24.521488], [118.103529, 24.521466],
+      [118.103374, 24.521429], [118.102301, 24.521085]]
+    for (const slice of [street, [...street].reverse()]) {
+      const check = (tags: string) => auditStructureAccess([{ tags, distM: 342, slice }], slice)
+      expect(check('highway=tertiary oneway=yes')).toEqual([])
+      for (const tags of ['', 'highway=trunk', 'highway=trunk_link', 'highway=tertiary layer=-2']) {
+        expect(check(tags)).toContainEqual(expect.objectContaining({ kind: 'tunnel', access: 'unverified' }))
+      }
+    }
+  })
+
+  it('keeps a close parallel street or unmarked approach to a motor-only portal unresolved', () => {
+    const [portal, next] = structureClosures.find((rule) => rule.id === 'XM03')!.axes[0]
+    const parallel: Coord[] = [portal, next].map(([x, y]) => [x, y + 0.000015])
+    for (const tags of ['highway=tertiary', 'highway=trunk_link']) {
+      expect(auditStructureAccess([{ tags, distM: 187, slice: parallel }], parallel))
+        .toContainEqual(expect.objectContaining({ kind: 'tunnel', access: 'unverified' }))
+    }
+  })
+
+  it('separates parallel carriageways and applies the bicycle restriction in the actual direction of travel', () => {
+    const rule = structureClosures.find((r) => r.id === 'ST01')!
+    // A separate trunk on the same level, roughly ten metres west of the recorded bore.
+    const parallel: Coord[] = rule.axes[0].slice(0, 3).map(([lon, lat]) => [lon - 0.00011, lat])
+    const check = (reverse: boolean, roadClass: string = rule.roadClass, road = parallel) => {
+      const slice = reverse ? [...road].reverse() : road
+      const tags = `highway=${roadClass} tunnel=yes layer=-1 bicycle:forward=yes bicycle:backward=no${reverse ? ' reversedirection=yes' : ''}`
+      return auditStructureAccess([{ tags, distM: 245, slice }], slice)
+    }
+    expect(check(false)).toEqual([expect.objectContaining({ access: 'unverified' })])
+    const backward = check(true)
+    expect(backward).toEqual([expect.objectContaining({ access: 'prohibited', coordinates: [...parallel].reverse() })])
+    expect(backward[0].sourceUrl).toBeUndefined()
+    const adjacent: Coord[] = rule.axes[0].slice(0, 3).map(([lon, lat]) => [lon - 0.000025, lat])
+    expect(check(false, 'primary', adjacent)[0]?.access).toBe('unverified')
+    expect(check(true, 'primary', adjacent)[0]?.access).toBe('prohibited')
+  })
+
   it('uses the applicable permission and does not treat tags about structure or physical design as a ban', () => {
     const slice: Coord[] = [[117.9526, 24.158], [117.9681, 24.178]]
     const check = (tags: string) => auditStructureAccess([{ distM: 2500, tags, slice }], slice)
@@ -282,13 +323,10 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
     expect(span.midLon).toBeCloseTo(121.494, 2)
   })
 
-  it('uploads custom .brf to brouter.de, forwards nogos & climbPreference, caches profileid, and retries once if evicted', async () => {
+  it('routes online with a built-in profile, climb preferences and no-go points in one request', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'roadplan-brouter-'))
     const service = new BRouterService(tmpDir, profilesDir)
 
-    let uploadCount = 0
-    let lastUploadedBody = ''
-    let routeCalls = 0
     const sampleGeoJson = {
       type: 'FeatureCollection',
       features: [
@@ -306,21 +344,15 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
       ]
     }
 
-    vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url, init) => {
-      if (url.includes('/brouter/profile/')) {
-        uploadCount++
-        lastUploadedBody = String(init?.body ?? '')
-        return new Response(JSON.stringify({ profileid: `custom_rp_mock_${uploadCount}` }), {
-          status: 200
-        })
-      }
-      routeCalls++
-      expect(new URL(url).searchParams.get('nogos')?.split('|')).toContain('118.090000,24.585000,120')
-      // Simulate first route call encountering an evicted profile (404), triggering re-upload retry
-      if (routeCalls === 1) {
-        return new Response('Profile not found', { status: 404 })
-      }
-      expect(url).toContain('profile=custom_rp_mock_2')
+    const fetch = vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url, init) => {
+      const request = new URL(url)
+      expect(request.pathname).toBe('/brouter')
+      expect(init?.method ?? 'GET').toBe('GET')
+      expect(init?.body).toBeUndefined()
+      expect(request.searchParams.get('profile')).toBe('trekking')
+      expect(request.searchParams.get('profile:uphillcost')).toBe('145')
+      expect(request.searchParams.get('profile:processUnusedTags')).toBe('1')
+      expect(request.searchParams.get('nogos')?.split('|')).toContain('118.090000,24.585000,120')
       return new Response(JSON.stringify(sampleGeoJson), { status: 200 })
     })
 
@@ -336,9 +368,7 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
       }
     )
 
-    expect(uploadCount).toBe(2)
-    expect(lastUploadedBody).toContain('assign uphillcost = 145')
-    expect(routeCalls).toBe(2)
+    expect(fetch).toHaveBeenCalledTimes(1)
     expect(res.source).toBe('online-brouter')
     expect(res.coordinates.length).toBe(2)
 
@@ -527,19 +557,15 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
 
-  it('falls back to the native frontage profile after a timeout over 80 km', async () => {
+  it('retains the general cycling baseline when the optional main-road profile times out', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'roadplan-timeout-fb-'))
     const svc = new BRouterService(tmpDir, profilesDir)
 
     const seenProfiles: string[] = []
     vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url) => {
-      if (url.includes('/brouter/profile/')) {
-        return new Response(JSON.stringify({ profileid: 'custom_rp_slow' }), { status: 200 })
-      }
-      const match = url.match(/profile=([^&]+)/)
-      const prof = match?.[1] ?? ''
+      const prof = new URL(url).searchParams.get('profile') ?? ''
       seenProfiles.push(prof)
-      if (prof.startsWith('custom_')) {
+      if (prof === 'fastbike') {
         throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
       }
       return new Response(
@@ -569,12 +595,14 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
         [121.46006, 31.14098],
         [119.84672, 30.15671]
       ],
-      'cycle-frontage'
+      'cycle-main'
     )
 
-    expect(seenProfiles).toEqual(['custom_rp_slow', 'trekking'])
+    expect(seenProfiles).toEqual(['trekking', 'fastbike'])
     expect(res.source).toBe('online-brouter')
     expect(res.coordinates.length).toBe(3)
+    expect(res.parts?.[0].profile).toBe('trekking')
+    expect(res.strategyEvaluation?.baseline).toBe('available-routes')
 
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })

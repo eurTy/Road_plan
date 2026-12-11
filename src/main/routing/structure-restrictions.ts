@@ -8,12 +8,39 @@ export interface StructureClosure {
   sourceUrl: string
   axes: Coord[][]
   isolatedGate?: NogoPoint
+  retryBothDirections?: true
 }
 
 // Policy sources apply to motor carriageways. Centre lines: © OpenStreetMap contributors (ODbL).
 // https://www.openstreetmap.org/copyright
 // Gates are reserved for isolated, closed crossings. Other records are checked on the returned road.
 export const structureClosures: readonly StructureClosure[] = [
+  {
+    id: "QZ01", name: "东海隧道", kind: "tunnel", roadClass: "primary",
+    sourceUrl: "https://szb.qzwb.com/dnzb/pc/att/202408/21/7bc9a123-9a89-4493-9199-731a810121cf.pdf#page=1",
+    retryBothDirections: true,
+    axes: [
+      [ // OSM way 329069924
+        [118.6397206, 24.8805301], [118.635606, 24.8836902], [118.6222407, 24.8912901]
+      ],
+      [ // OSM way 329069923
+        [118.6221343, 24.8911041], [118.6355384, 24.8835497], [118.6396133, 24.8804036]
+      ]
+    ],
+  },
+  {
+    id: "QZ02", name: "大坪山隧道", kind: "tunnel", roadClass: "primary",
+    sourceUrl: "https://szb.qzwb.com/qzwb/pc/cons/202604/08/content_179639.html",
+    retryBothDirections: true,
+    axes: [
+      [ // OSM way 166164148
+        [118.6158854, 24.9023491], [118.6280767, 24.8998085], [118.6285473, 24.8997459], [118.6290426, 24.8997391]
+      ],
+      [ // OSM way 166164147
+        [118.6290734, 24.8999864], [118.6285937, 24.8999505], [118.6281387, 24.9000263], [118.6159565, 24.9025962]
+      ]
+    ],
+  },
   {
     id: "ST01", name: "汕头海湾隧道",
     kind: "tunnel", roadClass: "trunk",

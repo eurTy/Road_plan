@@ -1,0 +1,73 @@
+# RoadPlan: one bicycle network, three whole-route objectives (BRouter 1.7.10).
+---context:global
+assign validForBikes = true
+assign considerTurnRestrictions = true
+assign processUnusedTags = true
+assign pass1coefficient = 1
+assign pass2coefficient = 0
+# 1.7.10 caches the sum of parameter hashes. Two on/off toggles with
+# transposed values would share that cache entry; one enum has distinct keys.
+assign roadplan_strategy = 0
+assign uphillcost = if equal roadplan_strategy 2 then 20 else 0
+assign uphillcutoff = 0
+assign downhillcost = 0
+
+---context:way
+assign direction_allows_bicycle =
+  if reversedirection=yes then bicycle:backward=yes|designated
+  else bicycle:forward=yes|designated
+assign direction_denies_bicycle =
+  if reversedirection=yes then bicycle:backward=no|use_sidepath
+  else bicycle:forward=no|use_sidepath
+assign bicycle_allowed =
+  or direction_allows_bicycle
+  and not direction_denies_bicycle bicycle=yes|designated|permissive
+assign is_private =
+  if direction_denies_bicycle then true
+  else if bicycle_allowed then false
+  else if and route=ferry bicycle=dismount then false
+  else if bicycle=no|private|use_sidepath|dismount|permit then true
+  else if vehicle= then access=private|no|permit|customers|delivery|agricultural|military|psv|hov
+  else vehicle=private|no|permit|agricultural|military|psv|hov|emergency
+
+assign is_motorway = or highway=motorway|motorway_link motorroad=yes
+assign is_ridable =
+  or route=ferry
+  or highway=trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link
+  or highway=unclassified|residential|living_street|service|cycleway|track|road|path
+  or and highway=footway not footway=sidewalk
+  and bicycle_allowed highway=footway|pedestrian
+
+assign has_opposite_cycleway =
+  or cycleway=opposite|opposite_lane|opposite_track
+  or cycleway:left=opposite|opposite_lane|opposite_track
+  cycleway:right=opposite|opposite_lane|opposite_track
+assign badoneway =
+  if oneway:bicycle=no then false
+  else if and has_opposite_cycleway not oneway:bicycle=yes then false
+  else if oneway=-1 then not reversedirection=yes
+  else if reversedirection=yes then
+    if oneway:bicycle=yes then true
+    else if oneway= then junction=roundabout|circular
+    else oneway=yes|true|1
+  else false
+
+# BRouter requires costfactor >= 1. Divide 0.90 / 0.96 / 1.00 by 0.90.
+# Connecting ramps and ferry crossings are ordinary distance for all strategies.
+assign costfactor =
+  if or is_private or is_motorway or badoneway not is_ridable then 10000
+  else if not equal roadplan_strategy 1 then 1
+  else if route=ferry then 1.111111111
+  else if highway=trunk|primary then 1
+  else if highway=secondary then 1.066666667
+  else 1.111111111
+assign turncost = 0
+assign initialcost = 0
+
+---context:node
+assign is_blocked_node =
+  if bicycle=yes|designated|permissive then false
+  else if bicycle=private|no|dismount then true
+  else if vehicle= then access=private|no|permit|agricultural
+  else vehicle=private|no|agricultural
+assign initialcost = if is_blocked_node then 1000000 else 0

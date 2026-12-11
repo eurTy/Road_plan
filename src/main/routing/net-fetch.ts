@@ -2,6 +2,16 @@ import { createRequire } from 'module'
 
 const require = createRequire(import.meta.url)
 
+export function untilCancelled<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work
+  return new Promise<T>((resolve, reject) => {
+    const cancel = () => reject(signal.reason)
+    if (signal.aborted) cancel()
+    else signal.addEventListener('abort', cancel, { once: true })
+    void work.then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel))
+  })
+}
+
 /**
  * Uses Electron's `net.fetch` when running inside Electron main process (so Windows
  * system proxy / VPN rules are respected automatically), falling back to global `fetch`

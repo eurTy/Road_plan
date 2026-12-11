@@ -3,7 +3,7 @@
  * @description MapLibre GL 核心地图画布与交互控制器。
  * 职责涵盖：
  * - 底图挂载、内联 Web Worker 初始化、DEM 等高线协议注册与 GCJ-02 实时坐标系对齐
- * - 路书标点、标记拖拽（220ms 防抖与 >60km 橡皮筋降级）、右键路段切分/拉动改道及避让点标定
+ * - 路书标点、路线与途经点拖动、分段预览、避让点标定
  * - TerraDraw 手绘折线（Survey）与多边形隐私禁区绘制交互
  * - 足迹正式线（分级透明度）、草线/挂起线、风险段与高程联动高亮渲染
  */
@@ -33,9 +33,10 @@ import {
   CYCLING_ROUTE_PALETTE,
   SEGMENT_COLORS
 } from '@shared/opacity'
-import type { BasemapId, Coord, CuePoint, PrivacyZone, RoutingMode } from '@shared/types'
+import type { BasemapId, Coord, CuePoint, PrivacyZone, RouteLeg, RoutingMode } from '@shared/types'
+import { isCyclingMode } from '@shared/route-choices'
 import { useAppStore } from '../store/useAppStore'
-import { projectOnCompletedRoute } from '@shared/route-measurements'
+import { prepareLegBend, projectOnCompletedRoute } from '@shared/route-measurements'
 import { MapRouteChoices, routeChoiceAt } from './MapRouteChoices'
 
 interface CueEditorState {
@@ -72,9 +73,20 @@ interface PreviewHitState {
   lat: number
 }
 
-interface ActiveReshapeState {
-  wpId: string
-  lastWgs: [number, number]
+type LonLat = [number, number]
+type PreviewLeg = { waypoints: LonLat[]; mode: RoutingMode }
+interface PreviewRequest {
+  generation: number
+  legs: PreviewLeg[]
+  display: (lines: Coord[][]) => void
+}
+
+interface LineDrag {
+  leg: RouteLeg
+  bend: NonNullable<ReturnType<typeof prepareLegBend>>
+  startX: number
+  startY: number
+  moved: boolean
 }
 
 const PREVIEW_MAX_SPAN_M = 60000
@@ -133,13 +145,14 @@ export const MapCanvas: React.FC = () => {
   const [styleEpoch, setStyleEpoch] = useState(0)
   const [cueEditor, setCueEditor] = useState<CueEditorState | null>(null)
   const [routeMenu, setRouteMenu] = useState<RouteMenuState | null>(null)
-  const [isReshapingSegment, setIsReshapingSegment] = useState(false)
-
-  const activeReshapeRef = useRef<ActiveReshapeState | null>(null)
+  const [isBending, setIsBending] = useState(false)
+  const lineDragRef = useRef<LineDrag | null>(null)
   const previewGenRef = useRef(0)
   const previewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastPreviewReqCoordRef = useRef<{ wpId: string; lon: number; lat: number } | null>(null)
   const lastPreviewHitRef = useRef<PreviewHitState | null>(null)
+  const previewInFlightRef = useRef(false)
+  const queuedPreviewRef = useRef<PreviewRequest | null>(null)
 
   const suppressMapClick = (ms = 240) => {
     suppressMapClickUntilRef.current = Math.max(suppressMapClickUntilRef.current, Date.now() + ms)
@@ -151,16 +164,21 @@ export const MapCanvas: React.FC = () => {
     if (src) src.setData(EMPTY_FC)
   }
 
-  const renderPreviewLines = (lines: Coord[][]) => {
+  const renderPreviewLines = (lines: Coord[][], provisional = false) => {
     const map = mapRef.current
     const previewSrc = map?.getSource('planner-preview') as maplibregl.GeoJSONSource | undefined
-    if (!previewSrc) return
+    if (!map || !previewSrc) return
+    for (const layer of ['planner-preview-line', 'planner-preview-casing']) {
+      if (map.getLayer(layer) && Boolean(map.getPaintProperty(layer, 'line-dasharray')) !== provisional) {
+        map.setPaintProperty(layer, 'line-dasharray', provisional ? [2, 2] : undefined)
+      }
+    }
     const crsLive = useAppStore.getState().getActiveBasemap().crs
     const fc: GeoJSON.FeatureCollection = {
       type: 'FeatureCollection',
       features: lines.map((coords) => ({
         type: 'Feature',
-        properties: {},
+        properties: { provisional },
         geometry: {
           type: 'LineString',
           coordinates: coords.map((c) => [c[0], c[1]])
@@ -168,6 +186,33 @@ export const MapCanvas: React.FC = () => {
       }))
     }
     previewSrc.setData(transformGeoJSONForDisplay(fc, crsLive))
+  }
+
+  const flushPreview = () => {
+    const request = queuedPreviewRef.current
+    if (!request || previewInFlightRef.current) return
+    queuedPreviewRef.current = null
+    previewInFlightRef.current = true
+    const { climbPreference, nogoPoints } = useAppStore.getState()
+    void window.roadplan.previewRoute(request.legs, { climbPreference, nogos: nogoPoints.length ? nogoPoints : undefined })
+      .then((result) => {
+        if (request.generation === previewGenRef.current && !result.aborted) {
+          request.display(result.coordinatesList.filter((line) => line.length >= 2))
+        }
+      })
+      .catch(() => { /* The provisional line stays visible if road preview is unavailable. */ })
+      .finally(() => { previewInFlightRef.current = false; flushPreview() })
+  }
+
+  const scheduleRoadPreview = (legs: PreviewLeg[], delay: number, display: PreviewRequest['display']) => {
+    const generation = ++previewGenRef.current
+    queuedPreviewRef.current = null
+    if (previewTimerRef.current) clearTimeout(previewTimerRef.current)
+    previewTimerRef.current = setTimeout(() => {
+      previewTimerRef.current = null
+      queuedPreviewRef.current = { generation, legs, display }
+      flushPreview()
+    }, delay)
   }
 
   const computeLocalDragSpans = (wpId: string, target: [number, number]) => {
@@ -196,11 +241,12 @@ export const MapCanvas: React.FC = () => {
 
     const drawn = reqLegs.filter((span) => span.mode === 'ferry' || span.mode === 'freehand').map((span) => span.waypoints)
     const canPreview = reqLegs.some(({ mode, waypoints: [from, to] }) =>
-      (mode === 'cycle-main' || mode === 'cycle-frontage') && fastHaversineMeters(...from, ...to) <= PREVIEW_MAX_SPAN_M)
+      isCyclingMode(mode) && fastHaversineMeters(...from, ...to) <= PREVIEW_MAX_SPAN_M)
     return { reqLegs, drawn, canPreview }
   }
 
   const scheduleLocalPreview = (wpId: string, target: [number, number]) => {
+    if (useAppStore.getState().isRouting) return
     const spans = computeLocalDragSpans(wpId, target)
     if (!spans || spans.reqLegs.length === 0) return
 
@@ -227,67 +273,33 @@ export const MapCanvas: React.FC = () => {
       return
     }
 
-    const myGen = ++previewGenRef.current
-    if (previewTimerRef.current) clearTimeout(previewTimerRef.current)
-    previewTimerRef.current = setTimeout(() => {
-      previewTimerRef.current = null
-      const liveSpans = computeLocalDragSpans(wpId, target)
-      if (!liveSpans?.canPreview) return
-
-      lastPreviewReqCoordRef.current = { wpId, lon: target[0], lat: target[1] }
-      const stNow = useAppStore.getState()
-      void window.roadplan
-        .previewRoute(liveSpans.reqLegs, {
-          climbPreference: stNow.climbPreference,
-          nogos: stNow.nogoPoints.length > 0 ? stNow.nogoPoints : undefined
-        })
-        .then((res) => {
-          if (myGen !== previewGenRef.current || res.aborted) return
-          const displayLines = res.coordinatesList.filter((line) => line.length >= 2)
-          if (displayLines.length) {
-            lastPreviewHitRef.current = {
-              wpId,
-              lon: target[0],
-              lat: target[1]
-            }
-          }
-          renderPreviewLines(displayLines)
-        })
-        .catch(() => {
-          // ignore transient drag preview errors
-        })
-    }, 220)
+    lastPreviewReqCoordRef.current = { wpId, lon: target[0], lat: target[1] }
+    scheduleRoadPreview(spans.reqLegs, 220, (lines) => {
+      if (lines.length) lastPreviewHitRef.current = { wpId, lon: target[0], lat: target[1] }
+      renderPreviewLines(lines)
+    })
   }
 
   const stopPreviewRequests = (): number => {
     previewGenRef.current += 1
+    queuedPreviewRef.current = null
     if (previewTimerRef.current) {
       clearTimeout(previewTimerRef.current)
       previewTimerRef.current = null
     }
     lastPreviewReqCoordRef.current = null
-    void window.roadplan.cancelPreviewRoute()
+    if (previewInFlightRef.current) void window.roadplan.cancelPreviewRoute().catch(() => {})
     return previewGenRef.current
   }
 
-  const cancelActiveReshape = (revertInsertedPoint: boolean) => {
-    const reshape = activeReshapeRef.current
-    if (!reshape) return
-    const entry = waypointMarkersRef.current.get(reshape.wpId)
-    if (entry) {
-      entry.wrapper.style.pointerEvents = ''
-    }
-    activeReshapeRef.current = null
-    setIsReshapingSegment(false)
+  const endLineDrag = () => {
+    const drag = lineDragRef.current
+    if (!drag) return
+    lineDragRef.current = null
+    setIsBending(false)
     stopPreviewRequests()
-    lastPreviewHitRef.current = null
     clearPreviewLayer()
-    if (mapRef.current) {
-      mapRef.current.getCanvas().style.cursor = ''
-    }
-    if (revertInsertedPoint) {
-      useAppStore.getState().undoPlanner()
-    }
+    if (mapRef.current) mapRef.current.getCanvas().style.cursor = ''
   }
 
   const basemapId = useAppStore((s) => s.basemapId)
@@ -340,6 +352,11 @@ export const MapCanvas: React.FC = () => {
       style,
       center: [116.397, 39.908],
       zoom: 11,
+      locale: {
+        'NavigationControl.ZoomIn': '放大',
+        'NavigationControl.ZoomOut': '缩小',
+        'NavigationControl.ResetBearing': '北向上（N）'
+      },
       attributionControl: { compact: true }
     })
 
@@ -364,6 +381,35 @@ export const MapCanvas: React.FC = () => {
 
     map.addControl(new maplibregl.NavigationControl({ showCompass: true }), 'top-right')
     map.addControl(new maplibregl.ScaleControl({ maxWidth: 120, unit: 'metric' }), 'bottom-right')
+    const canvas = map.getCanvas()
+    const compass = map.getContainer().querySelector<HTMLButtonElement>('.maplibregl-ctrl-compass')
+    if (compass) {
+      compass.dataset.testid = 'map-north-up'
+      compass.setAttribute('aria-keyshortcuts', 'N')
+      const topDown = document.createElement('button')
+      topDown.type = 'button'
+      topDown.dataset.testid = 'map-top-down'
+      topDown.title = '俯视（U）'
+      topDown.setAttribute('aria-label', topDown.title)
+      topDown.setAttribute('aria-keyshortcuts', 'U')
+      topDown.textContent = '俯'
+      topDown.style.color = '#334155'
+      topDown.style.fontWeight = '600'
+      topDown.addEventListener('click', () => map.setPitch(0))
+      compass.after(topDown)
+    }
+    const viewKey = (event: KeyboardEvent) => {
+      if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || event.repeat) return
+      if (!(event.target instanceof HTMLElement) ||
+          (event.target !== canvas && !event.target.closest('.maplibregl-ctrl-group'))) return
+      const key = event.key.toLowerCase()
+      if (key !== 'n' && key !== 'u') return
+      event.preventDefault()
+      if (key === 'n') map.setBearing(0)
+      else map.setPitch(0)
+    }
+    const mapContainer = map.getContainer()
+    mapContainer.addEventListener('keydown', viewKey)
 
     map.on('style.load', () => {
       styleLoadedRef.current = true
@@ -375,11 +421,104 @@ export const MapCanvas: React.FC = () => {
       setStyleEpoch((n) => n + 1)
     })
 
-    // Register interaction handlers immediately so clicks work at t=0 even on slow tile networks
+    const toWgs = (lngLat: maplibregl.LngLat): LonLat => {
+      const p: LonLat = [lngLat.lng, lngLat.lat]
+      const [x, y] = useAppStore.getState().getActiveBasemap().crs === 'GCJ02' ? gcj02ToWgs84Coord(p) : p
+      return [x, y]
+    }
+    const cursorWgs = (event: MouseEvent): LonLat => {
+      const rect = canvas.getBoundingClientRect()
+      return toWgs(map.unproject([
+        (event.clientX - rect.left) * canvas.clientWidth / rect.width,
+        (event.clientY - rect.top) * canvas.clientHeight / rect.height
+      ]))
+    }
+    const normalPlanner = (st: ReturnType<typeof useAppStore.getState>) =>
+      st.mode === 'planner' && !st.isDrawingFreehand && !st.isDrawingPrivacyPolygon && st.pendingInsertLegIndex === null
+    const legAt = (point: maplibregl.Point, layers: string[]) => {
+      const available = layers.filter((id) => map.getLayer(id))
+      if (!styleLoadedRef.current || !available.length) return undefined
+      return map.queryRenderedFeatures([
+        [point.x - 4, point.y - 4], [point.x + 4, point.y + 4]
+      ], { layers: available })[0]?.properties?.legIndex as number | undefined
+    }
+    const choiceAt = (point: maplibregl.Point) => {
+      const st = useAppStore.getState()
+      return st.showRouteAlternatives && st.legs.some((leg) => leg.review?.alternatives?.length)
+        ? routeChoiceAt(map, point) : undefined
+    }
+
+    let lineHandledClick = false
+    map.on('mousedown', (event) => {
+      const mouse = event.originalEvent
+      if (mouse.button !== 0) return
+      lineHandledClick = false
+      const st = useAppStore.getState()
+      if (!normalPlanner(st) || mouse.target !== canvas || mouse.shiftKey || mouse.ctrlKey || mouse.metaKey || mouse.altKey) return
+      const legIndex = legAt(event.point, ['planner-route-line'])
+      if (legIndex === undefined || choiceAt(event.point)) return
+      const leg = st.legs[legIndex]
+      if (!leg || st.isLegRouting(leg.id)) return
+      const bend = prepareLegBend(leg, toWgs(event.lngLat))
+      if (!bend) return
+      event.preventDefault()
+      canvas.focus({ preventScroll: true })
+      lineHandledClick = true
+      lineDragRef.current = { leg, bend, startX: mouse.clientX, startY: mouse.clientY, moved: false }
+    })
+    const moveLine = (event: MouseEvent) => {
+      const drag = lineDragRef.current
+      if (!drag) return
+      if (!(event.buttons & 1)) { endLineDrag(); return }
+      if (!drag.moved) {
+        if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 5) return
+        drag.moved = true
+        setIsBending(true)
+        setRouteMenu(null)
+        setCueEditor(null)
+        canvas.style.cursor = 'grabbing'
+      }
+      const target = cursorWgs(event)
+      const { from, to } = drag.bend
+      renderPreviewLines([[from, target, to]], true)
+      scheduleRoadPreview([{ mode: drag.leg.mode, waypoints: [from, target] }, { mode: drag.leg.mode, waypoints: [target, to] }], 100, (lines) => {
+        if (lineDragRef.current === drag && lines.length === 2) renderPreviewLines(lines)
+      })
+    }
+    const releaseLine = (event: MouseEvent) => {
+      const drag = lineDragRef.current
+      if (event.button !== 0 || !drag) return
+      endLineDrag()
+      if (drag.moved) {
+        const target = cursorWgs(event)
+        void useAppStore.getState().reshapeLeg(drag.leg, drag.bend.viaIndex, drag.bend.replace, target)
+      }
+    }
+    const escapeLine = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && lineDragRef.current) { event.preventDefault(); endLineDrag() }
+    }
+    const removeDragWatcher = useAppStore.subscribe((st) => {
+      const drag = lineDragRef.current
+      if (drag && (!normalPlanner(st) || !st.legs.includes(drag.leg) || st.isLegRouting(drag.leg.id))) endLineDrag()
+    })
+    window.addEventListener('mousemove', moveLine, true)
+    window.addEventListener('mouseup', releaseLine, true)
+    window.addEventListener('keydown', escapeLine)
+    window.addEventListener('blur', endLineDrag)
+
+    map.on('dblclick', (event) => {
+      const st = useAppStore.getState()
+      if (!normalPlanner(st) || event.originalEvent.target !== canvas) return
+      event.preventDefault()
+      if (st.waypoints.length === 0 && Date.now() >= suppressMapClickUntilRef.current) {
+        void st.addWaypoint(...toWgs(event.lngLat))
+      }
+    })
+
     map.on('contextmenu', (e: maplibregl.MapMouseEvent) => {
-      if (activeReshapeRef.current) {
+      if (lineDragRef.current) {
         e.preventDefault()
-        cancelActiveReshape(true)
+        endLineDrag()
         return
       }
       const st = useAppStore.getState()
@@ -423,26 +562,10 @@ export const MapCanvas: React.FC = () => {
     })
 
     map.on('mousemove', (e: maplibregl.MapMouseEvent) => {
-      const reshape = activeReshapeRef.current
-      if (reshape) {
-        const st = useAppStore.getState()
-        const crsNow = st.getActiveBasemap().crs
-        const raw: [number, number] = [e.lngLat.lng, e.lngLat.lat]
-        const wgsPos = crsNow === 'GCJ02' ? gcj02ToWgs84Coord(raw) : raw
-        reshape.lastWgs = [wgsPos[0], wgsPos[1]]
-        const entry = waypointMarkersRef.current.get(reshape.wpId)
-        if (entry) {
-          entry.marker.setLngLat([e.lngLat.lng, e.lngLat.lat])
-        }
-        map.getCanvas().style.cursor = 'grabbing'
-        scheduleLocalPreview(reshape.wpId, [wgsPos[0], wgsPos[1]])
-        return
-      }
+      if (lineDragRef.current) return
       if (!styleLoadedRef.current) return
       const active = useAppStore.getState()
-      if (active.mode === 'planner' && active.showRouteAlternatives && !active.isDrawingFreehand && !active.isDrawingPrivacyPolygon &&
-          active.pendingInsertLegIndex === null && active.legs.some((leg) => leg.review?.alternatives?.length) &&
-          routeChoiceAt(map, e.point)) {
+      if (normalPlanner(active) && choiceAt(e.point)) {
         map.getCanvas().style.cursor = 'pointer'
         return
       }
@@ -469,7 +592,10 @@ export const MapCanvas: React.FC = () => {
             h.layer.id === 'planner-risks-line'
         )
       ) {
-        map.getCanvas().style.cursor = 'crosshair'
+        const hit = hits.find((h) => h.layer.id === 'planner-route-line')?.properties
+        const hoveredLeg = hit && active.legs[hit.legIndex]
+        map.getCanvas().style.cursor = normalPlanner(active) && hoveredLeg && !hit.waterStatus &&
+          isCyclingMode(hoveredLeg.mode) && !active.isLegRouting(hoveredLeg.id) ? 'grab' : 'crosshair'
       } else {
         map.getCanvas().style.cursor = ''
       }
@@ -479,38 +605,12 @@ export const MapCanvas: React.FC = () => {
       setCueEditor(null)
       setRouteMenu(null)
 
-      const reshape = activeReshapeRef.current
-      if (reshape) {
-        const st = useAppStore.getState()
-        const crsNow = st.getActiveBasemap().crs
-        const rawClick: [number, number] = [e.lngLat.lng, e.lngLat.lat]
-        const wgsClick = crsNow === 'GCJ02' ? gcj02ToWgs84Coord(rawClick) : rawClick
-        const entry = waypointMarkersRef.current.get(reshape.wpId)
-        if (entry) entry.wrapper.style.pointerEvents = ''
-        activeReshapeRef.current = null
-        setIsReshapingSegment(false)
-        map.getCanvas().style.cursor = ''
-        suppressMapClick(260)
-
-        stopPreviewRequests()
-        lastPreviewHitRef.current = null
-        clearPreviewLayer()
-
-        const curIdx = st.waypoints.findIndex((w) => w.id === reshape.wpId)
-        if (curIdx === -1) {
-          return
-        }
-        void st.moveWaypoint(curIdx, wgsClick[0], wgsClick[1])
-        return
-      }
-
+      if (lineHandledClick) { lineHandledClick = false; return }
       if (Date.now() < suppressMapClickUntilRef.current) return
       const st = useAppStore.getState()
       if (st.isDrawingFreehand || st.isDrawingPrivacyPolygon) return
 
-      const crsNow = st.getActiveBasemap().crs
-      const rawClick: [number, number] = [e.lngLat.lng, e.lngLat.lat]
-      const wgsClick = crsNow === 'GCJ02' ? gcj02ToWgs84Coord(rawClick) : rawClick
+      const wgsClick = toWgs(e.lngLat)
 
       if (st.mode === 'footprint') {
         const layers = ['draft-segments-line', 'hold-segments-line', 'official-footprints-line'].filter((id) =>
@@ -530,39 +630,29 @@ export const MapCanvas: React.FC = () => {
         return
       }
 
-      const choice = st.showRouteAlternatives && st.legs.some((leg) => leg.review?.alternatives?.length) ? routeChoiceAt(map, e.point) : undefined
+      const choice = choiceAt(e.point)
       if (choice) {
         st.selectRouteAlternative(choice.legId, choice.choiceId)
         return
       }
 
-      const routeHitLayers = [
-        'planner-route-line',
-        'planner-route-pending-line',
-        'planner-route-fallback-line'
-      ].filter((id) =>
-        Boolean(map.getLayer(id))
-      )
-      if (routeHitLayers.length > 0) {
-        const box: [maplibregl.PointLike, maplibregl.PointLike] = [
-          [e.point.x - 5, e.point.y - 5],
-          [e.point.x + 5, e.point.y + 5]
-        ]
-        const legHits = map.queryRenderedFeatures(box, { layers: routeHitLayers })
-        if (legHits.length > 0 && typeof legHits[0].properties?.legIndex === 'number') {
-          void st.insertWaypointAtLeg(legHits[0].properties.legIndex, wgsClick[0], wgsClick[1])
-          return
-        }
-      }
-
-      void st.addWaypoint(wgsClick[0], wgsClick[1])
+      if (!st.waypoints.length || e.originalEvent.detail > 1 ||
+          legAt(e.point, ['planner-route-line', 'planner-route-pending-line', 'planner-route-fallback-line']) !== undefined) return
+      void st.addWaypoint(...wgsClick)
     })
 
     mapRef.current = map
     return () => {
       styleLoadedRef.current = false
       appliedBasemapRef.current = null
-      if (previewTimerRef.current) clearTimeout(previewTimerRef.current)
+      removeDragWatcher()
+      mapContainer.removeEventListener('keydown', viewKey)
+      window.removeEventListener('mousemove', moveLine, true)
+      window.removeEventListener('mouseup', releaseLine, true)
+      window.removeEventListener('keydown', escapeLine)
+      window.removeEventListener('blur', endLineDrag)
+      lineDragRef.current = null
+      stopPreviewRequests()
       for (const entry of waypointMarkersRef.current.values()) entry.marker.remove()
       waypointMarkersRef.current.clear()
       for (const m of cueMarkersRef.current) m.remove()
@@ -969,17 +1059,13 @@ export const MapCanvas: React.FC = () => {
     const src = map.getSource('planner-route') as maplibregl.GeoJSONSource | undefined
     if (!src) return
 
-    const modeColorMap: Record<RoutingMode, string> = {
-      'cycle-frontage': CYCLING_ROUTE_PALETTE['cycle-frontage'].active,
-      'cycle-main': CYCLING_ROUTE_PALETTE['cycle-main'].active,
-      ferry: '#0891B2',
-      freehand: '#EC4899'
-    }
     const routeFc: GeoJSON.FeatureCollection = {
       type: 'FeatureCollection',
       features: legs.flatMap((leg, legIndex) => {
-        if (leg.isPending) return []
-        return completedRouteParts(leg).flatMap(({ startIndex, endIndex, ferry, source }): GeoJSON.Feature[] => {
+        const routeColor = isCyclingMode(leg.mode) ? CYCLING_ROUTE_PALETTE[leg.mode].active : leg.mode === 'ferry' ? '#0891B2' : '#EC4899'
+        // A recalculation may retain audited parts of the previous road geometry.
+        const parts = leg.isPending && leg.parts?.length ? completedRouteParts({ ...leg, isPending: false }) : completedRouteParts(leg)
+        return parts.flatMap(({ startIndex, endIndex, ferry, source }): GeoJSON.Feature[] => {
           if (endIndex <= startIndex) return []
           const waterStatus = leg.mode === 'ferry' ? 'manual' : source !== 'direct' ? ferry?.bicycle : undefined
           return [{
@@ -987,10 +1073,10 @@ export const MapCanvas: React.FC = () => {
             properties: {
               legIndex,
               mode: leg.mode,
-              color: waterStatus === 'manual' || waterStatus === 'unknown' ? '#647c8b' : waterStatus ? '#087e9c' : modeColorMap[leg.mode],
+              color: waterStatus === 'manual' || waterStatus === 'unknown' ? '#647c8b' : waterStatus ? '#087e9c' : routeColor,
               ...(waterStatus && { waterStatus }),
               isDirectFallback: false,
-              isPending: false
+              isPending: Boolean(leg.isPending)
             },
             geometry: {
               type: 'LineString',
@@ -1077,19 +1163,6 @@ export const MapCanvas: React.FC = () => {
     })
   }, [nogoPoints, mode, activeCrs, styleEpoch])
 
-  // Cancel segment reshape on Escape key
-  useEffect(() => {
-    if (!isReshapingSegment) return
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        cancelActiveReshape(true)
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isReshapingSegment])
-
   // Persistent in-place Waypoint Marker reconciliation (eliminates DOM destroy/rebuild freeze on drags)
   useEffect(() => {
     const map = mapRef.current
@@ -1097,7 +1170,6 @@ export const MapCanvas: React.FC = () => {
     const mapMarkers = waypointMarkersRef.current
 
     if (mode !== 'planner') {
-      if (activeReshapeRef.current) cancelActiveReshape(false)
       for (const entry of mapMarkers.values()) entry.marker.remove()
       mapMarkers.clear()
       return
@@ -1185,7 +1257,7 @@ export const MapCanvas: React.FC = () => {
         let activeBlurHandler: (() => void) | null = null
 
         marker.on('dragstart', () => {
-          if (activeReshapeRef.current) cancelActiveReshape(false)
+          endLineDrag()
           if (activeBlurHandler) {
             window.removeEventListener('blur', activeBlurHandler)
             activeBlurHandler = null
@@ -1246,17 +1318,15 @@ export const MapCanvas: React.FC = () => {
       }
 
       entry.wrapper.setAttribute('data-waypoint-index', String(idx))
-      entry.wrapper.style.pointerEvents =
-        activeReshapeRef.current?.wpId === wp.id ? 'none' : ''
       entry.badge.style.backgroundColor =
         idx === 0 ? '#10b981' : idx === waypoints.length - 1 ? '#ef4444' : '#3b82f6'
       entry.badge.textContent = idx === 0 ? '起' : idx === waypoints.length - 1 ? '终' : String(idx)
 
-      if (!entry.isDragging && activeReshapeRef.current?.wpId !== wp.id) {
+      if (!entry.isDragging) {
         entry.marker.setLngLat([displayCoord[0], displayCoord[1]])
       }
     })
-  }, [waypoints, mode, activeCrs, styleEpoch, isReshapingSegment])
+  }, [waypoints, mode, activeCrs, styleEpoch])
 
   // Sync CuePoint markers separately so cue edits never recreate draggable waypoint markers
   useEffect(() => {
@@ -1441,25 +1511,9 @@ export const MapCanvas: React.FC = () => {
   })
 
   return (
-    <div ref={containerRef} className="w-full h-full relative">
+    <div ref={containerRef} className="w-full h-full relative" data-testid="route-map" data-bending={isBending || undefined}>
       <MapRouteChoices map={mapRef.current} legs={legs} crs={activeCrs} styleEpoch={styleEpoch}
-        enabled={mode === 'planner' && showRouteAlternatives} interactive={!isDrawingFreehand && !isDrawingPrivacyPolygon && !isReshapingSegment && pendingInsertLegIndex === null} />
-      {isReshapingSegment && (
-        <div
-          data-testid="reshape-banner"
-          onClick={(e) => e.stopPropagation()}
-          className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#262729]/95 border border-sky-500/70 shadow-xl text-xs text-sky-200"
-        >
-          <span>移动路段中：移动鼠标预览路线，左键点击确认落点，按 Esc 取消</span>
-          <button
-            type="button"
-            onClick={() => cancelActiveReshape(true)}
-            className="px-2 py-0.5 rounded bg-neutral-700 hover:bg-neutral-600 text-neutral-200 text-[11px]"
-          >
-            取消
-          </button>
-        </div>
-      )}
+        enabled={mode === 'planner' && showRouteAlternatives} interactive={!isDrawingFreehand && !isDrawingPrivacyPolygon && !isBending && pendingInsertLegIndex === null} />
 
       {routeMenu && (
         <div
@@ -1496,32 +1550,6 @@ export const MapCanvas: React.FC = () => {
           >
             <span>在此增加途经点</span>
             <span className="text-[10px] text-slate-500">切分分段</span>
-          </button>
-          <button
-            type="button"
-            data-action="reshape-leg"
-            onClick={async () => {
-              const target = routeMenu
-              setRouteMenu(null)
-              const inserted = await useAppStore
-                .getState()
-                .insertWaypointAtLeg(target.legIndex, target.lon, target.lat)
-              if (!inserted) return
-              stopPreviewRequests()
-              lastPreviewHitRef.current = null
-              activeReshapeRef.current = {
-                wpId: inserted.waypointId,
-                lastWgs: [target.lon, target.lat]
-              }
-              setIsReshapingSegment(true)
-              if (mapRef.current) {
-                mapRef.current.getCanvas().style.cursor = 'grabbing'
-              }
-            }}
-            className="w-full text-left px-3 py-2 hover:bg-sky-600/20 hover:text-sky-300 flex items-center justify-between transition"
-          >
-            <span>移动/改道该路段</span>
-            <span className="text-[10px] text-slate-500">拖拉改线</span>
           </button>
           <button
             type="button"

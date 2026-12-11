@@ -37,7 +37,9 @@ export const LAYER_COLORS = {
 
 export const CYCLING_ROUTE_PALETTE = {
   'cycle-main': { active: LAYER_COLORS.plannerMain, pale: '#F5C299', outline: '#C99670', ink: '#65330D' },
-  'cycle-frontage': { active: LAYER_COLORS.plannerFrontage, pale: '#A5D8C5', outline: '#76AD99', ink: '#124B37' }
+  'cycle-frontage': { active: LAYER_COLORS.plannerFrontage, pale: '#A5D8C5', outline: '#76AD99', ink: '#124B37' },
+  'cycle-low-climb': { active: LAYER_COLORS.plannerFrontage, pale: '#A5D8C5', outline: '#76AD99', ink: '#124B37' },
+  'cycle-shortest': { active: '#2563EB', pale: '#B9CDF7', outline: '#7D9ACD', ink: '#1E3A67' }
 } as const
 
 export const CUE_TYPE_META: Record<CuePoint['type'], { label: string; color: string }> = {

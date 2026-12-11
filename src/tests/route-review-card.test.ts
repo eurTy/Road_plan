@@ -1,0 +1,73 @@
+import { Children, isValidElement, type ReactElement, type ReactNode } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { beforeAll, beforeEach, expect, it, vi } from 'vitest'
+import type { RouteAlternative, RouteReview, RouteReviewSection } from '../shared/types'
+
+const state = vi.hoisted(() => ({ busyLeg: '', showRouteAlternatives: true, retryLeg: vi.fn() }))
+vi.mock('../renderer/src/store/useAppStore', () => ({
+  useAppStore: (select: (store: unknown) => unknown) => select({
+    ...state, isLegRouting: (id: string) => id === state.busyLeg
+  })
+}))
+
+let card: (props: { legId: string; review: RouteReview }) => ReactElement
+beforeAll(async () => {
+  const module = '../renderer/src/components/RouteReviewCard.tsx'
+  card = (await import(module)).RouteReviewCard
+})
+beforeEach(() => { state.busyLeg = ''; state.showRouteAlternatives = true; state.retryLeg.mockClear() })
+
+function section(status?: string, detail = ''): RouteReviewSection {
+  return { reason: 'structure', label: '桥隧', amapUrl: 'https://www.amap.com/ssr/embed/dir', options: [],
+    amapCheck: status ? { status, detail } as RouteReviewSection['amapCheck'] : undefined }
+}
+function alternative(source: RouteAlternative['source'], reviewOnly = false): RouteAlternative {
+  return { id: source + reviewOnly, section: 0, source, reviewOnly, anchor: [118, 24],
+    path: { coordinates: [[118, 24], [118.01, 24.01]], distanceM: 1500, ascentM: 0, descentM: 0 } }
+}
+type ButtonProps = { children?: ReactNode; 'data-testid'?: string; disabled?: boolean; onClick?: () => void }
+function retryButton(node: ReactNode): ButtonProps | undefined {
+  if (!isValidElement<ButtonProps>(node)) return
+  if (node.props['data-testid'] === 'retry-amap-review') return node.props
+  return Children.toArray(node.props.children).map(retryButton).find(Boolean)
+}
+
+it('counts each local finding, including legacy limit codes, without presenting candidate evidence as route-wide access', () => {
+  const review = { ...section('corroborated', '整句匹配说明'), otherSections: [
+    section('detour', '整句绕行说明'), section('uncertain'), section('uncertain'),
+    section('unavailable', '高德未完成算路（10021）'), section('rate-limited'), section('unavailable', 'HTTP 503'),
+    section('missing-key'), section('national-road')
+  ] }
+  const html = renderToStaticMarkup(card({ legId: 'middle', review }))
+  for (const text of ['本段及候选核查 9 项', '同向匹配 1', '高德绕行 1', '待核 2', '限流 2',
+    '服务未完成 1', '未配置 Key 1', '国道匹配 1', '高德自行车']) expect(html).toContain(text)
+  expect(html).not.toMatch(/整句匹配说明|整句绕行说明|高德方案已上图/)
+  expect(html).toContain('aria-describedby="amap-detail-middle-unavailable"')
+  expect(html).toMatch(/id="amap-detail-middle-unavailable" role="tooltip"[^>]*group-hover\/check:block group-focus\/check:block[^>]*>HTTP 503</)
+  expect(html).toMatch(/id="amap-detail-middle-rate-limited" role="tooltip"[^>]*>高德未完成算路（10021）</)
+})
+
+it('announces only actual mapped AMap choices and distinguishes them from review-only and hidden lines', () => {
+  const review: RouteReview = { ...section('uncertain'), options: [
+    { id: 'amap-1', mode: 'cycle-main', coordinates: [[118, 24], [118.01, 24.01]], distanceM: 1500 }
+  ], alternatives: [alternative('brouter')] }
+  const render = () => renderToStaticMarkup(card({ legId: 'middle', review }))
+  expect(render()).not.toContain('高德方案已上图')
+  review.alternatives!.push(alternative('amap'), alternative('amap', true))
+  expect(render()).toContain('高德方案已上图')
+  expect(render()).toContain('1 条可选')
+  expect(render()).toContain('1 条待核')
+  state.showRouteAlternatives = false
+  expect(render()).toContain('高德备选图层已隐藏')
+  expect(render()).not.toContain('高德方案已上图')
+})
+
+it('rechecks the displayed leg directly and disables its button only while that leg is working', () => {
+  const render = () => retryButton(card({ legId: 'middle', review: section() }))!
+  state.busyLeg = 'first'
+  expect(render().disabled).toBe(false)
+  render().onClick!()
+  expect(state.retryLeg).toHaveBeenCalledExactlyOnceWith('middle')
+  state.busyLeg = 'middle'
+  expect(render().disabled).toBe(true)
+})

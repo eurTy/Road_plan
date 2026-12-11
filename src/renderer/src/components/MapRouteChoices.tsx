@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { Marker, type GeoJSONSource, type Map as RoadMap, type Point, type PointLike } from 'maplibre-gl'
 import { transformGeoJSONForDisplay, transformLineCoordsForDisplay } from '@shared/coords'
 import { CYCLING_ROUTE_PALETTE } from '@shared/opacity'
+import { isCyclingMode } from '@shared/route-choices'
 import { FERRY_LABELS, ferryStatus } from '@shared/route-ferry'
 import type { Coord, RouteAlternative, RouteLeg } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
@@ -99,10 +100,12 @@ function ChoiceBadge({ map, badge, slot, opened, setDetail }: {
   useEffect(() => { marker.current?.setLngLat(position).setOffset(offset) }, [position, offset])
   useEffect(() => { element.style.zIndex = opened ? '5' : '1' }, [element, opened])
   const refM = leg.originalPath?.distanceM ?? leg.distanceM
-  const difference = Math.round(choice.path.distanceM - refM)
+  const difference = leg.isDirectFallback || leg.originalPath?.parts?.some((part) => part.source === 'direct')
+    ? 0 : Math.round(choice.path.distanceM - refM)
   const distanceChange = Math.abs(difference) < 100 ? Math.abs(difference) + ' m' : (Math.abs(difference) / 1000).toFixed(2) + ' km'
   const water = ferryStatus(choice.path)
-  const details = [water && FERRY_LABELS[water], choice.roadRef && '沿 ' + choice.roadRef, choice.bypass && '绕开待核桥隧',
+  const details = [choice.reviewOnly && (choice.path.warning || '通行待核'), water && FERRY_LABELS[water],
+    choice.roadRef && '沿 ' + choice.roadRef, choice.bypass && '绕开待核桥隧',
     Math.abs(difference) >= 10 && '比原路线' + (difference > 0 ? '多 ' : '少 ') + distanceChange].filter(Boolean).join(' · ')
   const diameter = badgeDiameter(number)
   const radius = diameter / 2
@@ -118,7 +121,9 @@ function ChoiceBadge({ map, badge, slot, opened, setDetail }: {
         style={{ width: Math.max(0, Math.hypot(...offset) - radius - 6), background: palette.outline,
           transform: 'rotate(' + Math.atan2(-offset[1], -offset[0]) + 'rad) translateX(' + (radius + 1) + 'px)' }} />
       <button type="button" ref={buttonRef} data-testid="route-choice-badge" data-choice-id={choice.id} data-leg-id={leg.id}
-        aria-label={'路线方案 ' + number} aria-pressed={selected} aria-expanded={opened}
+        data-choice-source={choice.source}
+        data-review-only={choice.reviewOnly || undefined}
+        aria-label={(choice.reviewOnly ? '待核路线 ' : '路线方案 ') + number} aria-pressed={selected} aria-expanded={opened}
         onPointerEnter={(e) => {
           if (e.pointerType === 'touch') return
           cancelTimer()
@@ -128,7 +133,7 @@ function ChoiceBadge({ map, badge, slot, opened, setDetail }: {
         onBlur={(e) => { if (!element.contains(e.relatedTarget as Node | null)) { cancelTimer(); setDetail('leave') } }}
         onClick={() => {
           cancelTimer()
-          useAppStore.getState().selectRouteAlternative(leg.id, choice.id)
+          if (!choice.reviewOnly) useAppStore.getState().selectRouteAlternative(leg.id, choice.id)
           setDetail('pin')
         }}
         className="relative grid cursor-pointer place-items-center rounded-full border-0 bg-transparent p-0 focus-visible:outline-2"
@@ -158,14 +163,16 @@ export function MapRouteChoices({ map, legs, crs, enabled, interactive, styleEpo
     const features: GeoJSON.Feature[] = [], badges: Badge[] = []
     if (enabled) for (const leg of legs) {
       const choices = leg.review?.alternatives
-      if (leg.isPending || leg.isDirectFallback || !choices?.length || (leg.mode !== 'cycle-main' && leg.mode !== 'cycle-frontage')) continue
+      if (leg.isPending || !choices?.length || !isCyclingMode(leg.mode)) continue
       const palette = CYCLING_ROUTE_PALETTE[leg.mode]
       const addLine = (choiceId: string, coordinates: Coord[], distanceM: number) => features.push({
         type: 'Feature', properties: { legId: leg.id, choiceId, color: palette.pale, outline: palette.outline, distanceM },
         geometry: { type: 'LineString', coordinates: coordinates.map(([x, y]) => [x, y]) }
       })
       const original = leg.originalPath ?? leg
-      if (leg.originalPath) addLine('', original.coordinates, original.distanceM)
+      if (leg.originalPath && !leg.originalPath.parts?.some((part) => part.source === 'direct')) {
+        addLine('', original.coordinates, original.distanceM)
+      }
       const originalEdges = new Set(edgeKeys(original.coordinates))
       const edges = choices.map((choice) => edgeKeys(choice.path.coordinates))
       const frequency = new Map<string, number>()
@@ -201,9 +208,16 @@ export function MapRouteChoices({ map, legs, crs, enabled, interactive, styleEpo
       })
     }
     const close = () => setOpen(null)
+    const handleRouteClick = (event: { point: Point }) => {
+      const hit = routeChoiceAt(map, event.point)
+      const preview = hit && badges.find(({ leg, choice }) =>
+        leg.id === hit.legId && choice.id === hit.choiceId && choice.reviewOnly)
+      if (preview) setOpen({ key: preview.key, pinned: true })
+      else close()
+    }
     const moving = () => { dirty = true; close(); setSlots(new Map()) }
     const changed = () => { dirty = true; schedule() }
-    const subscriptions = [map.on('click', close), map.on('movestart', moving), map.on('moveend', changed),
+    const subscriptions = [map.on('click', handleRouteClick), map.on('movestart', moving), map.on('moveend', changed),
       map.on('resize', changed), map.on('idle', schedule), map.on('sourcedata', (event) => {
         if (['planner-route-review', 'planner-route', 'planner-risks'].includes(event.sourceId)) changed()
       })]

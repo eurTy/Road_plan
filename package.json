@@ -1,18 +1,19 @@
 {
   "name": "roadplan-studio",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "description": "RoadPlan Studio (迹路工作台) - Windows 2-in-1 Route Planner & Personal Footprint Workbench",
   "main": "./out/main/index.js",
   "author": "RoadPlan Studio",
   "license": "MIT",
   "scripts": {
     "dev": "electron-vite dev",
-    "build": "electron-vite build",
+    "build": "npm run build:engine && electron-vite build",
+    "build:engine": "node scripts/build-routing-core.mjs",
     "preview": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "node e2e/app.e2e.mjs",
+    "test:e2e": "node e2e/local-go-routing.e2e.mjs",
     "build:win": "npm run build && electron-builder --win",
     "build:win:portable": "npm run build && electron-builder --win portable",
     "build:win:dir": "npm run build && electron-builder --win --dir"

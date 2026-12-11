@@ -13,7 +13,9 @@ export type SegmentStatus = 'draft' | 'hold' | 'accepted' | 'withdrawn'
 
 export type RecordReviewStatus = 'unstarted' | 'hold_only' | 'partial' | 'verified' | 'excluded'
 
-export type RoutingMode = 'cycle-frontage' | 'cycle-main' | 'ferry' | 'freehand'
+export type CyclingStrategy = 'cycle-main' | 'cycle-low-climb' | 'cycle-shortest'
+export type CyclingMode = CyclingStrategy | 'cycle-frontage'
+export type RoutingMode = CyclingMode | 'ferry' | 'freehand'
 
 export type BasemapId = 'osm' | 'cyclosm' | 'strava-heatmap' | 'esri-sat' | 'amap-road' | 'custom'
 
@@ -183,7 +185,7 @@ export interface NogoPoint {
 }
 
 export interface RouteRiskSegment {
-  kind: 'contraflow' | 'tunnel' | 'bridge' | 'steep'
+  kind: 'contraflow' | 'tunnel' | 'bridge' | 'steep' | 'road-access'
   label: string
   distanceM: number
   access?: 'prohibited' | 'unverified'
@@ -206,12 +208,13 @@ export interface FocusedRiskHighlight {
 
 export interface RouteComputeOptions {
   requestKey?: string
+  strategyChange?: true
   climbPreference?: ClimbPreference
   nogos?: NogoPoint[]
   amapReviewKey?: string
 }
 
-export type RouteSource = 'local-brouter' | 'online-brouter' | 'amap-cycling' | 'direct'
+export type RouteSource = 'local-go' | 'local-brouter' | 'online-brouter' | 'amap-cycling' | 'direct'
 
 /** Inclusive coordinate indices in the containing route geometry. */
 export interface RoutePart {
@@ -227,7 +230,7 @@ export interface RoutePart {
 
 export interface RouteReviewOption {
   id: 'current' | 'unverified' | 'alternate' | 'other-mode' | 'bypass' | 'adopted' | 'amap-1' | 'amap-2' | 'amap-3'
-  mode: 'cycle-main' | 'cycle-frontage'
+  mode: CyclingMode
   coordinates: Coord[]
   distanceM: number
   ascentM?: number
@@ -241,11 +244,11 @@ export interface RouteReviewOption {
 }
 
 export interface RouteReviewSection {
-  reason: 'structure' | 'carriageway' | 'national-road-detour' | 'ferry'
+  reason: 'structure' | 'carriageway' | 'national-road-detour' | 'ferry' | 'strategy'
   label: string
   amapUrl: string
   options: RouteReviewOption[]
-  amapCheck?: { status: 'corroborated' | 'detour' | 'national-road' | 'uncertain' | 'unavailable' | 'missing-key'; detail: string }
+  amapCheck?: { status: 'corroborated' | 'detour' | 'national-road' | 'uncertain' | 'rate-limited' | 'unavailable' | 'missing-key'; detail: string }
 }
 
 export type RouteGeometry = Pick<RouteLeg, 'coordinates' | 'distanceM' | 'ascentM' | 'descentM' |
@@ -254,7 +257,8 @@ export type RouteGeometry = Pick<RouteLeg, 'coordinates' | 'distanceM' | 'ascent
 export interface RouteAlternative {
   id: string
   section: number
-  source: 'brouter' | 'amap'
+  source: 'local-go' | 'brouter' | 'amap'
+  reviewOnly?: boolean
   bypass?: boolean
   roadRef?: string
   anchor: [number, number]
@@ -266,6 +270,13 @@ export interface RouteReview extends RouteReviewSection {
   alternatives?: RouteAlternative[]
 }
 
+export interface RoutingIssue {
+  code: 'missing-map' | 'outside-coverage' | 'no-nearby-road' | 'disconnected' |
+    'blocked-stop' | 'blocked-crossing' | 'no-route' | 'unavailable' | 'timeout'
+  /** The one-based stop index within the leg, including its hidden shaping points. */
+  stop?: number
+}
+
 export interface RouteResult {
   coordinates: Coord[]
   distanceM: number
@@ -273,6 +284,11 @@ export interface RouteResult {
   descentM: number
   source: RouteSource
   aborted?: boolean
+  transientFailure?: boolean
+  accessRerouted?: 'amap' | 'prohibition'
+  blockedByProhibition?: boolean
+  routingIssue?: RoutingIssue
+  limitExceededM?: number
   warning?: string
   needsManualVerify?: boolean
   privacySanitized?: boolean
@@ -280,6 +296,18 @@ export interface RouteResult {
   parts?: RoutePart[]
   risks?: RouteRiskSegment[]
   review?: RouteReview
+  strategyEvaluation?: {
+    mode: CyclingStrategy
+    baseline: 'distance-profile' | 'available-routes'
+    baselineDistanceM: number
+    baselineAscentM?: number
+    weightedDistanceM?: number
+    mainRoadRatio?: number
+    unclassifiedDistanceM?: number
+    climbBenefitM?: number
+    elevationComparable?: boolean
+    elevationComparison?: 'absolute' | 'common-sections' | 'unavailable'
+  }
 }
 
 export interface RouteLeg {
@@ -291,12 +319,16 @@ export interface RouteLeg {
   viaCoords?: [number, number][]
   lockedGeometry?: boolean
   mode: RoutingMode
+  requestedMode?: CyclingStrategy
+  strategyIssue?: string
+  limitExceededM?: number
   coordinates: Coord[]
   distanceM: number
   ascentM: number
   descentM: number
   isPending?: boolean
   isDirectFallback?: boolean
+  routingIssue?: RoutingIssue
   needsManualVerify?: boolean
   auditIncomplete?: boolean
   parts?: RoutePart[]
@@ -347,6 +379,27 @@ export interface RoadCandidate {
   coordinates: [number, number][]
 }
 
+export interface RoutingWorkerStats {
+  graphRequests: number
+  amapRequests: number
+  merged: number
+  cacheHits: number
+  alignments: number
+  graphsDecoded: number
+  peakGraph: number
+  graphMillis: number
+  amapMillis: number
+  graphTimeouts: number
+}
+
+export interface BRouterOnlineCheck {
+  outcome: 'route' | 'no-route' | 'http-error' | 'timeout' | 'network-error' | 'invalid-response'
+  checkedAt: number
+  elapsedMs: number
+  httpStatus?: number
+  retryAt?: number
+}
+
 export interface BRouterStatus {
   javaAvailable: boolean
   javaVersion: string | null
@@ -354,6 +407,27 @@ export interface BRouterStatus {
   localRunning: boolean
   localUrl: string
   installedSegments: string[]
+  routingBackend?: 'go' | 'electron'
+  workerStats?: RoutingWorkerStats
+  online?: {
+    publicCheck?: BRouterOnlineCheck
+    backupUrl?: string
+    backupCheck?: BRouterOnlineCheck
+  }
+}
+
+export interface LocalRoadMap {
+  sources: string[]
+  nodes: number
+  segments: number
+  elevation?: string
+}
+
+export interface LocalRoutingStatus {
+  state: 'ready' | 'missing' | 'unavailable' | 'invalid'
+  revision?: string
+  map?: LocalRoadMap
+  additionalMaps?: LocalRoadMap[]
 }
 
 export interface BasemapOverlayConfig {

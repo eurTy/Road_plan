@@ -1,0 +1,9 @@
+services:
+  - name: roadplan-brouter
+    type: web
+    runtime: docker
+    region: singapore
+    plan: 1c-2g
+    dockerContext: .
+    dockerfilePath: deploy/brouter/Dockerfile
+    healthCheckPath: /healthz

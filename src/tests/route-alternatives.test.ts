@@ -115,21 +115,25 @@ describe('number only distinct rideable choices', () => {
   })
 
   it.each([
-    [trunk + ' bridge:name=North Bridge', link + ' bridge:name=Canal Bridge'],
     [trunk, 'highway=primary tunnel=yes'],
     [trunk + ' layer=1', link + ' layer=2'],
-    ['highway=residential name=East Street', 'highway=tertiary name=West Street'],
-    ['highway=primary ref=G228', 'highway=primary ref=S320'],
     [trunk, 'highway=cycleway bridge=yes bicycle=designated'],
-    [trunk, link + ' cycleway:right=track'],
-    [trunk, link + ' bicycle=yes'],
-    [trunk + ' access=destination', link + ' bicycle=permissive']
+    [trunk, link + ' cycleway:right=track']
   ])('preserves positively distinguished paths at equal distance: %s / %s', (left, right) => {
     const north = [base[0], position(50, 6), position(850, 6), base[2]]
     const south = [base[0], position(50, -6), position(850, -6), base[2]]
     const a = tagged(north, left), b = tagged(south, right)
     expect(Math.abs(a.distanceM - b.distanceM)).toBeLessThan(1)
     expect(addRouteAlternative(choices(), a, b, meta)).toBeDefined()
+  })
+
+  it.each([
+    [trunk + ' bridge:name=North Bridge', link + ' bridge:name=Canal Bridge'],
+    ['highway=residential name=East Street', 'highway=tertiary name=West Street'],
+    ['highway=primary ref=G324', 'highway=primary ref=S210'],
+    [trunk, link + ' bicycle=yes']
+  ])('treats nearly parallel roads as one choice when only ordinary tags change: %s / %s', (left, right) => {
+    expect(addRouteAlternative(choices(), tagged(base, left), tagged(parallel, right), meta)).toBeUndefined()
   })
 
   it('uses the actual retained road and its evidence when merging two alternatives', () => {
@@ -164,6 +168,15 @@ describe('number only distinct rideable choices', () => {
     addRouteAlternative(alternatives, distant, base, meta)
     addRouteAlternative(alternatives, distant, short, { ...meta, id: 'second' })
     expect(alternatives).toHaveLength(1)
+  })
+
+  it('does not combine two short ramp deviations into a new corridor', () => {
+    const road = [0, 2100, 2300, 2500, 4100, 4300, 4500, 7800].map((x) => position(x))
+    const ramps = road.map((p, i) => i === 2 || i === 5 ? [p[0], p[1] + 95 / 111000] as Coord : p)
+    const original = tagged(road, 'highway=primary ref=G324')
+    const changed = tagged(ramps, ramps.slice(1).map((_, i) => i === 1 || i === 4
+      ? 'highway=primary_link bridge=yes bicycle=yes cycleway:right=track' : 'highway=primary ref=G324'))
+    expect(addRouteAlternative(choices(), original, changed, meta)).toBeUndefined()
   })
 
   it('retains a short detour which actually bypasses the reviewed crossing', () => {

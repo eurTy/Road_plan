@@ -118,8 +118,7 @@ export function structureReviewWindow(
   }
   const [from, to] = reviewEndpoints(coordinates)
   // A clicked endpoint can be exactly at the first tagged bridge edge. Query
-  // that actual point when no further approach exists on the user's route;
-  // any proposed replacement still has to reach the original graph position.
+  // that actual approach when the route starts on the structure itself.
   if ((first.distanceM >= MIN_APPROACH_M && fastHaversineMeters(...from, ...start) < MIN_APPROACH_M) ||
       (totalM - last.distanceM >= MIN_APPROACH_M && fastHaversineMeters(...end, ...to) < MIN_APPROACH_M)) return
   const middle = Math.floor(risk.coordinates.length / 2)

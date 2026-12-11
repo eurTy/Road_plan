@@ -1,7 +1,7 @@
 /**
  * @file src/main/routing/draft-generator.ts
  * @description 轨迹草线（Draft Candidate）生成器。
- * 按停表断点切分后的子轨迹采样控制点并调用 BRouter 吸附至骑行路网，
+ * 按停表断点切分后的子轨迹采样控制点并吸附至本地骑行路网，
  * 同时校检 `decisions` 撤回锁定哈希（geom_hash）防止已撤回草线复活。
  */
 import crypto from 'crypto'
@@ -9,7 +9,7 @@ import * as turf from '@turf/turf'
 import { computeGeodesicLengthMeters, computeGeometryHash } from '../../shared/geo'
 import type { Coord, FootprintSegment, ParsedTrack, SegmentKind } from '../../shared/types'
 import type { GeoPackageStore } from '../db/geopackage'
-import type { BRouterService } from './brouter-service'
+import type { LocalRoutingService } from './local-routing-service'
 
 function sampleAnchors(coords: [number, number][], maxAnchors = 12): [number, number][] {
   if (coords.length <= 2) return coords
@@ -35,7 +35,7 @@ function sampleAnchors(coords: [number, number][], maxAnchors = 12): [number, nu
  */
 export async function generateDraftCandidates(
   store: GeoPackageStore,
-  brouter: BRouterService,
+  routing: Pick<LocalRoutingService, 'route'>,
   track: ParsedTrack,
   preferMode: 'cycle-frontage' | 'cycle-main'
 ): Promise<{
@@ -64,8 +64,8 @@ export async function generateDraftCandidates(
     let candidateCoords: Coord[] = raw2d
     let notes = `由 ${track.fileName} 第 ${idx + 1} 连续段生成草线`
 
-    const routeRes = await brouter.route(anchors, preferMode)
-    if (routeRes.coordinates.length >= 2) {
+    const routeRes = await routing.route(anchors, preferMode)
+    if (routeRes.source !== 'direct' && routeRes.coordinates.length >= 2) {
       candidateCoords = routeRes.coordinates
     }
     if (routeRes.warning) notes += ` (${routeRes.warning})`

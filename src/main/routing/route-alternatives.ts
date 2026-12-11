@@ -2,8 +2,8 @@ import { geojsonRbush, lineString } from '@turf/turf'
 import { computeDistanceAlongRouteMeters, computeGeodesicLengthMeters, fastHaversineMeters, interpolateRouteCoordinate, pointToSegmentMeters } from '../../shared/geo'
 import { routeGeometry } from '../../shared/route-choices'
 import type { Coord, RouteAlternative, RouteGeometry } from '../../shared/types'
-import { avoidsCyclingCrossing, matchesCyclingPath } from './amap-cycling-review'
-import { distanceSamples, reviewEndpoints, sharedReviewSection } from './local-route-review'
+import { avoidsCyclingCrossing, matchesCyclingPath, usesReviewedCrossing } from './amap-cycling-review'
+import { distanceSamples, sharedReviewSection } from './local-route-review'
 import { compareRoutePaths, retainRoadEvidence, type AuditedGeometry } from './route-equivalence'
 
 const xy = ([x, y]: Coord): [number, number] => [x, y]
@@ -12,12 +12,14 @@ const node = (p: Coord) => p[0].toFixed(6) + ',' + p[1].toFixed(6)
 const sameNode = (a: Coord, b: Coord) => a[0] === b[0] && a[1] === b[1]
 const reviewedBypasses = new WeakMap<RouteGeometry, Coord[]>()
 
+export function bypassesReviewedCrossing(crossing: Coord[], base: Coord[], choice: Coord[]): boolean {
+  return avoidsCyclingCrossing(crossing, choice) && usesReviewedCrossing(crossing, base, 10)
+}
+
 function differentReviewedCrossing(a: RouteGeometry, b: RouteGeometry): boolean {
-  return [[a,b], [b,a]].some(([avoiding, passing]) => {
+  return [[a, b], [b, a]].some(([avoiding, passing]) => {
     const crossing = reviewedBypasses.get(avoiding)
-    if (!crossing || !avoidsCyclingCrossing(crossing, avoiding.coordinates)) return false
-    const section = sharedReviewSection(passing.coordinates, reviewEndpoints(crossing))
-    return !!section && matchesCyclingPath(crossing, section)
+    return crossing && bypassesReviewedCrossing(crossing, passing.coordinates, avoiding.coordinates)
   })
 }
 
@@ -108,38 +110,6 @@ export function anchorReviewCorridor(original: Coord[], window: Coord[]) {
   }
 }
 
-// Only the different stretches are compared. A five-hundred-metre diversion on
-// a hundred-kilometre leg must not disappear inside an overall similarity score.
-function differingStretch(path: Coord[], other: Coord[]): Coord[] {
-  let start = 0, tail = 0
-  const common = Math.min(path.length, other.length)
-  while (start < common && sameNode(path[start], other[start])) start++
-  if (start === common && path.length === other.length) return []
-  while (tail < common - start && sameNode(path[path.length - tail - 1], other[other.length - tail - 1])) tail++
-  return path.slice(Math.max(0, start - 1), Math.min(path.length, path.length - tail + 1))
-}
-
-function progressDifference(path: Coord[], other: Coord[]): { separation: number; point: Coord } {
-  const length = computeGeodesicLengthMeters(path)
-  const scale = length > 0 ? computeGeodesicLengthMeters(other) / length : 0
-  let travelled = 0, offset = 0, at = 1
-  let edge = gap(other[0], other[1])
-  let largest = { separation: 0, point: path[0] }
-  for (let i = 1; i < path.length; i++) {
-    travelled += gap(path[i - 1], path[i])
-    const distance = travelled * scale
-    while (at < other.length - 1 && offset + edge < distance) {
-      offset += edge
-      at++
-      edge = gap(other[at - 1], other[at])
-    }
-    const ratio = edge ? Math.max(0, Math.min(1, (distance - offset) / edge)) : 0
-    const separation = gap(path[i], interpolateRouteCoordinate(other[at - 1], other[at], ratio))
-    if (separation > largest.separation) largest = { separation, point: path[i] }
-  }
-  return largest
-}
-
 function doubledEdges(line: Coord[]): Set<string> {
   const forward = new Set<string>(), doubled = new Set<string>()
   for (let i = 1; i < line.length; i++) {
@@ -178,19 +148,7 @@ export function addRouteAlternative(
   const evidenceRank = (c: Pick<RouteAlternative, 'source' | 'bypass'>, p: RouteGeometry) =>
     (p.parts?.some((part) => part.ferry?.bicycle === 'unknown') ? -4 : 0) + (c.bypass ? 2 : 0) + (c.source === 'amap' ? 1 : 0)
   if (duplicate && evidenceRank(duplicate, duplicate.path) >= evidenceRank(meta, path)) return duplicate
-  const branch = differingStretch(path.coordinates, original), other = differingStretch(original, path.coordinates)
-  let anchor = comparison.kind === 'different' && comparison.point || line[Math.floor(line.length / 2)]
-  if (branch.length >= 2 && other.length >= 2) {
-    const samples = [...distanceSamples(branch, 25), progressDifference(branch, other).point]
-    let separation = offRoad(anchor, other)
-    for (const p of samples) {
-      const offset = offRoad(p, other)
-      if (offset > separation + 0.5) {
-        anchor = p
-        separation = offset
-      }
-    }
-  }
+  const anchor = comparison.kind === 'different' && comparison.point || line[Math.floor(line.length / 2)]
   path.distanceM = Math.round(computeGeodesicLengthMeters(path.coordinates))
   const alternative = { ...meta, anchor: xy(anchor), path }
   if (duplicate) {

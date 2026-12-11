@@ -104,6 +104,13 @@ it('keeps crossing geometry in a draft and checks bicycle carriage on every ferr
   expect(navigationExportIssue([{ ...leg, mode: 'freehand' }])).toBeUndefined()
 })
 
+it('saves the waypoints of an over-limit draft with no invented road geometry', () => {
+  const plan = { ...SAMPLE_PLAN, legs: [{ ...SAMPLE_PLAN.legs[0], coordinates: [], limitExceededM: 270_000 }] }
+  expect(() => buildRouteGpxXml(plan)).toThrow('250 km')
+  expect(buildRouteGeoJson(plan).features[0]).toMatchObject({ geometry: null,
+    properties: { distanceM: 0, limitExceededM: 270_000, waypoints: [[116.39, 39.908], [116.41, 39.908]] } })
+})
+
 it('refuses to invent a cycling connection at independently snapped via points', () => {
   const first = SAMPLE_PLAN.legs[0]
   const second = { ...first, fromIndex: 1, toIndex: 2 }

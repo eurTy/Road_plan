@@ -1,9 +1,14 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { gcj02ToWgs84Coord, wgs84ToGcj02Coord } from '../../shared/coords'
-import { computeDistanceAlongRouteMeters, computeGeodesicLengthMeters, fastHaversineMeters, interpolateRouteCoordinate } from '../../shared/geo'
+import { computeDistanceAlongRouteMeters, computeGeodesicLengthMeters, fastHaversineMeters } from '../../shared/geo'
+import { alignment, matchesCyclingPath, usesReviewedCrossing } from '../../shared/route-alignment'
 import type { Coord, RoutePart, RouteReview, RouteReviewOption } from '../../shared/types'
 import { clipByDistance, distanceSamples, reviewEndpoints, sameReviewPath, type ReviewWindow } from './local-route-review'
 import { followedNationalRoad } from './national-roads'
-import { fetchWithProxy } from './net-fetch'
+import { fetchWithProxy, untilCancelled } from './net-fetch'
+import type { NativeRouting } from './native-routing'
+
+export { avoidsCyclingCrossing, matchesCyclingPath, usesReviewedCrossing, usesRestrictedCarriageway } from '../../shared/route-alignment'
 
 type Check = NonNullable<RouteReview['amapCheck']>
 interface Step {
@@ -11,15 +16,56 @@ interface Step {
   navi?: { walk_type?: string | number; action?: string; assistant_action?: string }
 }
 interface AmapPath { distance?: string | number; duration?: string | number; cost?: { duration?: string | number }; steps?: Step[] }
+interface AmapResponse {
+  status?: string | number
+  infocode?: string | number
+  count?: string | number
+  route?: { paths?: AmapPath[] }
+}
+type BicycleReply = { status: number; data: AmapResponse | null; code: string; limited: boolean }
+export type CyclingQueryCache = Map<string, Promise<BicycleReply>>
+
+const requestIntervalMs = 1050
+const rateLimitBackoffMs = 1250
+const rateLimitCodes = new Set(['10014', '10015', '10019', '10020', '10021'])
+let nextRequestAt = 0
+let requestQueue = Promise.resolve()
+
+function requestBicycleRoute(params: URLSearchParams, signal: AbortSignal) {
+  // Pace AMap lookups across legs and skip requests cancelled while queued.
+  const pending = requestQueue.then(async () => {
+    signal.throwIfAborted()
+    const wait = Math.ceil(nextRequestAt - performance.now())
+    if (wait > 0) await delay(wait, undefined, { signal })
+    signal.throwIfAborted()
+    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(6500)])
+    nextRequestAt = performance.now() + requestIntervalMs
+    const response = await untilCancelled(fetchWithProxy('https://restapi.amap.com/v5/direction/bicycling?' + params,
+      { signal: requestSignal }), requestSignal)
+    requestSignal.throwIfAborted()
+    const data = response.ok ? await untilCancelled(response.json(), requestSignal) as AmapResponse | null : null
+    requestSignal.throwIfAborted()
+    const code = String(data?.infocode ?? '')
+    const limited = response.status === 429 || rateLimitCodes.has(code)
+    if (limited) nextRequestAt = performance.now() + rateLimitBackoffMs
+    return { status: response.status, data, code, limited }
+  })
+  requestQueue = pending.then(() => undefined, () => undefined)
+  return untilCancelled(pending, signal)
+}
+
 const routeIds = ['amap-1', 'amap-2', 'amap-3'] as const
 const gap = (a: Coord, b: Coord) => fastHaversineMeters(a[0], a[1], b[0], b[1])
+const discontinuousRoads = new WeakSet<RouteReviewOption>()
+export const hasContinuousProviderSteps = (choice: RouteReviewOption) => !discontinuousRoads.has(choice)
 
 function readPath(path: AmapPath, index: number, mode: RouteReviewOption['mode'],
-  ends: ReturnType<typeof reviewEndpoints>): RouteReviewOption | undefined {
+  ends: ReturnType<typeof reviewEndpoints>, graphEnds?: ReturnType<typeof reviewEndpoints>, endpointRadiusM = 100): RouteReviewOption | undefined {
   if (!Array.isArray(path?.steps) || !path.steps.length) return
   const coordinates: Coord[] = [], parts: RoutePart[] = []
   let hasFerry = false
   let requiresWalking = false
+  let discontinuous = false
   for (const step of path.steps) {
     if (typeof step?.polyline !== 'string' || !step.polyline.trim()) return
     const codes = step.polyline.split(';').filter(Boolean)
@@ -33,6 +79,9 @@ function readPath(path: AmapPath, index: number, mode: RouteReviewOption['mode']
     const namedFerry = /(?:轮渡|渡轮|渡船|客渡航线)$/.test(name) || /沿[^，。 ]{1,25}(?:轮渡|渡轮)(?=骑行|前行|航行)/.test(instruction)
     const water = type === '30' || boarding || (!type && namedFerry)
     if (water && /停航|停运|仅(?:供|限)行人|(?:禁止|不得|严禁|不允许|不准|不能|不可以?)(?:携带|携|载运)?(?:自行车|非机动车)|(?:自行车|非机动车)(?:禁止|不得|不能|不可以?)(?:上船|登船)/.test(instruction)) return
+    const motorway = /(?:高速公路|高速)(?:主线|匝道)?(?:$|[\/、])/.test(name) && !/辅路|桥下|便道/.test(name)
+    const prohibited = /(?:禁止|严禁|不得|不允许)(?:骑行|自行车|非机动车)|(?:自行车|非机动车)(?:禁止|不得|禁行)/.test(instruction)
+    if (!water && (motorway || prohibited)) return
     for (const [i, code] of codes.entries()) {
       const pair = code.split(',')
       if (pair.length !== 2 || pair.some((v) => !v.trim())) return
@@ -41,6 +90,7 @@ function readPath(path: AmapPath, index: number, mode: RouteReviewOption['mode']
       const point = gcj02ToWgs84Coord([lon, lat])
       const last = coordinates.at(-1)
       if (last && i === 0 && gap(last, point) > (water || parts.at(-1)?.ferry ? 2 : 30)) return
+      if (last && i === 0 && gap(last, point) > 2) discontinuous = true
       if (!last || gap(last, point) > 0.1) coordinates.push(point)
     }
     const walking = type === '20' || /推行|步行|下车|台阶/.test(instruction)
@@ -57,70 +107,19 @@ function readPath(path: AmapPath, index: number, mode: RouteReviewOption['mode']
     }
   }
   const distanceM = Number(path.distance)
-  if (coordinates.length < 2 || !Number.isFinite(distanceM) || distanceM <= 0 ||
-      gap(coordinates[0], ends[0]) > 100 || gap(coordinates.at(-1)!, ends[1]) > 100) return
+  if (coordinates.length < 2 || !Number.isFinite(distanceM) || distanceM <= 0) return
+  // Identical public click queries can snap to a street hundreds of metres
+  // from the pin in both graphs. This narrowly validates the parsed response
+  // against that already-resolved graph endpoint, never against an arbitrary road.
+  if ([coordinates[0], coordinates.at(-1)!].some((p, i) => gap(p, ends[i]) > endpointRadiusM &&
+      (!graphEnds || hasFerry || requiresWalking || gap(p, graphEnds[i]) > 12))) return
   const lengthM = computeGeodesicLengthMeters(coordinates)
   if (Math.abs(lengthM - distanceM) > Math.max(90, distanceM * 0.18)) return
   const seconds = Number(path.duration ?? path.cost?.duration)
-  return { id: routeIds[index], mode, coordinates, distanceM, requiresWalking, hasFerry, parts,
+  const choice = { id: routeIds[index], mode, coordinates, distanceM, requiresWalking, hasFerry, parts,
     durationSeconds: Number.isFinite(seconds) && seconds > 0 ? seconds : undefined }
-}
-
-// Sample by travelled distance and require progress in order. Passing under a bridge
-// at one point, or riding it in reverse, cannot corroborate an entire crossing.
-function alignment(reference: Coord[], path: Coord[], nearM = 25, minimumLengthM = 50, sharedRunM = Infinity): 'matches' | 'away' | 'uncertain' {
-  const lengthM = computeGeodesicLengthMeters(reference)
-  if (lengthM < minimumLengthM || path.length < 2) return 'uncertain'
-  const count = Math.min(80, Math.max(8, Math.ceil(lengthM / 35)))
-  let sample = 0, distanceM = 0, near = 0, far = 0
-  let first: number | undefined, last: number | undefined
-  let runStart: { along: number; matched: number } | undefined, previousMatch = -Infinity
-  for (let i = 1; i < reference.length && sample < count; i++) {
-    const [a, b] = [reference[i - 1], reference[i]]
-    const edgeM = gap(a, b)
-    if (!edgeM) continue
-    for (; sample < count; sample++) {
-      const along = (sample + 0.5) * lengthM / count
-      if (along > distanceM + edgeM) break
-      const p = interpolateRouteCoordinate(a, b, (along - distanceM) / edgeM)
-      const match = computeDistanceAlongRouteMeters([{ coordinates: path }], p[0], p[1])
-      const offset = fastHaversineMeters(p[0], p[1], match.snappedLon, match.snappedLat)
-      if (offset > 70) far++
-      if (Number.isFinite(sharedRunM)) {
-        if (offset > nearM || match.distanceM < previousMatch - 2) runStart = undefined
-        if (offset <= nearM) {
-          runStart ??= { along, matched: match.distanceM }
-          const run = along - runStart.along, progress = match.distanceM - runStart.matched
-          if (run >= sharedRunM && progress >= run * 0.8 && progress <= run * 1.25) return 'matches'
-        }
-        previousMatch = match.distanceM
-      }
-      if (offset > nearM || (last !== undefined && match.distanceM < last - 8)) continue
-      first ??= match.distanceM
-      last = Math.max(last ?? 0, match.distanceM)
-      near++
-    }
-    distanceM += edgeM
-  }
-  if (near / count >= 0.85 && first !== undefined && last !== undefined && last - first >= lengthM * 0.70) return 'matches'
-  return far / count >= 0.80 ? 'away' : 'uncertain'
-}
-
-export function matchesCyclingPath(a: Coord[], b: Coord[]): boolean {
-  return alignment(a, b) === 'matches' && alignment(b, a) === 'matches'
-}
-
-export function avoidsCyclingCrossing(crossing: Coord[], route: Coord[]): boolean {
-  return alignment(crossing, route) === 'away'
-}
-
-/** The same BRouter graph should follow the actual carriageway, not a parallel cycleway. */
-export function usesReviewedCrossing(crossing: Coord[], route: Coord[], toleranceM = 4): boolean {
-  return alignment(crossing, route, toleranceM, 2) === 'matches'
-}
-
-export function usesRestrictedCarriageway(crossing: Coord[], route: Coord[]): boolean {
-  return alignment(crossing, route, 4, 2, 50) === 'matches'
+  if (discontinuous) discontinuousRoads.add(choice)
+  return choice
 }
 
 /** Reuse a local provider result only for the same directed carriageway and its full extent. */
@@ -169,29 +168,68 @@ function jointlyBypassedPortions(crossing: Coord[], paths: RouteReviewOption[]):
   return portions
 }
 
-export async function verifyAmapCycling(window: ReviewWindow, mode: RouteReviewOption['mode'],
-  options: RouteReviewOption[], key: string | undefined, signal: AbortSignal,
-  providerPaths?: RouteReviewOption[], bypassedPortions?: Coord[][]): Promise<Check> {
-  if (!key?.trim()) return { status: 'missing-key', detail: '在搜索框齿轮填入高德 Web 服务 Key 后重算' }
-  const ends = reviewEndpoints(window.coordinates)
+const unavailable = (detail: string): Check => ({ status: 'unavailable', detail })
+const providerFailure = (error: unknown) => unavailable(error instanceof SyntaxError
+  ? '高德返回数据格式有误' : '高德连接失败或超时，可重算此段')
+
+export async function queryAmapCyclingPaths(ends: ReturnType<typeof reviewEndpoints>, mode: RouteReviewOption['mode'],
+  key: string | undefined, signal: AbortSignal, settings: {
+    graphEnds?: ReturnType<typeof reviewEndpoints>; endpointRadiusM?: number
+    cache?: CyclingQueryCache
+  } = {}): Promise<{ candidates: RouteReviewOption[]; complete: boolean } | { failure: Check }> {
+  if (!key?.trim()) return { failure: { status: 'missing-key', detail: '在搜索框齿轮填入高德 Web 服务 Key 后重算' } }
   const [origin, destination] = ends.map((p) => wgs84ToGcj02Coord(p).slice(0, 2).map((v) => v.toFixed(6)).join(','))
   const params = new URLSearchParams({ key: key.trim(), origin, destination, alternative_route: '3', show_fields: 'polyline,cost,navi' })
-  const unavailable = (detail: string): Check => ({ status: 'unavailable', detail })
   try {
-    const response = await fetchWithProxy('https://restapi.amap.com/v5/direction/bicycling?' + params,
-      { signal: AbortSignal.any([signal, AbortSignal.timeout(6500)]) })
-    if (!response.ok) return unavailable(`高德服务未完成请求（HTTP ${response.status}）`)
-    const data = await response.json() as { status?: string; infocode?: string; route?: { paths?: AmapPath[] }; count?: string }
-    if (data.status !== '1') {
-      const code = String(data.infocode ?? '')
-      return unavailable('高德未完成算路' + (/^\d{5}$/.test(code) ? `（${code}）` : ''))
+    // Only the provider response is shared. Each graph route still independently
+    // verifies its direction, carriageway, legal evidence and accepted endpoints.
+    const pair = origin + '>' + destination
+    let pending = settings.cache?.get(pair)
+    if (!pending) {
+      pending = (async () => {
+        const first = await requestBicycleRoute(params, signal)
+        return first.limited ? requestBicycleRoute(params, signal) : first
+      })()
+      settings.cache?.set(pair, pending)
+    }
+    const reply = await pending
+    signal.throwIfAborted()
+    const { data, code, limited, status } = reply
+    if (limited) return { failure: { status: 'rate-limited', detail: '高德请求频率受限，可稍后重新核对' } }
+    if (status < 200 || status >= 300) return { failure: unavailable(`高德服务未完成请求（HTTP ${status}）`) }
+    if (!data || typeof data !== 'object') return { failure: unavailable('高德返回数据格式有误') }
+    const successful = code ? code === '10000' && (data.status == null || String(data.status) === '1') : String(data.status) === '1'
+    if (!successful) {
+      if (['10001', '10009', '10012', '10013'].includes(code)) return { failure: unavailable('请检查高德 Web 服务 Key 和骑行权限') }
+      if (code === '10003' || code === '10044') return { failure: unavailable('高德接口日调用额度已用完') }
+      return { failure: unavailable('高德未完成算路' + (/^\d{5}$/.test(code) ? `（${code}）` : '')) }
     }
     const paths = data.route?.paths
-    if (!Array.isArray(paths) || !paths.length) return { status: 'uncertain', detail: '高德未返回自行车路线' }
-    const candidates = paths.slice(0, 3).flatMap((p, i) => readPath(p, i, mode, ends) ?? [])
+    if (!Array.isArray(paths) || !paths.length) return { failure: { status: 'uncertain', detail: '高德未返回自行车路线' } }
+    const candidates = paths.slice(0, 3).flatMap((p, i) => readPath(p, i, mode, ends, settings.graphEnds, settings.endpointRadiusM) ?? [])
+    if (!candidates.length) return { failure: { status: 'uncertain', detail: '高德路线接道待核' } }
     const complete = candidates.length === paths.length && (!data.count || Number(data.count) === paths.length)
+    return { candidates, complete }
+  } catch (error) {
+    return { failure: providerFailure(error) }
+  }
+}
+
+export async function verifyAmapCycling(window: ReviewWindow, mode: RouteReviewOption['mode'],
+  options: RouteReviewOption[], key: string | undefined, signal: AbortSignal,
+  providerPaths?: RouteReviewOption[], bypassedPortions?: Coord[][], graphEnds?: ReturnType<typeof reviewEndpoints>,
+  native?: Pick<NativeRouting, 'align'>, cache?: CyclingQueryCache): Promise<Check> {
+  const lookup = await queryAmapCyclingPaths(reviewEndpoints(window.coordinates), mode, key, signal, { graphEnds, cache })
+  if ('failure' in lookup) return lookup.failure
+  const { candidates, complete } = lookup
+  try {
     const reference = window.crossing ?? window.coordinates
-    const evidence = candidates.map((p) => alignment(reference, p.coordinates, window.crossing ? 10 : 25))
+    const nearM = window.crossing ? 10 : 25
+    const batch = await native?.align([reference, ...candidates.map((p) => p.coordinates)], candidates.map((_, i) => ({
+      reference: 0, path: i + 1, nearM, minimumLengthM: 50
+    })), signal).catch(() => undefined)
+    signal.throwIfAborted()
+    const evidence = batch?.length === candidates.length ? batch : candidates.map((p) => alignment(reference, p.coordinates, nearM))
     const roads = window.nationalRoad
     const localOptions = [...options]
     for (const [i, candidate] of candidates.entries()) {
@@ -216,13 +254,12 @@ export async function verifyAmapCycling(window: ReviewWindow, mode: RouteReviewO
     }
     if (bypassedPortions && window.reason === 'carriageway' && window.crossing && complete && candidates.length >= 2 &&
         candidates.slice(1).some((choice) => !sameReviewPath(candidates[0], choice)) &&
-        !localOptions.some((p) => p.id === 'current' && p.amapMatched) &&
-        localOptions.some((p) => p.id !== 'current' && p.amapMatched)) {
+        !localOptions.some((p) => p.id === 'current' && p.amapMatched)) {
       bypassedPortions.push(...jointlyBypassedPortions(window.crossing, candidates))
     }
     return { status: 'uncertain', detail: candidates.some((p) => p.requiresWalking || p.hasFerry)
-      ? '高德方案涉及推行或轮渡，连续骑行条件待核实' : '高德路线覆盖或走向不足以确认此段' }
-  } catch {
-    return unavailable('高德连接失败或超时，可重算此段')
+      ? '高德方案涉及推行或轮渡，通行待核' : '高德与路网的通道匹配待核' }
+  } catch (error) {
+    return providerFailure(error)
   }
 }

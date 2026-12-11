@@ -1,27 +1,35 @@
 /**
  * @file src/renderer/src/components/Modals.tsx
  * @description 全局模态弹窗集合：隐私禁区（圆形/多边形）管理、版本快照与回滚、
- * 离线 BRouter 引擎/网格包下载与服务启停控制台，以及脱敏审计交付报告弹窗。
+ * 本地 Go 路网管理，以及脱敏审计交付报告弹窗。
  */
 import React, { useEffect, useState } from 'react'
-import { CheckCircle2, Cpu, Download, History, Play, Shield, Square, Trash2, X } from 'lucide-react'
-import type { PrivacyZone } from '@shared/types'
+import { CheckCircle2, Cpu, Download, History, Shield, Trash2, X } from 'lucide-react'
+import { canPrepareRoutingCoverage } from '@shared/route-choices'
+import type { PrivacyZone, RouteLeg, RouteWaypoint } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
 
-const CHINA_COMMON_SEGMENTS = [
-  { name: 'E115_N35.rd5', label: '华北 / 京津冀 (E115_N35)' },
-  { name: 'E120_N30.rd5', label: '长三角 / 江浙沪 (E120_N30)' },
-  { name: 'E110_N20.rd5', label: '珠三角 / 广深 (E110_N20)' },
-  { name: 'E100_N30.rd5', label: '川渝 / 成都 (E100_N30)' }
-]
+function coverageRequests(legs: RouteLeg[], waypoints: RouteWaypoint[]) {
+  return legs.flatMap((leg) => {
+    if (!canPrepareRoutingCoverage(leg)) return []
+    const from = waypoints[leg.fromIndex]
+    const to = waypoints[leg.toIndex]
+    if (!from || !to) return []
+    const points: [number, number][] = [[from.lon, from.lat], ...(leg.viaCoords ?? []), [to.lon, to.lat]]
+    return [{ legId: leg.id, points }]
+  })
+}
 
 export const Modals: React.FC = () => {
   const activeModal = useAppStore((s) => s.activeModal)
+  const coverageLegId = useAppStore((s) => s.coverageLegId)
   const setActiveModal = useAppStore((s) => s.setActiveModal)
   const project = useAppStore((s) => s.project)
   const setProject = useAppStore((s) => s.setProject)
-  const brouterStatus = useAppStore((s) => s.brouterStatus)
-  const setBRouterStatus = useAppStore((s) => s.setBRouterStatus)
+  const localRouting = useAppStore((s) => s.localRoutingStatus)
+  const setLocalRoutingStatus = useAppStore((s) => s.setLocalRoutingStatus)
+  const legs = useAppStore((s) => s.legs)
+  const waypoints = useAppStore((s) => s.waypoints)
   const lastAuditReport = useAppStore((s) => s.lastAuditReport)
   const setDrawingPrivacyPolygon = useAppStore((s) => s.setDrawingPrivacyPolygon)
   const pushToast = useAppStore((s) => s.pushToast)
@@ -32,14 +40,56 @@ export const Modals: React.FC = () => {
   const [zoneRadius, setZoneRadius] = useState('500')
   const [snapNote, setSnapNote] = useState('')
   const [busy, setBusy] = useState(false)
-
+  const [roadMapJob, setRoadMapJob] = useState<'import' | 'download' | 'retry'>()
+  const [roadMapError, setRoadMapError] = useState<string>()
   useEffect(() => {
-    if (activeModal === 'brouter') {
-      void window.roadplan.getBRouterStatus().then(setBRouterStatus)
+    if (activeModal === 'local-routing') {
+      let active = true
+      const initialStatus = useAppStore.getState().localRoutingStatus
+      void window.roadplan.getLocalRoutingStatus().then((status) => {
+        if (active && useAppStore.getState().localRoutingStatus === initialStatus) setLocalRoutingStatus(status)
+      }).catch(() => { if (active) setRoadMapError('读取路网状态失败，请重新打开离线算路') })
+      return () => { active = false }
     }
-  }, [activeModal])
+  }, [activeModal, setLocalRoutingStatus])
 
   if (activeModal === 'none') return null
+  const requests = activeModal === 'local-routing'
+    ? coverageRequests(legs, waypoints).filter(({ legId }) => !coverageLegId || legId === coverageLegId)
+    : []
+  const preparedMaps = [...(localRouting?.map ? [localRouting.map] : []), ...(localRouting?.additionalMaps ?? [])]
+
+  const prepareRoadMap = async (job: 'import' | 'download') => {
+    setRoadMapError(undefined)
+    setRoadMapJob(job)
+    try {
+      const status = job === 'import' ? await window.roadplan.importLocalRoadMap() :
+        await window.roadplan.prepareLocalRoutingCoverage(requests.map((request) => request.points))
+      if (!status) return
+      setLocalRoutingStatus(status)
+      if (status.state !== 'ready') throw new Error('无法启用离线路网，请重新导入或重试下载')
+      const latest = useAppStore.getState()
+      const submitted = new Map(requests.map(({ legId, points }) => [legId, JSON.stringify(points)]))
+      const stillCurrent = coverageRequests(latest.legs, latest.waypoints)
+        .filter(({ legId, points }) => submitted.get(legId) === JSON.stringify(points))
+      if (!stillCurrent.length) {
+        pushToast('本地路网已启用', 'success')
+        return
+      }
+      setRoadMapJob('retry')
+      await Promise.all(stillCurrent.map(({ legId }) => latest.retryLeg(legId)))
+      const currentLegs = useAppStore.getState().legs
+      const attempted = new Set(stillCurrent.map(({ legId }) => legId))
+      const remaining = currentLegs.filter((leg) => attempted.has(leg.id) && (leg.isDirectFallback || leg.isPending)).length
+      pushToast(remaining ? '路网已更新，部分骑行分段仍未接通' : '路网已更新，已重算相关分段', remaining ? 'warning' : 'success')
+    } catch (error) {
+      const message = error instanceof Error ? error.message : ''
+      setRoadMapError(message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '') ||
+        '无法准备离线路网，请重试或导入 OSM 路网文件')
+    } finally {
+      setRoadMapJob(undefined)
+    }
+  }
 
   const handleSaveCircleZone = async () => {
     const lon = Number(zoneLon)
@@ -78,9 +128,9 @@ export const Modals: React.FC = () => {
                 <History className="w-4 h-4 text-sky-400" /> GeoPackage 版本快照与 SHA-256 回滚
               </>
             )}
-            {activeModal === 'brouter' && (
+            {activeModal === 'local-routing' && (
               <>
-                <Cpu className="w-4 h-4 text-emerald-400" /> 本地 BRouter 离线算路引擎 (Java 17)
+                <Cpu className="w-4 h-4 text-emerald-400" /> 本地 Go 算路
               </>
             )}
             {activeModal === 'audit' && (
@@ -89,7 +139,7 @@ export const Modals: React.FC = () => {
               </>
             )}
           </div>
-          <button onClick={() => setActiveModal('none')} className="text-slate-400 hover:text-white">
+          <button type="button" aria-label="关闭弹窗" onClick={() => setActiveModal('none')} className="text-slate-400 hover:text-white">
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -233,117 +283,49 @@ export const Modals: React.FC = () => {
             </>
           )}
 
-          {activeModal === 'brouter' && brouterStatus && (
-            <>
-              <div className="p-3 rounded bg-neutral-900/70 border border-neutral-700/80 space-y-1.5">
-                <div>
-                  Java 环境：
-                  <span className={brouterStatus.javaAvailable ? 'text-emerald-400' : 'text-rose-400'}>
-                    {brouterStatus.javaAvailable ? `已就绪 (${brouterStatus.javaVersion})` : '未检测到 Java'}
-                  </span>
+          {activeModal === 'local-routing' && (
+            <div className="space-y-3">
+              <div className="space-y-1.5 rounded border border-neutral-700/80 bg-neutral-900/70 p-3">
+                <div data-testid="local-road-map-status" role="status"
+                  className={localRouting?.state === 'ready' ? 'text-emerald-400' : 'text-amber-300'}>
+                  {localRouting ? {
+                    ready: 'Go 引擎已启用',
+                    missing: '还没有可用路网。可以按路线下载或导入 OSM 文件',
+                    invalid: '路网载入失败，请重新导入',
+                    unavailable: '找不到 Go 算路引擎'
+                  }[localRouting.state] : '正在读取路网…'}
                 </div>
-                <div>
-                  BRouter 引擎包：
-                  <span className={brouterStatus.jarInstalled ? 'text-emerald-400' : 'text-amber-400'}>
-                    {brouterStatus.jarInstalled ? '已安装 (brouter.jar)' : '未安装'}
-                  </span>
-                </div>
-                <div>
-                  本地服务状态 (127.0.0.1:17777)：
-                  <span className={brouterStatus.localRunning ? 'text-emerald-400' : 'text-slate-400'}>
-                    {brouterStatus.localRunning ? '运行中（离线算路已接管）' : '未启动（当前使用在线 BRouter）'}
-                  </span>
-                </div>
+                {preparedMaps.map((map, index) => <div key={index} className="space-y-0.5">
+                  <p className="break-all text-neutral-200">{map.sources.join('、')}</p>
+                  <p className="text-neutral-400">{map.segments.toLocaleString('zh-CN')} 条路网边
+                    {map.elevation ? ' · 已载入高程' : ' · 爬坡比较需要地区高程'}</p>
+                </div>)}
+                <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer"
+                  className="text-sky-300 hover:underline">© OpenStreetMap contributors</a>
               </div>
-
-              <div className="flex gap-2">
-                {!brouterStatus.jarInstalled && (
-                  <button
-                    onClick={async () => {
-                      setBusy(true)
-                      try {
-                        setBRouterStatus(await window.roadplan.installBRouterJar())
-                        pushToast('BRouter v1.7.10 引擎下载完成', 'success')
-                      } catch (err) {
-                        pushToast((err as Error).message, 'error')
-                      } finally {
-                        setBusy(false)
-                      }
-                    }}
-                    disabled={busy}
-                    className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium"
-                  >
-                    <Download className="w-3.5 h-3.5" /> 下载官方 BRouter 引擎 (6.7 MB)
+              <div className="flex flex-wrap gap-2">
+                {requests.length > 0 && (
+                  <button type="button" disabled={!!roadMapJob || localRouting?.state === 'unavailable'}
+                    data-testid="prepare-local-coverage"
+                    className="flex items-center gap-1.5 rounded bg-emerald-700 px-3 py-1.5 text-white hover:bg-emerald-600 disabled:opacity-50"
+                    onClick={() => void prepareRoadMap('download')}>
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    {coverageLegId ? '下载本段缺少的路网' : '下载本路线缺少的路网'}
                   </button>
                 )}
-
-                {brouterStatus.jarInstalled && !brouterStatus.localRunning && (
-                  <button
-                    onClick={async () => {
-                      setBusy(true)
-                      try {
-                        setBRouterStatus(await window.roadplan.startLocalBRouter())
-                        pushToast('本地离线 BRouter 已启动', 'success')
-                      } catch (err) {
-                        pushToast((err as Error).message, 'error')
-                      } finally {
-                        setBusy(false)
-                      }
-                    }}
-                    disabled={busy}
-                    className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium"
-                  >
-                    <Play className="w-3.5 h-3.5" /> 启动本地离线引擎
-                  </button>
-                )}
-
-                {brouterStatus.localRunning && (
-                  <button
-                    onClick={async () => {
-                      setBRouterStatus(await window.roadplan.stopLocalBRouter())
-                      pushToast('已停止本地离线引擎', 'info')
-                    }}
-                    className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-medium"
-                  >
-                    <Square className="w-3.5 h-3.5" /> 停止本地引擎
-                  </button>
-                )}
+                <button type="button" disabled={!!roadMapJob || !localRouting || localRouting.state === 'unavailable'}
+                  data-testid="import-local-road-map"
+                  className="rounded bg-neutral-700 px-3 py-1.5 text-white hover:bg-neutral-600 disabled:opacity-50"
+                  onClick={() => void prepareRoadMap('import')}>导入 OSM 路网</button>
               </div>
-
-              <div className="space-y-1.5 pt-2 border-t border-neutral-700/80">
-                <div className="font-medium text-neutral-300">下载国内常用离线 .rd5 路由网格</div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {CHINA_COMMON_SEGMENTS.map((seg) => {
-                    const installed = brouterStatus.installedSegments.includes(seg.name)
-                    return (
-                      <button
-                        key={seg.name}
-                        disabled={busy || installed}
-                        onClick={async () => {
-                          setBusy(true)
-                          try {
-                            setBRouterStatus(await window.roadplan.downloadBRouterSegment(seg.name))
-                            pushToast(`已下载 ${seg.name}`, 'success')
-                          } catch (err) {
-                            pushToast((err as Error).message, 'error')
-                          } finally {
-                            setBusy(false)
-                          }
-                        }}
-                        className={`p-2 rounded border text-left ${
-                          installed
-                            ? 'bg-emerald-950/40 border-emerald-700 text-emerald-300'
-                            : 'bg-neutral-800/80 border-neutral-700 hover:bg-neutral-700'
-                        }`}
-                      >
-                        <div className="font-medium">{seg.label}</div>
-                        <div className="text-[10px] opacity-75">{installed ? '已就绪' : '点击下载'}</div>
-                      </button>
-                    )
-                  })}
-                </div>
-              </div>
-            </>
+              {requests.length > 0 && <p className="text-neutral-400">程序在本机匹配地区，下载公开的 OSM 地区文件，再重算相关分段。</p>}
+              {roadMapJob && <p role="status" className="text-sky-300">
+                {{ download: '正在下载并构建路网…', import: '正在导入路网…', retry: '正在重算相关分段…' }[roadMapJob]}
+              </p>}
+              {roadMapError && <p role="alert" className="break-words text-rose-300">{roadMapError}</p>}
+              <p className="text-neutral-400">支持 .osm.pbf 和 .osm。跨区可同时选择相邻地区文件。
+                高程文件可放在路网文件旁的 elevation 文件夹。</p>
+            </div>
           )}
 
           {activeModal === 'audit' && lastAuditReport && (

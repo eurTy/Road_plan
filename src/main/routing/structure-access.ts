@@ -1,3 +1,4 @@
+import { lineIntersect, lineString, nearestPointOnLine } from '@turf/turf'
 import {
   bearingRadians,
   computeGeodesicLengthMeters,
@@ -19,9 +20,10 @@ type Access = NonNullable<RouteRiskSegment['access']>
 const permitted = /^(yes|designated|permissive|official|public|discouraged)$/
 const denied = /^(no|private|permit|customers|delivery|use_sidepath|use_cycleway|dismount|agricultural|forestry|military|psv|hov|emergency)$/
 const mainRoad = /^(motorway|trunk|primary|secondary|tertiary)(_link)?$/
-const pedestrianWay = /^(footway|pedestrian|steps)$/
 const toleranceM = 20
 const closeAlignmentM = 4
+// Road-graph coordinates can be rounded to microdegrees; adjoining carriageways can be only a few metres apart.
+const sameAxisM = 1
 const matchPadding = 0.0004
 
 export const officialStructureNogos: readonly NogoPoint[] = structureClosures.flatMap(
@@ -78,14 +80,16 @@ function permission(value: string): boolean | undefined {
   if (permitted.test(value)) return true
 }
 
-function taggedAccess(tags: Map<string, string>): Access | undefined {
+export function taggedAccess(tags: Map<string, string>): Access | undefined {
   const highway = tags.get('highway') ?? ''
-  if (/^motorway(_link)?$/.test(highway) || tags.get('motorroad') === 'yes') return 'prohibited'
+  if (/^(motorway(_link)?|steps)$/.test(highway) || /^(yes|true|1)$/.test(tags.get('motorroad') ?? '') ||
+      tags.get('foot') === 'only') return 'prohibited'
+  const pedestrianFacility = highway === 'pedestrian' || tags.get('footway') === 'sidewalk'
   const direction = tags.get('reversedirection') === 'yes' ? 'backward' : 'forward'
   const keys = ['bicycle', 'vehicle', 'access'].flatMap((key) => [key + ':' + direction, key])
   const baseKey = keys.find((key) => tags.has(key))
   const base = baseKey && tags.get(baseKey)
-  const basePermission = base ? permission(base) : pedestrianWay.test(highway) ? undefined : true
+  const basePermission = base ? permission(base) : pedestrianFacility ? undefined : true
   for (const key of keys) {
     const conditional = tags.get(key + ':conditional')
     if (conditional) {
@@ -96,12 +100,22 @@ function taggedAccess(tags: Map<string, string>): Access | undefined {
     if (key === baseKey) break
   }
   if (basePermission === false) return 'prohibited'
-  if ((base && basePermission === undefined) || (pedestrianWay.test(highway) && !basePermission)) return 'unverified'
+  if (basePermission === undefined) return 'unverified'
+}
+
+export function isTrueContraflowTags(tags: string): boolean {
+  const bicycleOneway = /(?:^|\s)oneway:bicycle=(\S+)/.exec(tags)?.[1]
+  if (!bicycleOneway && /\bcycleway(?::(?:left|right))?=opposite(?:_lane|_track)?\b/.test(tags)) return false
+  const rev = /\breversedirection=yes\b/.test(tags)
+  const direction = bicycleOneway ?? /(?:^|\s)oneway=(\S+)/.exec(tags)?.[1]
+  if (direction === '-1' || direction === 'reverse') return !rev
+  return rev && (direction !== undefined ? /^(yes|true|1)$/.test(direction) :
+    /\bjunction=(?:roundabout|circular)\b/.test(tags))
 }
 
 type PreparedClosure = typeof closures[number]
 
-function overlappingCarriageway(route: Coord[], prepared: PreparedClosure, distanceM: number): Coord[] | undefined {
+function overlappingCarriageway(route: Coord[], prepared: PreparedClosure, distanceM: number, minHeadingCos = Math.SQRT1_2): Coord[] | undefined {
   if (!boxesOverlap(bounds(route), prepared.box)) return
   const coordinates: Coord[] = []
   for (let i = 1; i < route.length; i++) {
@@ -110,7 +124,7 @@ function overlappingCarriageway(route: Coord[], prepared: PreparedClosure, dista
     const box = bounds([a, b])
     const heading = bearingRadians(a[0], a[1], b[0], b[1])
     const candidates = prepared.segments.filter((line) =>
-      boxesOverlap(box, line.box) && Math.abs(Math.cos(heading - line.heading)) >= Math.SQRT1_2)
+      boxesOverlap(box, line.box) && Math.abs(Math.cos(heading - line.heading)) >= minHeadingCos)
     if (!candidates.length) continue
     const length = fastHaversineMeters(a[0], a[1], b[0], b[1])
     if (length === 0) continue
@@ -129,13 +143,46 @@ function overlappingCarriageway(route: Coord[], prepared: PreparedClosure, dista
   return coordinates.length > 1 ? coordinates : undefined
 }
 
-function rowRisk(row: StructureAuditRow, relevant: PreparedClosure[]): RouteRiskSegment | undefined {
+/** A ground street can cross a tunnel's projection at a shallow angle. Distinguish
+ * this from an entrance or an untagged length of the restricted carriageway.
+ * Keep the ambiguity if either approach remains on the axis, a portal is nearby,
+ * a graph node joins the two lines, or the road travels along the structure. */
+function crossesStructureAtGroundLevel(road: Coord[], overlap: Coord[], closure: StructureClosure): boolean {
+  if (computeGeodesicLengthMeters(overlap) > 80) return false
+  const roadLine = lineString(road), centre = overlap[Math.floor(overlap.length / 2)]
+  const metres = { units: 'meters' as const }
+  let crossed = false
+  for (const axis of closure.axes) {
+    const line = lineString(axis)
+    if (nearestPointOnLine(line, centre, metres).properties.dist > toleranceM) continue
+    const ends = [axis[0], axis.at(-1)!]
+    if (ends.some((p) => fastHaversineMeters(p[0], p[1], centre[0], centre[1]) < 100) ||
+        [road[0], road.at(-1)!].some((p) => nearestPointOnLine(line, p, metres).properties.dist < 12)) return false
+    const hits = lineIntersect(roadLine, line).features
+    if (hits.length !== 1) return false
+    const hit = hits[0].geometry.coordinates as [number, number]
+    if (fastHaversineMeters(...hit, centre[0], centre[1]) > 80) return false
+    const i = nearestPointOnLine(roadLine, hit, metres).properties.index, j = nearestPointOnLine(line, hit, metres).properties.index
+    const roadEdge = road.slice(i, i + 2), axisEdge = axis.slice(j, j + 2)
+    if (roadEdge.length !== 2 || axisEdge.length !== 2) return false
+    const nearHit = ([x, y]: Coord) => fastHaversineMeters(x, y, ...hit) <= 1
+    if (roadEdge.some(nearHit) && axisEdge.some(nearHit)) return false
+    const heading = ([a, b]: Coord[]) => bearingRadians(a[0], a[1], b[0], b[1])
+    if (Math.abs(Math.sin(heading(roadEdge) - heading(axisEdge))) < Math.sin(Math.PI / 12)) return false
+    crossed = true
+  }
+  return crossed
+}
+
+function rowRisk(row: StructureAuditRow, relevant: PreparedClosure[], neighbouringRoad: (closure: StructureClosure) => Coord[]): RouteRiskSegment | undefined {
   const tags = parseTags(row.tags)
   // A surface sailing does not use the tunnel or bridge carriageway below/above it.
   // Its own bicycle/boarding restrictions are checked from the ferry edge.
   if (tags.get('route') === 'ferry') return
   const kind = structureKind(tags)
   const highway = tags.get('highway')
+  const access = taggedAccess(tags)
+  let nearby: RouteRiskSegment | undefined
   // A policy for a motor carriageway does not extend to a mapped cycleway beside it.
   if (!highway || mainRoad.test(highway)) {
     for (const candidate of relevant) {
@@ -145,23 +192,27 @@ function rowRisk(row: StructureAuditRow, relevant: PreparedClosure[]): RouteRisk
       // A nearby road of a different class can be the ground-level approach or a parallel link.
       const coordinates = overlappingCarriageway(row.slice, candidate, sameRoadClass || !highway ? toleranceM : closeAlignmentM)
       if (!coordinates) continue
-      const identified = kind === closure.kind && sameRoadClass
-      return {
-        kind: closure.kind,
-        access: identified ? 'prohibited' : 'unverified',
-        label: identified ? closure.name + '机动车主线禁止骑行' : closure.name + '附近的行驶车道待核实',
-        sourceUrl: closure.sourceUrl,
-        coordinates,
-        distanceM: Math.round(computeGeodesicLengthMeters(coordinates))
+      if (!kind && highway && !sameRoadClass && !highway.endsWith('_link') && Number(tags.get('layer') ?? 0) === 0 &&
+          !access && (crossesStructureAtGroundLevel(row.slice, coordinates, closure) ||
+            crossesStructureAtGroundLevel(neighbouringRoad(closure), coordinates, closure))) continue
+      const nearbyM = computeGeodesicLengthMeters(coordinates)
+      if (kind === closure.kind && sameRoadClass) {
+        const sameAxis = overlappingCarriageway(row.slice, candidate, sameAxisM, Math.cos(Math.PI / 12))
+        const sharedM = sameAxis ? computeGeodesicLengthMeters(sameAxis) : 0
+        if (sameAxis && sharedM >= nearbyM * 0.8) return {
+          kind, access: 'prohibited', label: closure.name + '机动车主线禁止骑行', sourceUrl: closure.sourceUrl,
+          coordinates: sameAxis, distanceM: Math.round(sharedM)
+        }
       }
+      nearby ??= { kind: closure.kind, access: 'unverified', label: closure.name + '附近的行驶车道待核实',
+        sourceUrl: closure.sourceUrl, coordinates, distanceM: Math.round(nearbyM) }
     }
   }
-  if (!kind) return
-  const access = taggedAccess(tags)
-  if (!access) return
-  const label = kind === 'bridge' ? '桥梁' : '隧道'
+  const riskKind = kind ?? nearby?.kind
+  if (!riskKind || !access || (nearby && access !== 'prohibited')) return nearby
+  const label = !kind ? '该路段' : kind === 'bridge' ? '桥梁' : '隧道'
   return {
-    kind,
+    kind: riskKind,
     access,
     label: label + (access === 'prohibited' ? '禁止骑行' : '骑行条件待核实'),
     coordinates: [...row.slice],
@@ -174,8 +225,30 @@ export function auditStructureAccess(rows: readonly (StructureAuditRow | null)[]
   const relevant = closures.filter(({ box }) => boxesOverlap(routeBox, box))
   const risks: RouteRiskSegment[] = []
   let previous: RouteRiskSegment | undefined
-  for (const row of rows.length > 0 ? rows : [{ distM: 0, tags: '', slice: route }]) {
-    const risk = row ? rowRisk(row, relevant) : undefined
+  const ways = rows.length > 0 ? rows : [{ distM: 0, tags: '', slice: route }]
+  for (const [index, row] of ways.entries()) {
+    // The turn from a service street onto a surface arterial can split the
+    // crossing into two WayTags rows exactly above the underground carriageway.
+    const neighbouringRoad = (closure: StructureClosure) => {
+      const line = [...row!.slice]
+      for (const step of [-1, 1]) {
+        let metres = 0
+        for (let j = index + step; j >= 0 && j < ways.length && metres < 130; j += step) {
+          const next = ways[j]
+          if (!next) break
+          const tags = parseTags(next.tags), highway = tags.get('highway') ?? ''
+          if (!highway || highway === closure.roadClass || highway.endsWith('_link') || structureKind(tags) ||
+              Number(tags.get('layer') ?? 0) !== 0 || taggedAccess(tags)) break
+          const a = step < 0 ? next.slice.at(-1)! : line.at(-1)!, b = step < 0 ? line[0] : next.slice[0]
+          if (a[0] !== b[0] || a[1] !== b[1]) break
+          if (step < 0) line.unshift(...next.slice.slice(0, -1))
+          else line.push(...next.slice.slice(1))
+          metres += next.distM
+        }
+      }
+      return line
+    }
+    const risk = row ? rowRisk(row, relevant, neighbouringRoad) : undefined
     if (risk) {
       const end = previous?.coordinates.at(-1)
       const start = risk.coordinates[0]
@@ -253,12 +326,31 @@ export function carriagewayReviewCrossings(rows: readonly (StructureAuditRow | n
   return crossings
 }
 
-export function structureRetryNogos(risks: RouteRiskSegment[]): NogoPoint[] {
-  return risks.filter(({ access }) => access === 'prohibited').slice(0, 12).flatMap((risk, i) => {
+export function structureRetryNogos(risks: readonly (Pick<RouteRiskSegment, 'access' | 'coordinates'> &
+  Partial<Pick<RouteRiskSegment, 'label' | 'sourceUrl'>>)[]): NogoPoint[] {
+  const nogos = risks.filter(({ access }) => access === 'prohibited').slice(0, 12).flatMap((risk, i) => {
     const coordinates = risk.coordinates
     const middle = Math.floor(coordinates.length / 2)
     if (!middle) return []
     const [lon, lat] = interpolateRouteCoordinate(coordinates[middle - 1], coordinates[middle], 0.5)
     return [{ id: 'structure-access-' + i, lon, lat, radiusM: 6 }]
   })
+  for (const closure of structureClosures) {
+    if (!closure.retryBothDirections || !risks.some((risk) => risk.access === 'prohibited' &&
+      risk.label === closure.name + '机动车主线禁止骑行' && risk.sourceUrl === closure.sourceUrl)) continue
+    for (const [index, axis] of closure.axes.entries()) {
+      // Put the gate on the longest segment, away from the portal and parallel access roads.
+      let longest = 0
+      let centre = axis[0]
+      for (let i = 1; i < axis.length; i++) {
+        const a = axis[i - 1], b = axis[i]
+        const length = fastHaversineMeters(a[0], a[1], b[0], b[1])
+        if (length <= longest) continue
+        longest = length
+        centre = interpolateRouteCoordinate(a, b, 0.5)
+      }
+      nogos.push({ id: `${closure.id}-bore-${index}`, lon: centre[0], lat: centre[1], radiusM: 6 })
+    }
+  }
+  return nogos
 }

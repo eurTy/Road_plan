@@ -43,11 +43,9 @@ const api: RoadPlanAPI = {
   searchPlace: (query, options) => ipcRenderer.invoke(IPC.PLACE_SEARCH, query, options),
   openStravaHeatmapWindow: (view) => ipcRenderer.invoke(IPC.STRAVA_OPEN_HEATMAP, view),
 
-  getBRouterStatus: () => ipcRenderer.invoke(IPC.BROUTER_STATUS),
-  installBRouterJar: () => ipcRenderer.invoke(IPC.BROUTER_INSTALL_JAR),
-  downloadBRouterSegment: (segmentName) => ipcRenderer.invoke(IPC.BROUTER_DOWNLOAD_SEGMENT, segmentName),
-  startLocalBRouter: () => ipcRenderer.invoke(IPC.BROUTER_START_LOCAL),
-  stopLocalBRouter: () => ipcRenderer.invoke(IPC.BROUTER_STOP_LOCAL)
+  getLocalRoutingStatus: () => ipcRenderer.invoke(IPC.LOCAL_ROUTING_STATUS),
+  importLocalRoadMap: () => ipcRenderer.invoke(IPC.LOCAL_ROUTING_IMPORT),
+  prepareLocalRoutingCoverage: (routes) => ipcRenderer.invoke(IPC.LOCAL_ROUTING_PREPARE_COVERAGE, routes)
 }
 
 contextBridge.exposeInMainWorld('roadplan', api)

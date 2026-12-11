@@ -1,12 +1,13 @@
 /**
  * @file src/renderer/src/components/PlannerSidebar.tsx
  * @description 路书规划模式侧边栏面板。
- * 提供路线名称编辑、全局与分段骑行策略切换（辅路/主路/渡轮/手绘）、爬坡偏好与避让点管理、
+ * 提供路线名称编辑、全局骑行策略切换、分段重算与避让点管理、
  * 途经点顺序调整/插点/合并/返程、风险路段定位审计、码表路点提示管理及 GPX/FIT/GeoJSON 导出。
  */
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import {
   AlertTriangle,
+  ArrowUpRight,
   ArrowUpDown,
   Ban,
   Check,
@@ -17,6 +18,7 @@ import {
   Flag,
   GitMerge,
   GripVertical,
+  Milestone,
   Mountain,
   Pencil,
   Plus,
@@ -29,61 +31,128 @@ import {
   X
 } from 'lucide-react'
 import { wgs84ToGcj02Coord } from '@shared/coords'
-import { navigationExportIssue, resolveRiskDistanceSpan } from '@shared/geo'
+import { navigationExportIssue, resolveRiskDistanceSpan, ROUTE_LEG_LIMIT_M, ROUTE_LEG_LIMIT_MESSAGE } from '@shared/geo'
 import { footprintDraftRuns, measureCompletedRoutes, measuredRiskSpan } from '@shared/route-measurements'
 import { ferryStatus } from '@shared/route-ferry'
+import { AMAP_BICYCLING_PROFILE, canPrepareRoutingCoverage, isCyclingMode, lacksRoutingCoverage } from '@shared/route-choices'
 import { LegFerry } from './LegFerry'
-import { CUE_TYPE_META, inferCueTypeFromText } from '@shared/opacity'
-import type { ClimbPreference, CuePoint, RouteRiskSegment, RoutingMode } from '@shared/types'
+import { CUE_TYPE_META, CYCLING_ROUTE_PALETTE, inferCueTypeFromText } from '@shared/opacity'
+import type { CuePoint, CyclingStrategy, RouteLeg, RouteRiskSegment, RoutingIssue, RoutingMode } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
 import { RouteReviewCard } from './RouteReviewCard'
 
-const MODE_LABELS: Record<RoutingMode, string> = {
+const STRATEGIES = [
+  { mode: 'cycle-main', label: '大路优先', icon: Milestone },
+  { mode: 'cycle-low-climb', label: '最小爬坡', icon: Mountain },
+  { mode: 'cycle-shortest', label: '最近距离', icon: ArrowUpRight }
+] as const
+
+const LEG_LABELS: Record<RoutingMode, string> = {
   'cycle-frontage': '骑行 · 辅路优先',
-  'cycle-main': '骑行 · 顺畅主路',
+  'cycle-main': '骑行 · 大路优先',
+  'cycle-low-climb': '骑行 · 最小爬坡',
+  'cycle-shortest': '骑行 · 最近距离',
   ferry: '水上段（手绘）',
   freehand: '手绘折线 (Survey)'
 }
-const POINT_MODE_LABELS: Record<RoutingMode, string> = {
-  'cycle-frontage': '辅路', 'cycle-main': '大路', ferry: '水上（手绘）', freehand: '手绘'
+
+const ROUTING_ISSUE_LABELS: Record<RoutingIssue['code'], string> = {
+  'missing-map': '缺少路网',
+  'outside-coverage': '缺少路网',
+  'no-nearby-road': '附近无可骑道路',
+  disconnected: '路网未接通',
+  'blocked-stop': '点位在避让范围内',
+  'blocked-crossing': '桥隧禁止骑行',
+  'no-route': '无可骑路线',
+  unavailable: '算路暂不可用',
+  timeout: '算路超时'
 }
 
-function WaypointMode({ index, mode, last }: { index: number; mode?: RoutingMode; last?: boolean }) {
-  const setMode = useAppStore((s) => s.setWaypointMode)
-  const defaultMode = useAppStore((s) => s.defaultRoutingMode)
-  const labels = last ? POINT_MODE_LABELS : MODE_LABELS
-  return <select data-waypoint-mode={index} aria-label={`第 ${index + 1} 个点的出发策略`}
-    title={last ? '下一段的算路策略' : '调整从此点出发的路段'}
-    value={mode ?? ''} onChange={(e) => void setMode(index, e.target.value as RoutingMode || undefined)}
-    className="min-w-0 max-w-full rounded border border-neutral-600 bg-neutral-900 px-1 py-0.5 text-[11px] text-neutral-200 focus-visible:outline">
-    {last && <option value="">{labels[defaultMode]}（默认）</option>}
-    {(Object.keys(labels) as RoutingMode[]).map((m) => <option key={m} value={m}>{labels[m]}</option>)}
-  </select>
+function failureLabel(leg: RouteLeg): string {
+  if (leg.routingIssue) return ROUTING_ISSUE_LABELS[leg.routingIssue.code]
+  const warning = leg.warning ?? ''
+  if (leg.risks?.some((risk) => risk.access)) return '桥隧通行受限'
+  if (warning.includes('轮渡未允许普通自行车登船')) return '轮渡通行受限'
+  if (warning.includes('超时')) return '算路超时'
+  if (/连接失败|暂时繁忙|暂未响应|服务不可用/.test(warning)) return '服务暂不可用'
+  if (/未覆盖.*途经点/.test(warning)) return '途经点未接通'
+  if (/暂无算路数据/.test(warning)) return '缺少路网数据'
+  if (/隐私区/.test(warning)) return '隐私区未接通'
+  if (/请先启动离线/.test(warning)) return '离线服务未启动'
+  return '本段未接通'
+}
+
+const exceedsSegmentLimit = (leg: RouteLeg) => isCyclingMode(leg.mode) &&
+  (leg.limitExceededM != null || leg.distanceM > ROUTE_LEG_LIMIT_M)
+
+function legStatus(leg: RouteLeg, measured: ReturnType<typeof measureCompletedRoutes>['legs'][number]): string {
+  if (!measured.hasPath) return leg.isPending || exceedsSegmentLimit(leg) ? '' : failureLabel(leg)
+  const distance = (measured.distanceM / 1000).toFixed(2) + ' km'
+  return measured.complete ? distance : '已算 ' + distance + ' · ' + failureLabel(leg)
+}
+
+function LegStrategy({ leg, index }: { leg: RouteLeg; index: number }) {
+  const changeMode = useAppStore((s) => s.setLegMode)
+  const busy = useAppStore((s) => s.isLegRouting(leg.id))
+  if (!isCyclingMode(leg.mode)) {
+    return <span data-leg-mode={leg.mode} className="truncate text-[11px] text-neutral-300">{LEG_LABELS[leg.mode]}</span>
+  }
+  const intended = leg.requestedMode ?? leg.mode
+  const awaiting = leg.requestedMode !== undefined && leg.requestedMode !== leg.mode
+  const color = CYCLING_ROUTE_PALETTE[intended]
+  const changeStatus = (awaiting || leg.strategyIssue) ? [LEG_LABELS[leg.mode], leg.strategyIssue].filter(Boolean).join('。') : undefined
+  const amapFallback = leg.parts?.some((part) => part.source === 'amap-cycling' && part.profile === AMAP_BICYCLING_PROFILE)
+  return <>
+    <div className="relative min-w-0">
+      <select aria-label={`第 ${index + 1} 段骑行策略`} data-leg-mode={leg.mode} value={intended}
+        title={changeStatus} aria-description={changeStatus}
+        onChange={(event) => void changeMode(index, event.target.value as CyclingStrategy)}
+        style={{ color: color.pale, borderColor: color.outline + '80' }}
+        className="max-w-full appearance-none cursor-pointer rounded border bg-neutral-900 py-0.5 pl-1.5 pr-5 text-[11px] focus-visible:outline">
+        {intended === 'cycle-frontage' && <option value="cycle-frontage" disabled hidden>{LEG_LABELS[intended]}</option>}
+        {STRATEGIES.map(({ mode }) => <option key={mode} value={mode}>{LEG_LABELS[mode]}</option>)}
+      </select>
+      <ChevronDown aria-hidden="true" style={{ color: color.pale }} className="pointer-events-none absolute right-1 top-1/2 h-3 w-3 -translate-y-1/2" />
+    </div>
+    {!exceedsSegmentLimit(leg) && !busy && changeStatus && <span
+      data-testid={`leg-strategy-status-${index}`} title={changeStatus}
+      className="shrink-0 text-[10px] text-amber-300">待重算</span>}
+    {!leg.isDirectFallback && leg.parts?.some((part) => part.source === 'amap-cycling') &&
+      <span className="shrink-0 text-[10px] text-neutral-400"
+        data-testid={amapFallback ? `leg-amap-fallback-${index}` : undefined}
+        title={amapFallback ? '高德普通自行车算路，采用高德的骑行策略' : undefined}>{amapFallback ? '高德兜底' : '高德'}</span>}
+    {!leg.isDirectFallback && leg.parts?.some((part) => part.source === 'local-go') &&
+      <span className="shrink-0 text-[10px] text-neutral-400" data-testid={`leg-local-go-${index}`}>本地 Go</span>}
+  </>
 }
 
 function LegRetry({ legId, index }: { legId: string; index: number }) {
   const busy = useAppStore((s) => s.isLegRouting(legId))
   const retry = useAppStore((s) => s.retryLeg)
-  return <button type="button" data-testid={`retry-leg-${index}`} title="重算本段"
+  const [seconds, setSeconds] = useState(0)
+  useEffect(() => {
+    if (!busy) return
+    const start = Date.now()
+    setSeconds(0)
+    const timer = window.setInterval(() => setSeconds(Math.floor((Date.now() - start) / 1000)), 1000)
+    return () => window.clearInterval(timer)
+  }, [busy, legId])
+  return <>{busy && <span data-testid={`leg-progress-${index}`} className="text-[11px] text-emerald-400 tabular-nums">
+    {seconds >= 3 ? `算路中 ${seconds} 秒` : '算路中…'}
+  </span>}<button type="button" data-testid={`retry-leg-${index}`} title="重算本段"
     aria-label={`重算第 ${index + 1} 段`} aria-busy={busy} disabled={busy} onClick={() => void retry(legId)}
     className="grid h-6 w-6 shrink-0 place-items-center rounded text-neutral-400 hover:bg-neutral-700 hover:text-white focus-visible:outline disabled:opacity-50">
     <RotateCcw aria-hidden="true" className={'h-3.5 w-3.5' + (busy ? ' motion-safe:animate-spin' : '')} />
-  </button>
+  </button></>
 }
-
-const CLIMB_PREF_OPTIONS: Array<{ value: ClimbPreference; label: string; desc: string }> = [
-  { value: 'flat', label: '避坡平缓', desc: '加重爬坡惩罚，优先绕行平缓路段' },
-  { value: 'balanced', label: '均衡标准', desc: '兼顾爬升与绕行距离' },
-  { value: 'climber', label: '爬坡挑战', desc: '降低坡度惩罚，允许直接翻越山岭' }
-]
 
 export const PlannerSidebar: React.FC = () => {
   const routeName = useAppStore((s) => s.routeName)
   const setRouteName = useAppStore((s) => s.setRouteName)
   const defaultRoutingMode = useAppStore((s) => s.defaultRoutingMode)
   const setDefaultRoutingMode = useAppStore((s) => s.setDefaultRoutingMode)
-  const climbPreference = useAppStore((s) => s.climbPreference)
-  const setClimbPreference = useAppStore((s) => s.setClimbPreference)
+  const setCyclingStrategy = useAppStore((s) => s.setCyclingStrategy)
+  const [strategyScope, setStrategyScope] = useState<'all' | 'next'>('all')
   const nogoPoints = useAppStore((s) => s.nogoPoints)
   const addNogoPoint = useAppStore((s) => s.addNogoPoint)
   const removeNogoPoint = useAppStore((s) => s.removeNogoPoint)
@@ -92,6 +161,10 @@ export const PlannerSidebar: React.FC = () => {
   const restoreDismissedRisks = useAppStore((s) => s.restoreDismissedRisks)
   const waypoints = useAppStore((s) => s.waypoints)
   const legs = useAppStore((s) => s.legs)
+  const intendedModes = new Set(legs.filter((leg) => isCyclingMode(leg.mode)).map((leg) => leg.requestedMode ?? leg.mode))
+  const allManual = strategyScope === 'all' && legs.length > 0 && !intendedModes.size
+  const selectedStrategy = strategyScope === 'next' || !legs.length
+    ? waypoints.at(-1)?.nextMode ?? defaultRoutingMode : intendedModes.size === 1 ? [...intendedModes][0] : undefined
   const roadLabels = legs.map(({ parts }) => {
     const refs: string[] = []
     for (const { roadRef } of parts ?? []) {
@@ -123,6 +196,7 @@ export const PlannerSidebar: React.FC = () => {
   const setDrawingFreehand = useAppStore((s) => s.setDrawingFreehand)
   const getRoutePlan = useAppStore((s) => s.getRoutePlan)
   const setProject = useAppStore((s) => s.setProject)
+  const setActiveModal = useAppStore((s) => s.setActiveModal)
   const pushToast = useAppStore((s) => s.pushToast)
   const focusRiskSegment = useAppStore((s) => s.focusRiskSegment)
   const focusedRisk = useAppStore((s) => s.focusedRisk)
@@ -262,6 +336,8 @@ export const PlannerSidebar: React.FC = () => {
   }
 
   const qualitySummary = React.useMemo(() => {
+    let missingCoverageCount = 0
+    let unconnectedCount = 0
     let directFallbackCount = 0
     let pendingCount = 0
     let incompleteAuditCount = 0
@@ -271,7 +347,11 @@ export const PlannerSidebar: React.FC = () => {
     let bridgeCount = 0
     let steepCount = 0
     for (const [i, l] of legs.entries()) {
-      if (l.isDirectFallback) directFallbackCount++
+      if (!l.isPending && l.isDirectFallback && !exceedsSegmentLimit(l)) {
+        if (lacksRoutingCoverage(l.routingIssue)) missingCoverageCount++
+        else if (l.coordinates.length < 2) unconnectedCount++
+        else directFallbackCount++
+      }
       if (l.isPending) pendingCount++
       if (l.auditIncomplete && !l.isDirectFallback) incompleteAuditCount++
       if (l.warning && !l.isDirectFallback && !l.isPending) routingWarningCount++
@@ -282,7 +362,8 @@ export const PlannerSidebar: React.FC = () => {
         else if (r.kind === 'steep') steepCount++
       }
     }
-    return { directFallbackCount, pendingCount, incompleteAuditCount, routingWarningCount, contraflowCount, tunnelCount, bridgeCount, steepCount }
+    return { missingCoverageCount, unconnectedCount, directFallbackCount, pendingCount, incompleteAuditCount,
+      routingWarningCount, contraflowCount, tunnelCount, bridgeCount, steepCount }
   }, [legs, displayedRisks])
 
   const toggleLegForMerge = (idx: number) => {
@@ -363,6 +444,16 @@ export const PlannerSidebar: React.FC = () => {
                 算路提示 {qualitySummary.routingWarningCount} 段
               </span>
             )}
+            {qualitySummary.missingCoverageCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-500/50 text-amber-300">
+                缺少路网 {qualitySummary.missingCoverageCount} 段
+              </span>
+            )}
+            {qualitySummary.unconnectedCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-rose-950/80 border border-rose-500/60 text-rose-300">
+                未接通 {qualitySummary.unconnectedCount} 段
+              </span>
+            )}
             {qualitySummary.directFallbackCount > 0 && (
               <span className="px-1.5 py-0.5 rounded bg-rose-950/80 border border-rose-500/60 text-rose-300 font-medium">
                 直连 {qualitySummary.directFallbackCount} 段
@@ -402,44 +493,30 @@ export const PlannerSidebar: React.FC = () => {
           </div>
         )}
 
-        {/* Default Mode & Tools */}
-        <div className="space-y-1.5">
-          <label htmlFor="planner-routing-mode" className="block text-[11px] text-neutral-400">新路段策略</label>
-          <select
-            id="planner-routing-mode"
-            value={defaultRoutingMode}
-            onChange={(e) => setDefaultRoutingMode(e.target.value as RoutingMode)}
-            className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1.5 text-xs focus:outline-none focus:border-emerald-500"
-          >
-            {(Object.keys(MODE_LABELS) as RoutingMode[]).map((m) => (
-              <option key={m} value={m}>
-                {MODE_LABELS[m]}
-              </option>
-            ))}
-          </select>
-        </div>
-
         <div className="space-y-1">
-          <label className="text-[11px] text-neutral-400 flex items-center gap-1">
-            <Mountain className="w-3 h-3 text-amber-400" /> 辅路爬坡偏好
-          </label>
-          <div className="grid grid-cols-3 gap-1 bg-neutral-900/85 p-1 rounded border border-neutral-700/80">
-            {CLIMB_PREF_OPTIONS.map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                data-climb-pref={opt.value}
-                title={opt.desc}
-                onClick={() => void setClimbPreference(opt.value)}
-                className={`py-1 rounded text-[11px] font-medium transition ${
-                  climbPreference === opt.value
-                    ? 'bg-emerald-600 text-white shadow-sm'
-                    : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-700/70'
-                }`}
-              >
-                {opt.label}
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] text-neutral-300">{strategyScope === 'all' && intendedModes.size > 1 ? '骑行策略 · 分段设置' : '骑行策略'}</span>
+            <div role="group" aria-label="策略应用范围" className="inline-flex rounded border border-neutral-700/80 bg-neutral-900 p-0.5">
+              {(['all', 'next'] as const).map((scope) => <button type="button" key={scope} data-strategy-scope={scope}
+                aria-pressed={strategyScope === scope} onClick={() => setStrategyScope(scope)}
+                className={'rounded px-2 py-0.5 text-[10px] font-medium focus-visible:outline ' +
+                  (strategyScope === scope ? 'bg-neutral-600 text-white' : 'text-neutral-400 hover:text-white')}>
+                {scope === 'all' ? '全程' : '下一段'}
+              </button>)}
+            </div>
+          </div>
+          <div role="group" aria-label="骑行路线策略" className="grid grid-cols-3 gap-1">
+            {STRATEGIES.map(({ mode, label, icon: Icon }) => {
+              const { active, outline, ink, pale } = CYCLING_ROUTE_PALETTE[mode]
+              const selected = selectedStrategy === mode
+              return <button type="button" key={mode} data-cycling-strategy={mode} aria-pressed={selected}
+                disabled={allManual} title={allManual ? '当前路书没有可切换的骑行分段' : undefined}
+                onClick={() => strategyScope === 'all' ? void setCyclingStrategy(mode) : setDefaultRoutingMode(mode)}
+                style={{ color: selected ? ink : pale, borderColor: selected ? active : outline + '70', backgroundColor: selected ? pale : undefined }}
+                className="flex min-h-7 items-center justify-center gap-1 rounded border bg-neutral-900 text-xs font-semibold hover:brightness-110 focus-visible:outline disabled:opacity-45">
+                <Icon aria-hidden="true" className="h-3.5 w-3.5" />{label}
               </button>
-            ))}
+            })}
           </div>
         </div>
 
@@ -610,7 +687,7 @@ export const PlannerSidebar: React.FC = () => {
 
           {waypoints.length === 0 ? (
             <div className="p-3 rounded-lg bg-neutral-900/55 border border-dashed border-neutral-600 text-neutral-400 text-[11px] leading-relaxed">
-              点击地图添加起点和途经点
+              双击地图设起点，单击添加途经点
             </div>
           ) : (
             <div className="space-y-1.5">
@@ -670,7 +747,6 @@ export const PlannerSidebar: React.FC = () => {
                       </div>
                     </div>
                     <div className="flex items-center gap-0.5 shrink-0">
-                      {!legs[idx] && <WaypointMode index={idx} mode={wp.nextMode} last />}
                       <button
                         onClick={() => void reorderWaypoints(idx, idx - 1)}
                         disabled={idx === 0}
@@ -710,7 +786,7 @@ export const PlannerSidebar: React.FC = () => {
                               className="accent-emerald-500 shrink-0 cursor-pointer"
                             />
                           )}
-                          <WaypointMode index={idx} mode={legs[idx].mode} />
+                          <LegStrategy leg={legs[idx]} index={idx} />
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           {(insertModeOpen || pendingInsertLegIndex !== null) && (
@@ -730,14 +806,25 @@ export const PlannerSidebar: React.FC = () => {
                           )}
                           <span title={legs[idx].warning || (legs[idx].auditIncomplete ? '道路标签或高程资料不全' : undefined)}
                             className={'tabular-nums text-[11px] ' + (legs[idx].isDirectFallback ? 'text-rose-300' : 'text-neutral-400')}>
-                            {measurements.legs[idx].hasPath
-                              ? (measurements.legs[idx].complete ? '' : '已算 ') + (measurements.legs[idx].distanceM / 1000).toFixed(2) + ' km'
-                              : legs[idx].isPending ? '待算' : legs[idx].risks?.some((risk) => risk.access) ? '桥隧通行受限'
-                              : legs[idx].warning?.includes('轮渡未允许普通自行车登船') ? '轮渡通行受限' : '待重算'}
+                            {legStatus(legs[idx], measurements.legs[idx])}
                           </span>
                           <LegRetry legId={legs[idx].id} index={idx} />
                         </div>
                       </div>
+                      {canPrepareRoutingCoverage(legs[idx]) && (
+                        <button type="button" onClick={() => setActiveModal('local-routing', legs[idx].id)}
+                          className="self-start rounded text-[11px] text-sky-300 underline underline-offset-2 focus-visible:outline">
+                          补齐路网
+                        </button>
+                      )}
+                      {(exceedsSegmentLimit(legs[idx]) || legs[idx].strategyIssue === ROUTE_LEG_LIMIT_MESSAGE) && <div data-testid={`leg-limit-${idx}`}
+                        data-limit-exceeded-m={legs[idx].limitExceededM}
+                        className="flex flex-wrap items-center gap-1 text-[11px] text-amber-300">
+                        {legs[idx].strategyIssue === ROUTE_LEG_LIMIT_MESSAGE && !exceedsSegmentLimit(legs[idx]) && '所选策略'}
+                        {ROUTE_LEG_LIMIT_MESSAGE}
+                        <button type="button" onClick={() => setPendingInsertLegIndex(idx)} aria-label="就近添加途经点"
+                          className="rounded underline underline-offset-2 focus-visible:outline">就近加点</button>
+                      </div>}
                       {roadLabels[idx] && <span className="block text-[10px] text-emerald-400">{roadLabels[idx]}</span>}
                       <LegFerry leg={legs[idx]} index={idx} />
                       {!legs[idx].isPending && legs[idx].review && (

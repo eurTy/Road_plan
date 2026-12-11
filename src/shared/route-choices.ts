@@ -1,4 +1,19 @@
-import type { RouteGeometry } from './types'
+import type { CyclingMode, RouteGeometry, RouteLeg, RoutingIssue, RoutingMode } from './types'
+
+export const AMAP_BICYCLING_PROFILE = 'amap-bicycling'
+
+export function isCyclingMode(mode: RoutingMode): mode is CyclingMode {
+  return mode === 'cycle-main' || mode === 'cycle-low-climb' || mode === 'cycle-shortest' || mode === 'cycle-frontage'
+}
+
+export function lacksRoutingCoverage(issue: RoutingIssue | undefined): boolean {
+  return issue?.code === 'missing-map' || issue?.code === 'outside-coverage'
+}
+
+export function canPrepareRoutingCoverage(leg: RouteLeg): boolean {
+  return !leg.isPending && isCyclingMode(leg.mode) &&
+    (lacksRoutingCoverage(leg.routingIssue) || leg.routingIssue?.code === 'disconnected')
+}
 
 /** Copy all path-dependent fields together, including absent warnings and risks. */
 export function routeGeometry(path: RouteGeometry): RouteGeometry {

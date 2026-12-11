@@ -1,0 +1,34 @@
+{
+	admin off
+	auto_https off
+}
+
+(router) {
+	reverse_proxy 127.0.0.1:17777 {
+		transport http {
+			dial_timeout 500ms
+			response_header_timeout 17s
+		}
+	}
+}
+
+http://:{$PORT:10000} {
+	@routing {
+		path /brouter
+		method GET
+	}
+	handle @routing {
+		uri query {
+			profile cycling-distance
+			format geojson
+		}
+		import router
+	}
+	handle /healthz {
+		rewrite * /brouter?lonlats=119.3009,26.0818%7C119.3346,26.0862&profile=cycling-distance&profile:roadplan_strategy=0&format=geojson
+		import router
+	}
+	handle {
+		respond 404
+	}
+}

@@ -4,7 +4,7 @@
  * 桥接渲染进程调用与本地能力，涵盖：
  * - GeoPackage 足迹台账的打开、新建、保存与快照回滚
  * - FIT / GPX / TCX / ZIP 轨迹批量导入与待核草线生成
- * - BRouter 实时算路、防抖预览中止、Overpass 辅路检索与多源地名搜索
+ * - 本地 Go 算路、防抖预览中止、Overpass 辅路检索与多源地名搜索
  * - 路书导出（FIT / GPX / GeoJSON）与隐私裁切脱敏交付包导出
  */
 import crypto from 'crypto'
@@ -28,7 +28,7 @@ import { GeoPackageStore } from './db/geopackage'
 import { exportSanitizedFootprints } from './io/footprint-exporter'
 import { exportRouteToFile } from './io/route-exporter'
 import { ingestTracksIntoStore, parseTrackFileEntries } from './io/track-importer'
-import { BRouterService } from './routing/brouter-service'
+import type { LocalRoutingService } from './routing/local-routing-service'
 import { generateDraftCandidates } from './routing/draft-generator'
 import { searchPlaces } from './routing/geocoder-service'
 import { fetchParallelRoadCandidates } from './routing/overpass-service'
@@ -42,11 +42,11 @@ export function closeCompanionWindows(): void {
   }
 }
 
-export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterService, hiddenFixture = false): void {
+export function registerIpcHandlers(store: GeoPackageStore, routing: LocalRoutingService, hiddenFixture = false): void {
   const getDefaultGpkgPath = () => path.join(app.getPath('userData'), 'workspace', 'footprints.gpkg')
   const cancelRouting = () => {
-    brouter.cancelPreview()
-    brouter.cancelRoute()
+    routing.cancelPreview()
+    routing.cancelRoute()
   }
 
   ipcMain.handle(IPC.PROJECT_OPEN_DEFAULT, async () => {
@@ -105,7 +105,7 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
     async (_ev, track: ParsedTrack, preferMode: 'cycle-frontage' | 'cycle-main') => {
       const { createdDrafts, skippedWithdrawnCount } = await generateDraftCandidates(
         store,
-        brouter,
+        routing,
         track,
         preferMode
       )
@@ -270,12 +270,12 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
       } catch {
         // Only local routing is available until the privacy configuration can be read.
       }
-      return brouter.route(waypoints, mode, requestKeyOrOpts, undefined, privacyZones)
+      return routing.route(waypoints, mode, requestKeyOrOpts, privacyZones)
     }
   )
 
   ipcMain.handle(IPC.ROUTE_CANCEL, (_ev, requestKey?: string) => {
-    brouter.cancelRoute(typeof requestKey === 'string' ? requestKey : undefined)
+    routing.cancelRoute(typeof requestKey === 'string' ? requestKey : undefined)
   })
 
   ipcMain.handle(
@@ -286,18 +286,12 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
       options?: { climbPreference?: ClimbPreference; nogos?: NogoPoint[] }
     ) => {
       if (!Array.isArray(legs)) return { aborted: true, coordinatesList: [] }
-      let privacyZones: PrivacyZone[] | null = null
-      try {
-        privacyZones = store.listPrivacyZones().filter((z) => z.enabled)
-      } catch {
-        // Only local routing is available until the privacy configuration can be read.
-      }
-      return brouter.previewLegs(legs, { ...options, privacyZones })
+      return routing.previewLegs(legs, options)
     }
   )
 
   ipcMain.handle(IPC.ROUTE_CANCEL_PREVIEW, () => {
-    brouter.cancelPreview()
+    routing.cancelPreview()
   })
 
   ipcMain.handle(IPC.ROUTE_ROAD_CANDIDATES, async (_ev, bbox: [number, number, number, number]) => {
@@ -366,12 +360,23 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
     }
   )
 
-  ipcMain.handle(IPC.BROUTER_STATUS, async () => brouter.getStatus())
-  ipcMain.handle(IPC.BROUTER_INSTALL_JAR, async () => brouter.installBRouterJar())
-  ipcMain.handle(IPC.BROUTER_DOWNLOAD_SEGMENT, async (_ev, segName: string) => brouter.downloadSegment(segName))
-  ipcMain.handle(IPC.BROUTER_START_LOCAL, async () => brouter.startLocalServer())
-  ipcMain.handle(IPC.BROUTER_STOP_LOCAL, async () => {
-    await brouter.stopLocalServer()
-    return brouter.getStatus()
+  ipcMain.handle(IPC.LOCAL_ROUTING_STATUS, () => routing.status())
+  ipcMain.handle(IPC.LOCAL_ROUTING_PREPARE_COVERAGE, (_ev, routes: [number, number][][]) => {
+    if (!Array.isArray(routes) || !routes.length || routes.length > 512 ||
+        routes.some((route) => !Array.isArray(route) || route.length < 2 || route.length > 512 ||
+          route.some((point) => !Array.isArray(point) || point.length !== 2 ||
+            !Number.isFinite(point[0]) || Math.abs(point[0]) > 180 ||
+            !Number.isFinite(point[1]) || Math.abs(point[1]) > 90))) {
+      throw new Error('无法读取路线点位，请检查起终点后重试')
+    }
+    return routing.prepareCoverage(routes)
+  })
+  ipcMain.handle(IPC.LOCAL_ROUTING_IMPORT, async () => {
+    const result = await dialog.showOpenDialog({
+      title: '选择要启用的本地 OSM 路网',
+      filters: [{ name: 'OpenStreetMap 路网', extensions: ['pbf', 'osm'] }],
+      properties: ['openFile', 'multiSelections']
+    })
+    return result.canceled || !result.filePaths.length ? null : routing.importMap(result.filePaths)
   })
 }

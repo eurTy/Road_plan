@@ -12,7 +12,17 @@ import gcoord from 'gcoord'
 const [exe, sourceProfile, output, onlyCase, capture, previousRoutes, replayFile] = process.argv.slice(2)
 assert(exe && sourceProfile && output, 'Expected the executable, installed user-data directory and output directory')
 const ferryTest = capture === '--ferry-crossings'
-const randomTest = capture === '--random-domestic'
+const rapidTest = capture === '--rapid-routing'
+const randomTest = capture === '--random-domestic' || rapidTest
+const responsivenessTest = process.env.ROADPLAN_QA_RESPONSIVENESS === '1'
+const verifyAmapMap = process.env.ROADPLAN_QA_VERIFY_AMAP_MAP
+const routeDiagnostics = process.env.ROADPLAN_QA_ROUTE_DIAGNOSTICS === '1'
+const onlineTest = process.env.ROADPLAN_QA_ONLINE_ONLY === '1'
+const localGraphOnly = !onlineTest && process.env.ROADPLAN_QA_LOCAL_GRAPH_ONLY === '1'
+const onlineWithAmap = onlineTest && process.env.ROADPLAN_QA_EXISTING_AMAP_KEY === '1'
+const measureNative = process.env.ROADPLAN_ENGINE === 'go'
+const nativeVerification = onlineTest && measureNative
+assert(!onlineTest || randomTest, 'Run a clean online-only profile with a route manifest')
 const randomManifest = randomTest ? JSON.parse(fs.readFileSync(previousRoutes, 'utf8')) : undefined
 assert(!capture || (['--waypoint-bends', '--badge-layout'].includes(capture) && onlyCase === 'shantou') ||
   (['--register-map', '--street-paths'].includes(capture) && onlyCase === 'beijing') ||
@@ -40,7 +50,7 @@ const quanzhouPoints = replay.quanzhou ?? JSON.parse(fs.readFileSync(quanzhouFix
 if (['--badge-layout', '--waypoint-bends'].includes(capture)) {
   assert(replay.shantou?.length >= 4, 'Pass a replay file with at least four Shantou points for this test')
 }
-const cases = randomTest ? randomManifest.cases.filter((test) => !onlyCase || test.region === onlyCase || test.name === onlyCase) : [
+const cases = randomTest ? randomManifest.cases : [
   { name: 'quanzhou', points: quanzhouPoints, origin: replay.quanzhou ? '指定的复测点位' : '泉州跨晋江公共道路样本' },
   { name: 'shantou', points: shantouPoints, origin: replay.shantou ? '指定的复测点位' : '广礐轮渡两岸公共道路样本' },
   ...(ferryTest ? [
@@ -65,6 +75,96 @@ const save = (name, data) => fs.writeFileSync(path.join(output, name), JSON.stri
 const metres = (line) => Math.round(length(line, { units: 'meters' }))
 const gap = (a, b) => distance(a, b, { units: 'meters' })
 const xy = (p) => p.slice(0, 2)
+let usesCyclingStrategies = false
+
+async function captureMap(app, win, file) {
+  const target = path.join(output, file)
+  if (!hiddenFerryDev) return win.screenshot({ path: target })
+  const png = await app.evaluate(async ({ BrowserWindow }) => {
+    const contents = BrowserWindow.getAllWindows()[0].webContents
+    contents.invalidate()
+    return (await contents.capturePage(undefined, { stayHidden: true, stayAwake: true })).toPNG().toString('base64')
+  })
+  fs.writeFileSync(target, Buffer.from(png, 'base64'))
+}
+
+async function captureSettledRoute(app, win, file, expectedModes) {
+  await win.waitForFunction(async (modes) => {
+    if (document.querySelector('[data-testid^="leg-progress-"], [data-testid^="retry-leg-"][aria-busy="true"]')) return false
+    const controls = [...document.querySelectorAll('[data-leg-mode]')]
+    const features = (await window.__roadplanMap.getSource('planner-route').getData()).features
+    return controls.length === modes.length && controls.every((control, i) => {
+      const lines = features.filter((f) => f.properties.legIndex === i)
+      const limited = Number(document.querySelector('[data-testid="leg-limit-' + i + '"]')?.dataset.limitExceededM) > 250000
+      if (limited) return lines.length === 0
+      return control.dataset.legMode === modes[i] && lines.length > 0 && lines.every((f) =>
+        f.properties.mode === modes[i] && !f.properties.isPending && !f.properties.isDirectFallback)
+    })
+  }, expectedModes, {timeout: 15000})
+  const probes = await win.evaluate(async () => {
+    const map = window.__roadplanMap
+    for (let i = 0; i < 2; i++) await new Promise((ok) => { map.once('render', ok); map.triggerRepaint() })
+    const layers = ['planner-route-line']
+    const box = map.getCanvas().getBoundingClientRect()
+    const features = (await map.getSource('planner-route').getData()).features
+    const samples = []
+    for (const f of features) {
+      const c = f.geometry.coordinates
+      for (let j = 1; j < c.length - 1; j += Math.max(1, Math.floor(c.length/48))) {
+        const projected = map.project(c[j])
+        const x = projected.x + box.left, y = projected.y + box.top
+        if (document.elementFromPoint(x, y) !== map.getCanvas()) continue
+        if (!map.queryRenderedFeatures(projected, { layers }).some((v) =>
+          v.properties.legIndex === f.properties.legIndex && v.properties.color === f.properties.color)) continue
+        samples.push({ x, y, leg: f.properties.legIndex, rgb: Number.parseInt(f.properties.color.slice(1), 16) })
+      }
+    }
+    return { samples, width: innerWidth, height: innerHeight, legs: [...new Set(features.map((f) => f.properties.legIndex))] }
+  })
+  assert(probes.legs.every((i) => probes.samples.some((p) => p.leg === i)), 'No visible rendered road for a completed segment')
+  // Hidden Chromium sometimes supplies the previously composited frame even after
+  // React and the MapLibre source have updated. Check pixels on the actual roads.
+  const result = await app.evaluate(async ({ BrowserWindow }, view) => {
+    const contents = BrowserWindow.getAllWindows()[0].webContents
+    contents.setBackgroundThrottling(false)
+    const started = Date.now()
+    let matches = {}
+    while (Date.now() - started < 12000) {
+      contents.invalidate()
+      await new Promise((ok) => setTimeout(ok, 180))
+      const image = await contents.capturePage(undefined, { stayHidden: true, stayAwake: true })
+      const { width, height } = image.getSize()
+      const pixels = image.toBitmap()
+      const scale = Math.sqrt(pixels.length / (4 * width * height))
+      const stride = Math.round(width * scale)
+      matches = {}
+      for (const p of view.samples) {
+        const px = Math.round(p.x * stride / view.width), py = Math.round(p.y * height * scale / view.height)
+        let hit = false
+        for (let dy = -3; dy <= 3 && !hit; dy++) for (let dx = -3; dx <= 3 && !hit; dx++) {
+          const n = 4 * ((py + dy) * stride + px + dx)
+          hit = [0,1,2].every((k) => Math.abs(pixels[n + k] - ((p.rgb >>> (k*8)) & 255)) <= 50)
+        }
+        const row = matches[p.leg] ??= { hit: 0, sampled: 0 }
+        row.hit += Number(hit)
+        row.sampled++
+      }
+      if (view.legs.every((i) => matches[i]?.hit >= Math.max(1, Math.ceil(matches[i].sampled*0.55)))) {
+        return { matches, png: image.toPNG().toString('base64') }
+      }
+    }
+    return { matches }
+  }, probes)
+  save(file.replace(/\.png$/, '-render.json'), { expectedModes, busy: false, renderedFrames: 2,
+    pixelsMatch: Boolean(result.png), matchedPixels: result.matches })
+  if (result.png) fs.writeFileSync(path.join(output, file), Buffer.from(result.png, 'base64'))
+  else console.warn('Captured pixels do not show the completed route colours: ' + JSON.stringify(result.matches))
+}
+
+async function selectStrategy(win, mode) {
+  if (usesCyclingStrategies) return win.locator('[data-cycling-strategy="' + mode + '"]').click()
+  return win.getByRole('combobox', { name: '新路段策略' }).selectOption(mode)
+}
 
 async function waitForData(ready, timeout, message) {
   const deadline = Date.now() + timeout
@@ -75,24 +175,36 @@ async function waitForData(ready, timeout, message) {
   throw Error(message)
 }
 
+async function readWithin(request, timeout, message) {
+  let timer
+  try {
+    return await Promise.race([request, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error(message)), timeout)
+    })])
+  } finally { clearTimeout(timer) }
+}
+
 function prepareProfile() {
   const copy = (relative) => {
     const destination = path.join(temp, relative)
     fs.mkdirSync(path.dirname(destination), { recursive: true })
     fs.copyFileSync(path.join(sourceProfile, relative), destination)
   }
-  copy('brouter/brouter.jar')
-  copy('brouter/profiles2/lookups.dat')
-  const segments = path.join(temp, 'brouter', 'segments4')
-  fs.mkdirSync(segments, { recursive: true })
-  const tiles = randomTest ? randomManifest.tiles : ferryTest ? ['E115_N20.rd5', 'E120_N30.rd5'] : onlyCase === 'beijing' ? ['E115_N35.rd5'] : ['E115_N20.rd5', 'E115_N25.rd5']
-  for (const tile of tiles) {
-    assert(/^[EW]\d{1,3}_[NS]\d{1,2}\.rd5$/.test(tile), 'Invalid graph tile')
-    const installed = path.join(sourceProfile, 'brouter', 'segments4', tile)
-    const cached = path.join(os.tmpdir(), 'roadplan-real-rd5', tile)
-    fs.copyFileSync(fs.existsSync(installed) ? installed : cached, path.join(segments, tile))
+  if (!onlineTest) {
+    copy('brouter/brouter.jar')
+    copy('brouter/profiles2/lookups.dat')
+    const segments = path.join(temp, 'brouter', 'segments4')
+    fs.mkdirSync(segments, { recursive: true })
+    const tiles = randomTest ? randomManifest.tiles : ferryTest ? ['E115_N20.rd5', 'E120_N30.rd5'] : onlyCase === 'beijing' ? ['E115_N35.rd5'] : ['E115_N20.rd5', 'E115_N25.rd5']
+    for (const tile of tiles) {
+      assert(/^[EW]\d{1,3}_[NS]\d{1,2}\.rd5$/.test(tile), 'Invalid graph tile')
+      const installed = path.join(sourceProfile, 'brouter', 'segments4', tile)
+      const cacheFolder = process.env.ROADPLAN_QA_RD5_DIR || path.join(os.tmpdir(), 'roadplan-real-rd5')
+      const cached = path.join(cacheFolder, tile)
+      fs.copyFileSync(fs.existsSync(installed) ? installed : cached, path.join(segments, tile))
+    }
   }
-  if (!process.env.AMAP_WEB_SERVICE_KEY) {
+  if ((!onlineTest && !localGraphOnly || onlineWithAmap) && !process.env.AMAP_WEB_SERVICE_KEY) {
     // Chromium reads its own settings in the private throwaway profile. The credential
     // stays off command lines and out of the runner, measurements and screenshots.
     const local = 'Local Storage/leveldb'
@@ -144,7 +256,7 @@ async function placeMap(win, line, zoom) {
   await win.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
 }
 
-async function mapClick(win, coord, choiceId) {
+async function mapClick(win, coord, { choiceId, firstWaypoint = false } = {}) {
   const pos = await win.evaluate(({ point, id }) => {
     const m = window.__roadplanMap, p = m.project(point), box = m.getCanvas().getBoundingClientRect()
     const x = box.left + p.x, y = box.top + p.y
@@ -157,7 +269,8 @@ async function mapClick(win, coord, choiceId) {
     return { x, y }
   }, { point: coord, id: choiceId })
   if (!pos) return false
-  await win.mouse.click(pos.x, pos.y)
+  if (firstWaypoint && usesCyclingStrategies) await win.mouse.dblclick(pos.x, pos.y)
+  else await win.mouse.click(pos.x, pos.y)
   return true
 }
 
@@ -173,7 +286,7 @@ async function clickPaleLine(win, line, otherLines) {
   }
   for (const { p } of points.sort((a, b) => b.clearance - a.clearance).slice(0, 12)) {
     await placeMap(win, [p], 15)
-    if (await mapClick(win, p, line.properties.choiceId)) return
+    if (await mapClick(win, p, { choiceId: line.properties.choiceId })) return
   }
   throw Error('A distinct pale road could not be clicked: ' + line.properties.choiceId)
 }
@@ -312,36 +425,236 @@ async function compareOrdinaryBicycle(app, from, to) {
   return { code: raw.code, count: raw.count, error: raw.error, paths }
 }
 
+async function recordDisplayedAlternatives(win, name, legs, main) {
+  const choices = legs.flatMap(({ result }, legIndex) => (result?.review?.alternatives ?? []).map((choice) => ({ ...choice, legIndex })))
+  if (verifyAmapMap) await win.waitForFunction(async (count) => {
+    const source = window.__roadplanMap.getSource('planner-route-review')
+    return (await source.getData()).features.length === count
+  }, choices.length, { timeout: 6000 })
+  const pale = await win.evaluate(() => window.__roadplanMap.getSource('planner-route-review').getData())
+  save(name + '-alternatives.geojson', pale)
+  const summary = { rendered: pale.features.length, bySource: {}, amapChecks: [], selectedAmap: [] }
+  for (const [legIndex, { result, navigable }] of legs.entries()) {
+    if (!result) continue // The renderer can reject a straight-line lower bound before IPC.
+    const allParts = result.parts?.length ? result.parts : [{ source: result.source, startIndex: 0, endIndex: result.coordinates.length - 1 }]
+    const providerParts = allParts.filter((part) => part.source === 'amap-cycling')
+    if (!providerParts.length) continue
+    const active = main.features.filter((f) => f.properties.legIndex === legIndex && !f.properties.isDirectFallback && !f.properties.isPending)
+    const visible = (part) => {
+      const coords = result.coordinates.slice(part.startIndex, part.endIndex + 1)
+      return active.some((f) => f.geometry.coordinates.length === coords.length &&
+        f.geometry.coordinates.every(([x, y], i) => Math.abs(x - coords[i][0]) < 1e-7 && Math.abs(y - coords[i][1]) < 1e-7))
+    }
+    const allMainPartsVisible = allParts.every(visible)
+    const selected = navigable && result.source === 'amap-cycling' && allMainPartsVisible
+    summary.selectedAmap.push({ legIndex, selected, source: result.source, completeLegM: result.distanceM,
+      providerParts: providerParts.length, providerPartsVisible: providerParts.filter(visible).length, allMainPartsVisible,
+      providerGeometryM: providerParts.reduce((sum, part) => sum + metres({type:'LineString',
+        coordinates:result.coordinates.slice(part.startIndex, part.endIndex + 1)}), 0) })
+  }
+  if (verifyAmapMap) {
+    const ui = []
+    for (const card of await win.getByTestId('route-review').all()) {
+      const opened = await card.getAttribute('open') !== null
+      if (!opened) await card.locator('summary').click()
+      const statuses = await card.locator('[data-amap-status]').evaluateAll((rows) =>
+        rows.map((row) => ({ status: row.dataset.amapStatus, text: row.innerText.trim() })))
+      const mapped = card.getByTestId('amap-map-status')
+      ui.push({ statuses, mapped: await mapped.count() ? await mapped.innerText() : undefined,
+        details: await card.innerText(), retryEnabled: await card.getByTestId('retry-amap-review').isEnabled() })
+      if (!opened) await card.locator('summary').click()
+    }
+    save(name + '-review-ui.json', ui)
+  }
+  for (const choice of choices) {
+    const feature = pale.features.find((f) => f.properties.choiceId === choice.id &&
+      f.geometry.coordinates.length === choice.path.coordinates.length &&
+      f.geometry.coordinates.every((p, i) => gap(p, choice.path.coordinates[i]) < 1))
+    if (!feature && !verifyAmapMap) continue
+    assert(feature, 'The displayed line must follow the complete computed road for ' + choice.id)
+    summary.bySource[choice.source] = (summary.bySource[choice.source] ?? 0) + 1
+    if (!verifyAmapMap || choice.source !== 'amap') continue
+    const record = { choiceId: choice.id, reviewOnly: Boolean(choice.reviewOnly),
+      vertices: feature.geometry.coordinates.length, metres: choice.path.distanceM, badgeVisible: false }
+    summary.amapChecks.push(record)
+    const badge = win.locator('[data-testid="route-choice-badge"][data-choice-id=' + JSON.stringify(choice.id) +
+      '][data-leg-id=' + JSON.stringify(feature.properties.legId) + ']')
+    for (const zoom of [12, 15, 17]) {
+      await placeMap(win, [choice.anchor], zoom)
+      try {
+        await win.waitForFunction(({ id, legId }) => [...document.querySelectorAll('[data-testid="route-choice-badge"]')].some((button) => {
+          if (button.dataset.choiceId !== id || button.dataset.legId !== legId) return false
+          const r = button.getBoundingClientRect()
+          return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)?.closest('button') === button
+        }), { id: choice.id, legId: feature.properties.legId }, { timeout: 1500 })
+        record.badgeVisible = true
+        break
+      } catch (error) { if (error.name !== 'TimeoutError') throw error }
+    }
+    if (!record.badgeVisible) continue
+    assert.equal(await badge.getAttribute('data-choice-source'), 'amap')
+    assert.equal(await badge.getAttribute('data-review-only'), choice.reviewOnly ? 'true' : null)
+    const planDistance = win.getByTestId('plan-distance')
+    const before = await planDistance.innerText()
+    const selected = () => win.evaluate(() => window.__roadplanMap.getSource('planner-route').getData())
+    const original = await selected()
+    await badge.click()
+    const info = win.getByTestId('route-choice-info')
+    await info.getByText('高德骑行', { exact: true }).waitFor()
+    await info.getByText((choice.path.distanceM / 1000).toFixed(2) + ' km', { exact: true }).waitFor()
+    assert.equal(await badge.getAttribute('aria-pressed'), choice.reviewOnly ? 'false' : 'true')
+    Object.assign(record, { detailsOpened: true, originalDistance: before })
+    if (choice.reviewOnly) {
+      assert.equal(await planDistance.innerText(), before)
+      assert.deepEqual(await selected(), original)
+      record.mainGeometryUnchanged = true
+    } else {
+      const points = choice.path.coordinates.map(xy)
+      const parts = choice.path.parts?.length ? choice.path.parts : [{ startIndex: 0, endIndex: points.length - 1 }]
+      await win.waitForFunction(async ({ legIndex, points, parts }) => {
+        const { features } = await window.__roadplanMap.getSource('planner-route').getData()
+        const displayed = features.filter((f) => f.properties.legIndex === legIndex && !f.properties.isDirectFallback && !f.properties.isPending)
+        return parts.every(({ startIndex, endIndex }) => displayed.some(({geometry:g}) =>
+          g.coordinates.length === endIndex - startIndex + 1 && g.coordinates.every(([x, y], i) =>
+            Math.abs(x - points[startIndex + i][0]) < 1e-7 && Math.abs(y - points[startIndex + i][1]) < 1e-7)))
+      }, { legIndex: choice.legIndex, points, parts }, { timeout: 6000 })
+      if (legs.every((leg) => leg.navigable)) {
+        const expectedM = legs.reduce((sum, leg, i) => sum + (i === choice.legIndex ? choice.path.distanceM : leg.distanceM), 0)
+        assert.equal(await planDistance.innerText(), (expectedM / 1000).toFixed(2) + ' km')
+      }
+      record.selectedDistance = await planDistance.innerText()
+      record.selectedGeometryMatches = true
+      await win.getByTitle('撤销 (Ctrl+Z)').click()
+      await win.waitForFunction(async (original) =>
+        JSON.stringify(await window.__roadplanMap.getSource('planner-route').getData()) === JSON.stringify(original),
+        original, { timeout: 6000 })
+      assert.equal(await planDistance.innerText(), before)
+      record.originalRestored = true
+    }
+  }
+  save(name + '-alternatives-info.json', summary)
+  if (verifyAmapMap) {
+    assert(summary.bySource.amap > 0 || summary.selectedAmap.some((line) => line.selected),
+      'The map must render a full AMap alternative or an AMap road confirmed and chosen as the main route')
+    if (verifyAmapMap === 'review-only') assert(summary.amapChecks.some((c) => c.reviewOnly && c.detailsOpened),
+      'Expected to open a visible AMap review-only badge while retaining the selected road')
+    if (verifyAmapMap === 'interact') assert(summary.selectedAmap.some((line) => line.selected) ||
+      summary.amapChecks.some((choice) => choice.reviewOnly ? choice.detailsOpened && choice.mainGeometryUnchanged
+        : choice.selectedGeometryMatches && choice.originalRestored),
+      'A displayed AMap option must be exercised on the real map')
+  }
+}
+
 async function testRandomRoutes(app, win, test) {
   const { name, points, mode = 'cycle-main' } = test
-  assert(/^[\w.-]+$/.test(name) && ['cycle-main','cycle-frontage'].includes(mode) && points.length >= 2)
+  assert(/^[\w.-]+$/.test(name) && ['cycle-main','cycle-low-climb','cycle-shortest','cycle-frontage'].includes(mode) && points.length >= 2)
   assert(points.every((p) => p.length === 2 && p.every(Number.isFinite)))
+  const expectations = test.expectedLegs ?? points.slice(1).map(() => 'road')
+  assert(expectations.length === points.length - 1 && expectations.every((v) => ['road', 'over-limit', 'road-or-limit'].includes(v)),
+    'Provide an expected outcome for every segment')
+  const noGraphNeeded = points.slice(1).map((to, i) => expectations[i] !== 'road' && gap(points[i], to) > 250000)
   if (await win.locator('[data-waypoint-index]').count()) await win.getByTitle('清空路线').click()
-  const modeControl = win.locator('select').filter({ has: win.locator('option[value="cycle-main"]') }).first()
-  await modeControl.selectOption(mode)
-  await app.evaluate(() => { globalThis.sampledRoadResponses = []; globalThis.routeReviewMeasures = []; globalThis.roadResponses = [] })
-  for (const [index, coord] of points.entries()) {
-    await placeMap(win, [coord], 19)
-    assert(await mapClick(win, coord), name + ': waypoint click did not reach the map')
-    await win.locator('[data-waypoint-index="' + index + '"]').waitFor()
+  await selectStrategy(win, mode)
+  await app.evaluate(() => { globalThis.sampledRoadResponses = []; globalThis.sampledPoints = []; globalThis.routeReviewMeasures = [];
+    globalThis.amapStepResponses = [];
+    globalThis.roadResponses = []; globalThis.graphRequests = 0 })
+  const baseline = measureNative ? (await win.evaluate(() => window.roadplan.getBRouterStatus())).workerStats : undefined
+  const overviewClicks = rapidTest && !test.preciseClicks
+  if (overviewClicks) await placeMap(win, points)
+  if (responsivenessTest) await win.evaluate(() => {
+    let last = performance.now()
+    const samples = { ticks: 0, busyTicks: 0, longestGapMs: 0 }
+    const interval = setInterval(() => {
+      const now = performance.now()
+      samples.ticks++
+      samples.longestGapMs = Math.max(samples.longestGapMs, Math.round(now - last))
+      if (document.querySelector('[data-testid^="retry-leg-"][aria-busy="true"]')) samples.busyTicks++
+      last = now
+    }, 200)
+    window.routeResponsiveness = () => { clearInterval(interval); return samples }
+  })
+  const saveLiveness = async (workerDelta) => {
+    if (!responsivenessTest) return
+    const ui = await readWithin(win.evaluate(() => ({
+      ...window.routeResponsiveness(),
+      rows: [...document.querySelectorAll('[data-testid^="retry-leg-"]')].map((button) => ({
+        busy: button.getAttribute('aria-busy'), text: button.parentElement.innerText.trim(),
+        message: button.parentElement.querySelector('span[title]')?.title
+      }))
+    })), 4000, 'renderer response exceeded 4 s').catch((error) => ({ error: error.message }))
+    const ipc = await readWithin(app.evaluate(() => ({
+      submitted: globalThis.sampledPoints.length, completed: globalThis.sampledRoadResponses.length,
+      routeTimeMs: globalThis.sampledRoadResponses.map((reply) => reply.elapsedMs),
+      graphRequests: globalThis.graphRequests, amapRequests: globalThis.routeReviewMeasures.length
+    })), 4000, 'main process response exceeded 4 s').catch((error) => ({ error: error.message }))
+    if (workerDelta && !ipc.error) {
+      ipc.graphRequests += workerDelta.graphRequests
+      ipc.amapRequests += workerDelta.amapRequests
+      ipc.workerDelta = workerDelta
+    }
+    save(name + '-responsiveness.json', { ui, ipc })
   }
+  const started = performance.now()
+  for (const [index, coord] of points.entries()) {
+    if (!overviewClicks) await placeMap(win, [coord], 19)
+    assert(await mapClick(win, coord, { firstWaypoint: index === 0 }), name + ': waypoint click did not reach the map')
+    if (!rapidTest) await win.locator('[data-waypoint-index="' + index + '"]').waitFor()
+  }
+  const clicksMs = Math.round(performance.now() - started)
+  // Chromium dispatches mouse events at whole pixels. At overview zoom a pixel
+  // can represent several metres; the timed run records the submitted WGS84s.
+  const clickToleranceM = overviewClicks ? 45 : 5
   await waitForData(async () => {
-    const calls = await app.evaluate(() => globalThis.sampledRoadResponses.map((c) => c.waypoints)).catch((error) => {
+    const poll = app.evaluate(() => globalThis.sampledRoadResponses.map((c) => c.waypoints))
+    const calls = await (responsivenessTest ? readWithin(poll, 4000, 'main process response exceeded 4 s') : poll).catch((error) => {
       if (String(error).includes('promise was garbage collected')) return []
       throw error
     })
-    return points.slice(1).every((destination, i) => calls.some((w) =>
-      w.length >= 2 && gap(points[i], w[0]) < 5 && gap(destination, w.at(-1)) < 5))
-  }, 180000, name + ': no completed route calculation for all submitted waypoint pairs')
+    return points.slice(1).every((destination, i) => noGraphNeeded[i] || calls.some((w) =>
+      w.length >= 2 && gap(points[i], w[0]) < clickToleranceM && gap(destination, w.at(-1)) < clickToleranceM))
+  }, rapidTest ? (responsivenessTest ? 80000 : 65000) : 180000, name + ': no completed route calculation for all submitted waypoint pairs').catch(async (error) => {
+    await saveLiveness()
+    if (rapidTest) {
+      const countRequest = app.evaluate(() => ({ points: globalThis.sampledPoints, completed: globalThis.sampledRoadResponses.map((c) => c.waypoints),
+        graphRequests: globalThis.graphRequests, amapRequests: globalThis.routeReviewMeasures.length }))
+      const counts = await readWithin(countRequest, 4000, 'main process response exceeded 4 s').catch((cause) => ({ error: cause.message }))
+      const waypoints = await readWithin(win.locator('[data-waypoint-index]').count(), 4000, 'renderer response exceeded 4 s').catch(() => null)
+      save(name + '-timeout.json', { ...counts, clicksMs, waypoints })
+    }
+    throw error
+  })
+  const elapsedMs = Math.round(performance.now() - started)
   await win.waitForFunction((count) => {
     const buttons = [...document.querySelectorAll('[data-testid^="retry-leg-"]')]
     return buttons.length === count && buttons.every((b) => b.getAttribute('aria-busy') !== 'true')
   }, points.length - 1, { timeout: 180000 })
-  const { calls, apiQueries } = await app.evaluate(() => ({ calls: globalThis.sampledRoadResponses, apiQueries: globalThis.routeReviewMeasures }))
+  const { calls, apiQueries, graphRequests } = await app.evaluate(() => ({ calls: globalThis.sampledRoadResponses,
+    apiQueries: globalThis.routeReviewMeasures, graphRequests: globalThis.graphRequests }))
+  const stats = measureNative ? (await win.evaluate(() => window.roadplan.getBRouterStatus())).workerStats : undefined
+  const workerDelta = stats && Object.fromEntries(Object.entries(stats).map(([key, value]) =>
+    [key, key === 'peakGraph' ? value : value - (baseline?.[key] ?? 0)]))
+  const expectedFallback = test.expectedSource === 'amap-cycling'
+  const verifiedNative = expectedFallback ? workerDelta?.graphRequests > 0 && workerDelta?.amapRequests > 0 : workerDelta?.graphsDecoded > 0
+  const missingNativeGraph = nativeVerification && !noGraphNeeded.every(Boolean) && !verifiedNative
+  if (missingNativeGraph) save(name + '-worker-status.json', { baseline, stats, workerDelta, chromiumGraphRequests: graphRequests,
+    replies: calls.map(({ result }) => ({ source: result.source, warning: result.warning, transientFailure: result.transientFailure })) })
+  await saveLiveness(workerDelta)
   const legs = []
   for (const [i, to] of points.slice(1).entries()) {
     const from = points[i]
-    const { result } = calls.findLast((c) => c.waypoints.length >= 2 && gap(from,c.waypoints[0]) < 5 && gap(to,c.waypoints.at(-1)) < 5)
+    const reply = calls.findLast((c) => c.waypoints.length >= 2 &&
+      gap(from, c.waypoints[0]) < clickToleranceM && gap(to, c.waypoints.at(-1)) < clickToleranceM)
+    const limitNotice = win.getByTestId('leg-limit-' + i)
+    const displayedLimitM = await limitNotice.count() ? Number(await limitNotice.getAttribute('data-limit-exceeded-m')) : undefined
+    if (!reply) {
+      assert(noGraphNeeded[i] && displayedLimitM > 250000, 'Preflight rejection must expose its measured lower bound')
+      assert(Math.abs(displayedLimitM - gap(from, to)) <= clickToleranceM * 2 + 1, 'Unexpected distance in the preflight notice')
+      legs.push({ from, to, source: 'renderer-precheck', navigable: false, vertices: 0, distanceM: 0, water: [], alternativeCount: 0,
+        limitExceededM: displayedLimitM, limitSource: 'straight-line-lower-bound', warning: await limitNotice.innerText() })
+      continue
+    }
+    const { result } = reply
+    if (result.limitExceededM) assert.equal(displayedLimitM, result.limitExceededM, 'The sidebar must retain the measured route limit')
     const alternatives = result.review?.alternatives ?? []
     const navigable = result.source !== 'direct' && result.coordinates.length >= 2 && (result.parts ?? []).every((p) => p.source !== 'direct')
     const waterParts = (result.parts ?? []).filter((part) => part.ferry && part.source !== 'direct')
@@ -350,23 +663,242 @@ async function testRandomRoutes(app, win, test) {
       distanceM: metres({ type:'LineString', coordinates:result.coordinates.slice(part.startIndex,part.endIndex + 1) })
     }))
     legs.push({ from, to, source: result.source, navigable, distanceM: result.distanceM, vertices: result.coordinates.length,
-      water, alternativeCount: alternatives.length, warning: result.warning, result })
+      water, alternativeCount: alternatives.length, warning: result.warning, result,
+      ...(result.limitExceededM ? { limitExceededM: result.limitExceededM, limitSource: 'route-engine' } : {}) })
   }
   const drawn = await win.evaluate(async () => (await window.__roadplanMap.getSource('planner-route').getData()))
-  const summary = { name, region: test.region, kind: test.kind, mode, points, seed: randomManifest.seed,
-    shownDistance: await win.getByTestId('plan-distance').innerText(), routingRequests: apiQueries, legs }
+  const summary = { name, region: test.region, kind: test.kind, mode, sourceCase: test.sourceCase, points, seed: randomManifest.seed,
+    shownDistance: await win.getByTestId('plan-distance').innerText(), routingRequests: apiQueries, workerDelta, legs }
   save(name + '-map.geojson', drawn)
   save(name + '-results.json', summary)
-  if (process.env.ROADPLAN_QA_ROUTE_DIAGNOSTICS === '1') save(name + '-graph-queries.json', await app.evaluate(() => globalThis.roadResponses))
+  if (routeDiagnostics) {
+    save(name + '-graph-queries.json', await app.evaluate(() => globalThis.roadResponses))
+    save(name + '-amap-steps.json', await app.evaluate(() => globalThis.amapStepResponses))
+  }
+  if (rapidTest) {
+    const m = legs.reduce((sum, leg) => sum + leg.distanceM, 0)
+    const alternatives = legs.reduce((sum, leg) => sum + leg.alternativeCount, 0)
+    const benchmark = { name, mode, clicksMs, elapsedMs, graphRequests: graphRequests + (workerDelta?.graphRequests ?? 0),
+      amapRequests: apiQueries.length + (workerDelta?.amapRequests ?? 0), points: calls.map((c) => c.waypoints),
+      alternatives, m, legs: legs.map(({ navigable, vertices, source, distanceM, limitExceededM, limitSource }) =>
+        ({ navigable, vertices, source, distanceM, limitExceededM, limitSource })) }
+    save(name + '-timing.json', benchmark)
+    console.log(JSON.stringify(benchmark))
+    assert(!missingNativeGraph, 'The selected route must use the expected Go provider')
+    await recordDisplayedAlternatives(win, name, legs, drawn)
+    for (const [index, leg] of legs.entries()) {
+      if (leg.limitExceededM !== undefined) {
+        assert(expectations[index] !== 'road' && leg.limitExceededM > 250000, 'Unexpected segment limit')
+        assert(!leg.navigable && leg.vertices === 0 && leg.distanceM === 0 && leg.alternativeCount === 0,
+          'An over-limit segment cannot be a route or contribute to mileage')
+        const notice = win.getByTestId('leg-limit-' + index)
+        assert.match(await notice.innerText(), /250\s*km/)
+        assert(await notice.getByRole('button', { name: '就近添加途经点' }).isVisible())
+        assert(!drawn.features.some((f) => f.properties.legIndex === index && f.geometry.type === 'LineString'),
+          'Over-limit geometry must stay off the map')
+      } else {
+        assert(expectations[index] !== 'over-limit' && leg.navigable && leg.vertices > 2, 'Expected a completed road route')
+        if (test.expectedLegs) assert(leg.distanceM <= 250000, 'A route exceeding the cap cannot be navigable')
+        if (test.expectedSource) assert.equal(leg.source, test.expectedSource, 'Unexpected routing provider')
+        if (expectedFallback) {
+          assert(leg.result.parts.every((part) => part.source === 'amap-cycling' && part.profile === 'amap-bicycling'))
+          assert(await win.getByTestId('leg-amap-fallback-' + index).isVisible())
+          const lines = drawn.features.filter((f) => f.properties.legIndex === index && f.geometry.type === 'LineString')
+          assert.equal(Math.round(lines.reduce((sum, f) => sum + length(f, { units: 'meters' }), 0)), leg.distanceM)
+        }
+      }
+    }
+    if (noGraphNeeded.every(Boolean)) assert(benchmark.graphRequests === 0 && benchmark.amapRequests === 0,
+      'A route already over the limit by its straight-line lower bound must need no provider calls')
+    if (legs.some((leg) => leg.limitExceededM)) {
+      await app.evaluate(({ ipcMain }) => {
+        const channel = 'export:route'
+        const original = ipcMain._invokeHandlers.get(channel)
+        globalThis.restoreLimitExportCheck = () => ipcMain._invokeHandlers.set(channel, original)
+        globalThis.limitExportCalls = []
+        ipcMain._invokeHandlers.set(channel, async (_event, _plan, format) => {
+          globalThis.limitExportCalls.push(format)
+          return null
+        })
+      })
+      try {
+        for (const label of ['FIT 路书', 'GPX']) {
+          await win.getByRole('button', { name: label, exact: true }).click()
+          await win.getByText('单段超过 250 km，建议设置更密集的途经点', { exact: true }).last().waitFor()
+        }
+        assert.deepEqual(await app.evaluate(() => globalThis.limitExportCalls), [], 'Navigation export received an over-limit route')
+        benchmark.navigationExportBlocked = true
+        save(name + '-timing.json', benchmark)
+      } finally {
+        await app.evaluate(() => globalThis.restoreLimitExportCheck())
+      }
+    }
+    if (onlineTest) {
+      assert(legs.every((leg) => leg.limitExceededM || leg.source === 'online-brouter' || onlineWithAmap && leg.source === 'amap-cycling'),
+        'Each route must use an enabled online bicycle provider')
+      if (!onlineWithAmap) assert.equal(benchmark.amapRequests, 0, 'No AMap key is configured in the blank profile')
+      if (legs.some((leg) => leg.navigable)) assert(drawn.features.some((feature) =>
+        feature.geometry.type === 'LineString' && feature.geometry.coordinates.length > 2), 'Map renders the solved street geometry')
+    }
+    if (test.captureResult) {
+      await placeMap(win, [...points, ...drawn.features.filter((f) => f.geometry.type === 'LineString').flatMap((f) => f.geometry.coordinates)])
+      await win.waitForFunction(() => window.__roadplanMap.areTilesLoaded(), null, {timeout: 8000}).catch(() => {})
+      if (!test.switchAllTo && !test.switchModes) await captureSettledRoute(app, win, name + '-map.png', legs.map(() => mode))
+    }
+    if (test.switchModes) {
+      assert(points.length === 2 && legs[0].navigable, 'Switch an already completed two-point segment')
+      const changes = []
+      for (const requested of test.switchModes) {
+        const before = await app.evaluate(() => ({ count: globalThis.sampledRoadResponses.length,
+          graph: globalThis.graphRequests, amap: globalThis.routeReviewMeasures.length }))
+        const priorStats = measureNative && (await win.evaluate(() => window.roadplan.getBRouterStatus())).workerStats
+        const legSelect = win.locator('select[data-leg-mode]').first()
+        if (await legSelect.count()) await legSelect.selectOption(requested)
+        else await selectStrategy(win, requested)
+        let current
+        await waitForData(async () => {
+          current = await app.evaluate((_e, { count, mode }) => {
+            const c = globalThis.sampledRoadResponses.slice(count).findLast((item) => item.mode === mode)
+            if (c) return { ms: c.elapsedMs, points: c.waypoints, source: c.result.source, measuredM: c.result.distanceM,
+              ascentM: c.result.ascentM, vertices: c.result.coordinates.length, warning: c.result.warning,
+              graph: globalThis.graphRequests, amap: globalThis.routeReviewMeasures.length }
+          }, { count: before.count, mode: requested }).catch((error) => {
+            if (!String(error).includes('promise was garbage collected')) throw error
+          })
+          return Boolean(current)
+        }, 70000, 'No completed IPC result following a strategy change')
+        await win.waitForFunction(() => document.querySelector('[data-testid="retry-leg-0"]')?.getAttribute('aria-busy') !== 'true')
+        const stats = measureNative && (await win.evaluate(() => window.roadplan.getBRouterStatus())).workerStats
+        const map = await win.evaluate(() => window.__roadplanMap.getSource('planner-route').getData())
+        const rendered = map.features.filter((f) => f.properties.legIndex === 0 && !f.properties.isDirectFallback && !f.properties.isPending)
+        const applied = await win.locator('[data-leg-mode]').first().getAttribute('data-leg-mode')
+        const row = { requested, applied, ms: current.ms, points: current.points, source: current.source,
+          measuredM: current.measuredM, ascentM: current.ascentM, vertices: current.vertices,
+          graphRequests: current.graph - before.graph + ((stats?.graphRequests ?? 0) - (priorStats?.graphRequests ?? 0)),
+          amapRequests: current.amap - before.amap + ((stats?.amapRequests ?? 0) - (priorStats?.amapRequests ?? 0)),
+          shown: await win.getByTestId('plan-distance').innerText(), mapM: Math.round(rendered.reduce((sum, f) => sum + metres(f.geometry), 0)),
+          warning: current.warning }
+        changes.push(row)
+        save(name + '-existing-strategies.json', changes)
+        save(name + '-existing-' + requested + '-map.geojson', map)
+        if (test.captureResult && requested === test.switchModes.at(-1)) {
+          await captureSettledRoute(app, win, name + '-existing-' + requested + '-map.png', [requested])
+        }
+        assert.equal(await win.locator('[data-waypoint-index]').count(), 2, 'Switching strategy must keep both points')
+        assert(current.points.every((p, j) => gap(p, points[j]) < clickToleranceM), 'A strategy switch changed waypoint coordinates')
+      }
+      for (const row of changes) {
+        assert.equal(row.applied, row.requested, 'Requested strategy did not take effect on the existing segment')
+        assert(row.source !== 'direct' && row.vertices > 2, 'Strategy change lost the road geometry')
+        assert(Math.abs(row.mapM - row.measuredM) <= 8, 'Displayed geometry differs from the completed strategy result')
+      }
+    }
+    if (test.switchAllTo) {
+      const requested = test.switchAllTo
+      const before = await app.evaluate(() => globalThis.sampledRoadResponses.length)
+      const baseline = measureNative && (await win.evaluate(() => window.roadplan.getBRouterStatus())).workerStats
+      await win.locator('[data-strategy-scope="all"]').click()
+      const start = performance.now()
+      await selectStrategy(win, requested)
+      await win.waitForFunction(({ n, mode }) => {
+        const controls = [...document.querySelectorAll('select[data-leg-mode]')]
+        const busy = document.querySelector('[data-testid^="retry-leg-"][aria-busy="true"]')
+        return !busy && controls.length === n && controls.every((select, i) => select.value === mode &&
+          (select.dataset.legMode === mode || document.querySelector('[data-testid="leg-limit-' + i + '"]') ||
+            document.querySelector('[data-testid="leg-strategy-status-' + i + '"]')))
+      }, { n: legs.length, mode: requested }, { timeout: 90000 })
+      const elapsedMs = Math.round(performance.now() - start)
+      const replies = await app.evaluate((_e, n) => globalThis.sampledRoadResponses.slice(n).map((r) => ({
+        mode: r.mode, points: r.waypoints, source: r.result.source, metres: r.result.distanceM, ascentM: r.result.ascentM,
+        vertices: r.result.coordinates.length, limitExceededM: r.result.limitExceededM, ms: r.elapsedMs
+      })), before)
+      const map = await win.evaluate(() => window.__roadplanMap.getSource('planner-route').getData())
+      // An existing adjacent leg can hold a waypoint to the real, snapped graph node.
+      const anchors = points.map((point) => [point])
+      for (const [i, leg] of legs.entries()) {
+        if (!leg.navigable) continue
+        anchors[i].push(leg.result.coordinates[0])
+        anchors[i + 1].push(leg.result.coordinates.at(-1))
+      }
+      const rows = []
+      for (const [i, leg] of legs.entries()) {
+        const selector = win.locator('select[data-leg-mode]').nth(i)
+        const notice = win.getByTestId('leg-limit-' + i)
+        const limitExceededM = await notice.count() ? Number(await notice.getAttribute('data-limit-exceeded-m')) : undefined
+        const lines = map.features.filter((f) => f.properties.legIndex === i && f.geometry.type === 'LineString')
+        const r = replies.findLast((c) => c.mode === requested && c.points.length === 2 &&
+          c.points.every((p, j) => anchors[i+j].some((anchor) => gap(anchor, p) < clickToleranceM)))
+        rows.push({ index: i, requested: await selector.inputValue(), applied: await selector.getAttribute('data-leg-mode'),
+          limitExceededM, from: leg.from, to: leg.to, mapM: Math.round(lines.reduce((sum, f) => sum + metres(f.geometry), 0)),
+          drawnFeatures: lines.length, reply: r })
+      }
+      const stats = measureNative && (await win.evaluate(() => window.roadplan.getBRouterStatus())).workerStats
+      const report = { requested, elapsedMs, rows, replies, shown: await win.getByTestId('plan-distance').innerText(),
+        amapRequests: (stats?.amapRequests ?? 0) - (baseline?.amapRequests ?? 0) }
+      save(name + '-global-strategy.json', report)
+      save(name + '-global-strategy-map.geojson', map)
+      assert.equal(await win.locator('[data-waypoint-index]').count(), points.length, 'Global switch changed the number of waypoints')
+      for (const row of rows) {
+        assert.equal(row.requested, requested)
+        if (row.limitExceededM > 250000) {
+          assert(expectations[row.index] !== 'road' && row.drawnFeatures === 0 && row.mapM === 0,
+            'A rejected leg must have an allowed limit outcome and no partial road')
+        } else {
+          assert(expectations[row.index] !== 'over-limit', 'Known over-limit leg lost its warning')
+          assert.equal(row.applied, requested, 'The new global strategy failed on a routable segment')
+          assert(row.reply?.source !== 'direct' && row.reply?.vertices > 2 && row.mapM > 0 &&
+            Math.abs(row.mapM - row.reply.metres) <= 8, 'A changed segment must retain its own continuous road')
+        }
+      }
+      if (localGraphOnly) assert.equal(report.amapRequests, 0)
+      if (test.captureResult) await captureSettledRoute(app, win, name + '-global-strategy-map.png', legs.map(() => requested))
+    }
+    if (test.dragTo) {
+      const before = await getLines(win)
+      await placeMap(win, [points[1]], 14)
+      const marker = win.locator('[data-waypoint-index="1"]')
+      const drag = async (coord) => {
+        const from = await marker.boundingBox()
+        assert(from)
+        const to = await win.evaluate((point) => {
+          const map = window.__roadplanMap
+          const pos = map.project(point), box = map.getCanvas().getBoundingClientRect()
+          return [box.left + pos.x, box.top + pos.y]
+        }, coord)
+        await win.mouse.move(from.x + from.width / 2, from.y + from.height / 2)
+        await win.mouse.down()
+        await win.mouse.move(...to, { steps: 4 })
+        await win.mouse.up()
+      }
+      const dragStart = performance.now()
+      for (const destination of test.dragTo) await drag(destination)
+      await waitForData(async () => {
+        const latest = await app.evaluate(() => globalThis.sampledRoadResponses.slice(-2))
+        return latest.length === 2 && latest.every(({ waypoints, result }) => waypoints.some((p) => gap(p, test.dragTo.at(-1)) < 30) &&
+          result.source !== 'direct' && result.coordinates.length > 2)
+      }, 60000, name + ': adjacent segments did not finish after moving the same waypoint twice')
+      const after = await getLines(win)
+      assert.equal(await win.locator('[data-waypoint-index]').count(), points.length)
+      assert.deepEqual(after.active.slice(2), before.active.slice(2), 'Dragging a waypoint changed an unrelated segment')
+      benchmark.dragMs = Math.round(performance.now() - dragStart)
+      benchmark.movedLegs = after.active.slice(0, 2).map((line) => ({ m: metres(line), vertices: line.geometry.coordinates.length }))
+      save(name + '-timing.json', benchmark)
+      console.log(JSON.stringify({ name, dragMs: benchmark.dragMs, movedLegs: benchmark.movedLegs }))
+    }
+    return
+  }
+  assert(!missingNativeGraph, 'The selected route must use Go graph decoding')
+  await recordDisplayedAlternatives(win, name, legs, drawn)
   if (process.env.ROADPLAN_QA_DATA_ONLY !== '1') {
     const bounds = [...points, ...drawn.features.flatMap((f) => f.geometry.coordinates)]
     await placeMap(win, bounds)
     await win.waitForFunction(() => !window.__roadplanMap.isMoving() && window.__roadplanMap.queryRenderedFeatures()
       .some((f) => !String(f.layer.id).startsWith('planner-') && ['LineString','MultiLineString'].includes(f.geometry.type)), null, {timeout: 20000})
     await win.waitForFunction(() => window.__roadplanMap.areTilesLoaded(), null, {timeout: 6500}).catch(() => {})
-    await win.screenshot({path:path.join(output,name+'-map.png')})
+    await captureMap(app, win, name + '-map.png')
   }
   for (const leg of legs) {
+    if (leg.limitExceededM || localGraphOnly) continue
     leg.amap = await compareOrdinaryBicycle(app, leg.from, leg.to)
     if (leg.amap.error || leg.amap.code !== '10000') {
       const first = {error:leg.amap.error,code:leg.amap.code}
@@ -388,7 +920,7 @@ async function testFerryCrossing(app, win, { name, points, origin }) {
   if (await win.locator('[data-waypoint-index]').count()) await win.getByTitle('清空路线').click()
   for (const [index, coordinate] of points.entries()) {
     await placeMap(win, [coordinate], 19)
-    assert(await mapClick(win, coordinate))
+    assert(await mapClick(win, coordinate, { firstWaypoint: index === 0 }))
     await win.locator('[data-waypoint-index="' + index + '"]').waitFor()
   }
   await waitForData(async () => {
@@ -415,14 +947,7 @@ async function testFerryCrossing(app, win, { name, points, origin }) {
     }, null, { timeout: 22000 })
     await win.waitForFunction(() => window.__roadplanMap.areTilesLoaded(), null, { timeout: 6000 }).catch(() => {})
     await win.mouse.move(8,56)
-    if (hiddenFerryDev) {
-      const png = await app.evaluate(async ({BrowserWindow}) => {
-        const contents = BrowserWindow.getAllWindows()[0].webContents
-        contents.invalidate()
-        return (await contents.capturePage(undefined,{stayHidden:true,stayAwake:true})).toPNG().toString('base64')
-      })
-      fs.writeFileSync(path.join(output,name+'-'+suffix+'.png'), Buffer.from(png,'base64'))
-    } else await win.screenshot({path:path.join(output, name+'-'+suffix+'.png')})
+    await captureMap(app, win, name + '-' + suffix + '.png')
   }
   const overview = async () => {
     await placeMap(win, points)
@@ -538,7 +1063,7 @@ async function testCase(app, win, test) {
   if (await win.locator('[data-waypoint-index]').count()) await win.getByTitle('清空路线').click()
   for (const [i, p] of points.entries()) {
     await placeMap(win, [p], 19)
-    assert(await mapClick(win, p), 'Coordinate is clickable on the map')
+    assert(await mapClick(win, p, { firstWaypoint: i === 0 }), 'Coordinate is clickable on the map')
     await win.locator('[data-waypoint-index="' + i + '"]').waitFor()
   }
   await win.getByTestId('plan-distance').filter({ hasText: /^\d+\.\d+\s*km$/ }).waitFor({ timeout: 180000 })
@@ -814,20 +1339,45 @@ async function testCase(app, win, test) {
 let app
 try {
   prepareProfile()
-  const port = await freePort()
+  const port = onlineTest ? undefined : await freePort()
+  const onlineEnv = { ...process.env }
+  if (onlineTest) {
+    if (!onlineWithAmap) onlineEnv.AMAP_WEB_SERVICE_KEY = ''
+    onlineEnv.ROADPLAN_BROUTER_URL = ''
+    if (process.platform === 'win32') {
+      const pathKey = Object.keys(onlineEnv).find((key) => key.toLowerCase() === 'path') ?? 'Path'
+      onlineEnv[pathKey] = path.join(onlineEnv.SystemRoot ?? 'C:\\Windows', 'System32')
+    }
+  }
   const entry = electronDevelopment ? [path.resolve('out/main/index.js'), ...(hiddenFerryDev ? ['--roadplan-hidden-fixture'] : [])] : []
-  app = await electron.launch({ executablePath: exe, args: [...entry, '--local-routing', '--user-data-dir=' + temp],
-    env: { ...process.env, ...(hiddenFerryDev ? { ROADPLAN_HIDDEN_FIXTURE: '1' } : {}),
-      ROADPLAN_ALLOW_MULTI_INSTANCE: '1', ROADPLAN_LOCAL_PORT: String(port) } })
+  app = await electron.launch({
+    executablePath: exe,
+    args: [...entry, ...(onlineTest ? [] : [localGraphOnly ? '--offline-routing' : '--local-routing']), '--user-data-dir=' + temp],
+    env: { ...onlineEnv, ...(hiddenFerryDev ? { ROADPLAN_HIDDEN_FIXTURE: '1' } : {}),
+      ROADPLAN_ALLOW_MULTI_INSTANCE: '1', ...(port ? { ROADPLAN_LOCAL_PORT: String(port) } : {}) }
+  })
   const win = await app.firstWindow()
   if (hiddenFerryDev) assert(await app.evaluate(({BrowserWindow}) => BrowserWindow.getAllWindows().every((w) => !w.isVisible() && !w.isFocused())))
-  await win.setViewportSize({ width: 1640, height: 1040 })
+  const viewport = rapidTest && cases.some((test) => test.captureResult) ? await app.evaluate(({ BrowserWindow }) => {
+    const [width, height] = BrowserWindow.getAllWindows()[0].getContentSize()
+    return { width, height }
+  }) : { width: 1640, height: 1040 }
+  await win.setViewportSize(viewport)
   await win.locator('.maplibregl-canvas').waitFor()
   await win.waitForFunction(() => Boolean(window.__roadplanMap?.getSource('planner-route')))
-  await waitForData(() => win.evaluate(async (port) => {
-    const s = await window.roadplan.getBRouterStatus()
-    return s.localRunning && new URL(s.localUrl).port === String(port)
-  }, port), 18000, 'Independent Java engine must be listening')
+  if (onlineTest) {
+    const status = await win.evaluate(() => window.roadplan.getBRouterStatus())
+    if (nativeVerification) assert.equal(status.routingBackend, 'go', 'Go is required for this replay')
+    if (process.platform === 'win32') assert.equal(status.javaAvailable, false, 'First-run fixture cannot find Java')
+    assert(!status.jarInstalled && !status.localRunning && status.installedSegments.length === 0,
+      'First-run profile has no local engine or graph')
+    save('initial-routing-status.json', status)
+  } else {
+    await waitForData(() => win.evaluate(async (port) => {
+      const s = await window.roadplan.getBRouterStatus()
+      return s.localRunning && new URL(s.localUrl).port === String(port)
+    }, port), 18000, 'Independent Java engine must be listening')
+  }
   await app.evaluate(({ net, ipcMain }, modes) => {
     const fetch = net.fetch.bind(net)
     globalThis.routeReviewMeasures = []
@@ -835,40 +1385,75 @@ try {
     globalThis.computations = []
     const channel = 'route:compute', compute = ipcMain._invokeHandlers.get(channel)
     ipcMain._invokeHandlers.set(channel, async (...args) => {
+      const started = performance.now()
+      if (modes.randomTest) globalThis.sampledPoints.push(args[1])
       const r = await compute(...args)
       if (modes.ferryTest) (globalThis.realFerryResponses ??= []).push(r)
-      if (modes.randomTest) (globalThis.sampledRoadResponses ??= []).push({ waypoints: args[1], mode: args[2], result: r })
+      if (modes.randomTest) (globalThis.sampledRoadResponses ??= []).push({ waypoints: args[1], mode: args[2], result: r,
+        elapsedMs: Math.round(performance.now() - started) })
       globalThis.computations.push({ source: r.source, distanceM: r.distanceM, status: r.review?.amapCheck?.status,
         alternatives: r.review?.alternatives?.map((c) => ({ id: c.id, metres: c.path.distanceM, vertices: c.path.coordinates.length })) })
       return r
     })
     net.fetch = async (input, options) => {
       const url = new URL(String(input))
-      if (url.hostname === '127.0.0.1' && url.pathname === '/brouter') {
+      if (modes.onlineTest && url.hostname === 'brouter.de' && url.pathname.startsWith('/brouter/profile/')) {
+        throw Error('Online routing must not require profile uploads')
+      }
+      if ((url.hostname === '127.0.0.1' || (modes.onlineTest && url.hostname === 'brouter.de')) && url.pathname === '/brouter') {
+        globalThis.graphRequests = (globalThis.graphRequests ?? 0) + 1
         const response = await fetch(input, options)
         if (response.ok) {
           const feature = (await response.clone().json()).features?.[0]
-          if (feature) globalThis.roadResponses.push({ submitted: url.searchParams.get('lonlats'), profile: url.searchParams.get('profile'),
+          if (feature) {
+            const rows = feature.properties.messages ?? []
+            const names = rows[0] ?? []
+            const wayTags = names.indexOf('WayTags'), nodeTags = names.indexOf('NodeTags')
+            const controlRows = modes.routeDiagnostics ? rows.slice(1).flatMap((row, i) => {
+              const tags = String(row[wayTags] ?? ''), node = String(row[nodeTags] ?? '')
+              if (!/(?:^|\s)(?:(?:bridge|tunnel|motorroad|access|bicycle|vehicle|cycleway)(?::[\w:]+)?=|highway=motorway)/.test(tags + ' ' + node)) return []
+              return [{ row: i + 1, end: [+row[0] / 1e6, +row[1] / 1e6], metres: +row[3], tags, node }]
+            }) : undefined
+            globalThis.roadResponses.push({ submitted: url.searchParams.get('lonlats'), profile: url.searchParams.get('profile'),
             alternative: url.searchParams.get('alternativeidx'), nogos: url.searchParams.get('nogos'), m: feature.properties['track-length'],
-            ferryEdges: (feature.properties.messages ?? []).filter((row) => typeof row[9] === 'string' && /(?:^| )route=ferry(?: |$)/.test(row[9]))
+            controlRows, ferryEdges: rows.filter((row) => typeof row[9] === 'string' && /(?:^| )route=ferry(?: |$)/.test(row[9]))
               .map((row) => ({to:[+row[0]/1e6, +row[1]/1e6], metres:+row[3], tags:row[9]})),
             coords: feature.geometry.coordinates.map((p) => p.slice(0, 2)) })
+          }
         }
         return response
       }
       if (url.hostname !== 'restapi.amap.com' || url.pathname !== '/v5/direction/bicycling') return fetch(input, options)
-      const measurement = {}
+      const query = { origin: url.searchParams.get('origin'), destination: url.searchParams.get('destination') }
+      const measurement = modes.routeDiagnostics ? { queryGcj02: query } : {}
       globalThis.routeReviewMeasures.push(measurement)
+      const queryNumber = globalThis.routeReviewMeasures.length
       const response = await fetch(input, options)
       const data = await response.clone().json()
       measurement.code = String(data.infocode)
       measurement.routes = data.route?.paths?.map((p) => ({ metres: Number(p.distance), steps: p.steps?.length }))
+      if (modes.routeDiagnostics) {
+        globalThis.amapStepResponses.push({ queryNumber, queryGcj02: query, code: String(data.infocode),
+          paths: data.route?.paths?.map((p) => ({ distance: p.distance, steps: p.steps?.map((s) => ({
+            road_name: s.road_name, instruction: s.instruction, walk_type: s.walk_type, distance: s.distance,
+            navi: { walk_type: s.navi?.walk_type, action: s.navi?.action, assistant_action: s.navi?.assistant_action },
+            polyline: s.polyline
+          })) })) ?? [] })
+      }
       return response
     }
-  }, {ferryTest, randomTest})
-  await win.locator('select').filter({ has: win.locator('option[value="cycle-main"]') }).first().selectOption('cycle-main')
+  }, {ferryTest, randomTest, onlineTest, routeDiagnostics: routeDiagnostics && randomTest})
+  await win.locator('[data-cycling-strategy="cycle-main"], select#planner-routing-mode').first().waitFor()
+  usesCyclingStrategies = await win.locator('[data-cycling-strategy="cycle-main"]').count() === 1
+  await selectStrategy(win, 'cycle-main')
   await win.locator('select').filter({ has: win.locator('option[value="cyclosm"]') }).first().selectOption(onlyCase === 'beijing' ? 'osm' : 'cyclosm')
-  for (const test of cases) await testCase(app, win, test)
+  const runs = cases.flatMap((test) => usesCyclingStrategies && test.mode === 'cycle-frontage'
+    ? ['cycle-low-climb', 'cycle-shortest'].map((mode) => ({
+        ...test, mode, sourceCase: test.name, name: test.name + '-' + mode.slice('cycle-'.length)
+      })) : [test])
+    .filter((test) => !randomTest || !onlyCase || [test.name, test.region, test.sourceCase].includes(onlyCase))
+  assert(runs.length, 'No matching route in the selected manifest')
+  for (const test of runs) await testCase(app, win, test)
 } finally {
   try {
     if (app) await app.close()

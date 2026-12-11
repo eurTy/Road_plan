@@ -5,7 +5,7 @@
  * - 管理 `brouter.jar` 与 `.rd5` 离线网格下载，拉起并监管 `127.0.0.1:17777` 本地 Java 算路服务
  * - 动态将爬坡偏好（flat / balanced / climber）注入 `.brf` 规则，并支持避让点（nogos）
  * - 解析 BRouter `messages` 逐段 OSM WayTags，自动审计逆行借道、隧道禁行风险、长桥与陡坡路段
- * - 提供在线并发限流（MAX_ONLINE_CONCURRENCY）、可中止预览算路与超大跨度（>60km）轻量降级
+ * - 统一限制路网与复核请求并发，正式算路优先于预览和候选
  */
 import { execFile, spawn, type ChildProcess } from 'child_process'
 import crypto from 'crypto'
@@ -20,21 +20,25 @@ import {
   computeElevationStats,
   computeGeodesicLengthMeters,
   destinationPointMeters,
-  detectSteepGradeRisks,
   fastHaversineMeters,
   interpolateRouteCoordinate,
   isPointInPolygonRing,
-  pointToSegmentMeters
+  pointToSegmentMeters,
+  ROUTE_LEG_LIMIT_M,
+  ROUTE_LEG_LIMIT_MESSAGE
 } from '../../shared/geo'
+import { AMAP_BICYCLING_PROFILE, isCyclingMode, routeGeometry } from '../../shared/route-choices'
 import type {
+  BRouterOnlineCheck,
   BRouterStatus,
   ClimbPreference,
   Coord,
+  CyclingMode,
+  CyclingStrategy,
   FootprintSegment,
   NogoPoint,
   PrivacyZone,
   RouteAlternative,
-  RouteGeometry,
   RouteComputeOptions,
   RoutePart,
   RouteResult,
@@ -47,16 +51,40 @@ import type {
 import {
   findNationalRoadDetour,
   followedNationalRoad,
+  longNationalRoadGuides,
   nationalRoadGuides,
   nationalRoadsBetweenWaypoints,
   type NationalRoadSource
 } from './national-roads'
 import { amapCyclingReviewUrl, isMainlandPoint, reviewEndpoints, sameReviewPath, sharedReviewSection, structureReviewWindow, type ReviewWindow } from './local-route-review'
-import { fetchWithProxy } from './net-fetch'
-import { addRouteAlternative, anchorReviewCorridor, corridorGuides, followsCorridor } from './route-alternatives'
-import { avoidsCyclingCrossing, matchesCyclingPath, sameDirectedCrossing, usesRestrictedCarriageway, usesReviewedCrossing, verifyAmapCycling } from './amap-cycling-review'
+import { fetchWithProxy, untilCancelled } from './net-fetch'
+import type { NativeGraph as LocalGraph, NativeRouting } from './native-routing'
+import { addRouteAlternative, anchorReviewCorridor, bypassesReviewedCrossing, corridorGuides, followsCorridor } from './route-alternatives'
+import { compareRoutePaths, MIN_MEANINGFUL_SAVING_M } from './route-equivalence'
+import { chooseCyclingStrategy, climbBenefit, cyclingRouteMetrics, weightedRoadDistance } from './cycling-strategy'
+import { hasContinuousProviderSteps, matchesCyclingPath, queryAmapCyclingPaths, sameDirectedCrossing, usesRestrictedCarriageway, usesReviewedCrossing, verifyAmapCycling, type CyclingQueryCache } from './amap-cycling-review'
 import { buildProviderFerryRoute, markFerryParts } from './ferry-routing'
-import { auditStructureAccess, carriagewayReviewCrossings, officialStructureNogos, parseTags, structureRetryNogos, type StructureAuditRow } from './structure-access'
+import { attachProviderRoadPreview, connectProviderRoad, joinProviderRoadSpans, providerRoadGeometry, unresolvedCarriageway, verifyProviderRoadCrossings } from './provider-road-route'
+import { auditStructureAccess, carriagewayReviewCrossings, isTrueContraflowTags, officialStructureNogos, parseTags, structureRetryNogos, taggedAccess, type ReviewCrossing, type StructureAuditRow } from './structure-access'
+import { auditMappedRoute } from './route-risk-audit'
+
+type NativeGraph = LocalGraph & { trackLength?: number; echoes: Coord[] }
+interface NativeGraphReply {
+  status: number
+  message?: string
+  graph?: NativeGraph
+  retryAt?: number
+  backedOff?: boolean
+}
+
+// The old service is retained for its regression fixtures outside the app bundle.
+interface HistoricalWorker extends Pick<NativeRouting, 'align' | 'available'> {
+  begin(): number | undefined
+  end(scope?: number): void
+  stats(): Promise<BRouterStatus['workerStats']>
+  network<T>(op: 'graph', url: string, timeoutMs: number, background: boolean,
+    signal?: AbortSignal, scope?: number): Promise<T | undefined>
+}
 
 const execFileAsync = promisify(execFile)
 
@@ -75,9 +103,20 @@ const BROUTER_RELEASE_ZIP = `https://github.com/abrensch/brouter/releases/downlo
 const BROUTER_RELEASE_SHA256 = '023fec3ba997758e8cd7ab9e1bae52e962af3f00b57683e3de86b84ffad01532'
 const SEGMENTS_BASE_URL = 'https://brouter.de/brouter/segments4'
 const PREVIEW_MAX_SPAN_M = 60000
-const MAX_ONLINE_CONCURRENCY = 2
+const MAX_ROUTING_CONCURRENCY = 2
+const LOCAL_SOLVE_SECONDS = 18
+const OPTIONAL_REVIEW_BUDGET_MS = 6500
+const MAX_ADVISORY_CROSSING_REVIEWS = 4
+const ROUTE_BUDGET_MS = 26_000
+const STRATEGY_ROUTE_BUDGET_MS = 21_000
+const AMAP_FALLBACK_BUDGET_MS = 8_000
+const HTTP_DENIAL_BACKOFF_MS = 60_000
+const MAX_GRAPH_RESPONSE_BYTES = 64 * 1024 * 1024
 // Match the default waypoint snapping radius of BRouter 1.7.10.
 const WAYPOINT_SNAP_RADIUS_M = 250
+// BRouter's documented dynamic search limit. Only a completed, audited solve
+// that echoes the user waypoints may use matches outside the normal range.
+const MAX_DYNAMIC_SNAP_M = 50000
 const WAYPOINT_SNAP_NOTICE_M = 50
 
 export function resolveOnlineBRouterUrl(env: NodeJS.ProcessEnv = process.env): string {
@@ -94,6 +133,62 @@ export function resolveOnlineBRouterUrl(env: NodeJS.ProcessEnv = process.env): s
     return override.replace(/\/+$/, '')
   }
   return DEFAULT_ONLINE_BROUTER_URL
+}
+
+export function normalizeBRouterBackupUrl(value: string): string | undefined {
+  if (!value || value.length > 2048 || /[?#]/.test(value)) return
+  try {
+    const url = new URL(value)
+    const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
+    const endpoint = url.pathname.replace(/\/+$/, '')
+    if (!(url.protocol === 'https:' || url.protocol === 'http:' && loopback) ||
+        url.username || url.password || (endpoint && endpoint !== '/brouter')) return
+    const address = url.origin + '/brouter'
+    if (address !== DEFAULT_ONLINE_BROUTER_URL) return address
+  } catch {
+    return
+  }
+}
+
+const graphTimedOut = (status: number, error: string) => status === 408 || status === 504 || /watchdog|timeout|timed out/i.test(error)
+const graphUnavailable = (status: number, error: string) =>
+  graphTimedOut(status, error) || [401, 403, 404, 429].includes(status) || status >= 500 || /fetch|ERR_|network|SyntaxError/i.test(error)
+
+function graphRetryAt(status: number, header: string | null, now: number): number | undefined {
+  const denied = [401, 403, 404, 429].includes(status)
+  if (!denied && !(header && status >= 500)) return
+  if (header) {
+    if (/^\d+$/.test(header) && Number.isSafeInteger(Number(header) * 1000 + now)) return now + Number(header) * 1000
+    const date = Date.parse(header)
+    if (Number.isFinite(date)) return Math.max(now, date)
+  }
+  return denied ? now + HTTP_DENIAL_BACKOFF_MS : undefined
+}
+
+async function readGraphBody(response: Response, signal: AbortSignal): Promise<string> {
+  const reader = response.body?.getReader()
+  if (!reader) return ''
+  const decoder = new TextDecoder()
+  const chunks: string[] = []
+  const limit = response.ok ? MAX_GRAPH_RESPONSE_BYTES : 512
+  let bytes = 0
+  try {
+    for (;;) {
+      const { done, value } = await untilCancelled(reader.read(), signal)
+      if (done) return chunks.join('') + decoder.decode()
+      const remaining = limit - bytes
+      if (value.byteLength > remaining) {
+        if (response.ok) throw new SyntaxError('BRouter response exceeds the graph size limit')
+        return chunks.join('') + decoder.decode(value.subarray(0, remaining))
+      }
+      bytes += value.byteLength
+      chunks.push(decoder.decode(value, { stream: true }))
+      if (!response.ok && bytes === limit) return chunks.join('') + decoder.decode()
+    }
+  } finally {
+    void reader.cancel().catch(() => undefined)
+    reader.releaseLock()
+  }
 }
 
 export interface SanitizedOnlineWaypoints {
@@ -243,6 +338,12 @@ export function sanitizeWaypointsForOnlineRouting(
 
 export type SingleRouteResult = RouteResult
 
+const CLIMB_COSTS = {
+  flat: { uphillcost: 145, uphillcutoff: '0.8', downhillcost: 60, downhillcutoff: '1.2' },
+  balanced: { uphillcost: 65, uphillcutoff: '1.5', downhillcost: 40, downhillcutoff: '1.5' },
+  climber: { uphillcost: 18, uphillcutoff: '3.5', downhillcost: 15, downhillcutoff: '2.5' }
+} as const
+
 /**
  * 根据骑行爬坡偏好动态覆写 `.brf` 脚本中的 `uphillcost`/`uphillcutoff`/`downhillcost`/`downhillcutoff`。
  */
@@ -251,10 +352,8 @@ export function applyClimbPreferenceToBrf(
   pref: ClimbPreference = 'balanced'
 ): string {
   if (pref === 'balanced') return brfContent
-  const params =
-    pref === 'flat'
-      ? { uphillcost: 145, uphillcutoff: '0.8', downhillcost: 60, downhillcutoff: '1.2' }
-      : { uphillcost: 18, uphillcutoff: '3.5', downhillcost: 15, downhillcutoff: '2.5' }
+  const params = CLIMB_COSTS[pref]
+  if (!params) return brfContent
   return brfContent
     .replace(/^(\s*assign\s+uphillcost\s*=\s*)[\d.]+/m, `$1${params.uphillcost}`)
     .replace(/^(\s*assign\s+uphillcutoff\s*=\s*)[\d.]+/m, `$1${params.uphillcutoff}`)
@@ -301,7 +400,7 @@ interface MatchedRoutePoint {
   segmentEnd: number
 }
 
-function matchRouteWaypoints(coords: Coord[], waypoints: [number, number][]): MatchedRoutePoint[] | undefined {
+function matchRouteWaypoints(coords: Coord[], waypoints: [number, number][], radiusM = WAYPOINT_SNAP_RADIUS_M): MatchedRoutePoint[] | undefined {
   if (coords.length < 2 || waypoints.length < 2) return
   const start = coords[0]
   const end = coords[coords.length - 1]
@@ -309,7 +408,7 @@ function matchRouteWaypoints(coords: Coord[], waypoints: [number, number][]): Ma
   const to = waypoints[waypoints.length - 1]
   const startDistance = fastHaversineMeters(from[0], from[1], start[0], start[1])
   const endDistance = fastHaversineMeters(to[0], to[1], end[0], end[1])
-  if (startDistance > WAYPOINT_SNAP_RADIUS_M || endDistance > WAYPOINT_SNAP_RADIUS_M) return
+  if (startDistance > radiusM || endDistance > radiusM) return
 
   const matches: MatchedRoutePoint[] = [{ index: 0, segmentEnd: 1, distanceM: startDistance, point: [start[0], start[1]] }]
   let segment = 1
@@ -321,7 +420,7 @@ function matchRouteWaypoints(coords: Coord[], waypoints: [number, number][]): Ma
       const a = offset > 0 ? interpolateRouteCoordinate(coords[i - 1], coords[i], offset) : coords[i - 1]
       const b = coords[i]
       const distanceM = pointToSegmentMeters(lon, lat, a[0], a[1], b[0], b[1])
-      if (distanceM > WAYPOINT_SNAP_RADIUS_M) continue
+      if (distanceM > radiusM) continue
       if (best && distanceM >= best.distanceM) continue
       const nearest = computeDistanceAlongRouteMeters([{ coordinates: [a, b] }], lon, lat)
       best = { segment: i, fraction: offset + (1 - offset) * nearest.fraction, distanceM }
@@ -391,27 +490,6 @@ function markNationalRoadParts(parts: RoutePart[], anchors: MatchedRoutePoint[],
   return output
 }
 
-function isTrueContraflowTags(tags: string): boolean {
-  if (/\boneway:bicycle=no\b/.test(tags)) return false
-  const bicycleOneway = /\boneway:bicycle=yes\b/.test(tags)
-  if (!bicycleOneway && /\bcycleway(?::(?:left|right))?=opposite(?:_lane|_track)?\b/.test(tags)) return false
-  const rev = /\breversedirection=yes\b/.test(tags)
-  if (/(?:^|\s)oneway=-1(?:\s|$)/.test(tags)) return !rev
-  return rev && (bicycleOneway ||
-    /(?:^|\s)oneway=(?:yes|true|1)(?:\s|$)/.test(tags) ||
-    (!/(?:^|\s)oneway=\S+/.test(tags) && /\bjunction=(?:roundabout|circular)\b/.test(tags)))
-}
-
-function appendDedupCoords(target: Coord[], slice: Coord[]): void {
-  for (const c of slice) {
-    if (target.length > 0) {
-      const last = target[target.length - 1]
-      if (last[0] === c[0] && last[1] === c[1]) continue
-    }
-    target.push(c)
-  }
-}
-
 /**
  * 基于 BRouter 返回的逐段 `messages` WayTags 与 3D 高程序列审计路线风险：
  * 只将道路标签关联到能在坐标序列中定位的段，避免把主线禁令套到相邻车道。
@@ -470,52 +548,6 @@ function mapRouteRows(
   }
 }
 
-function auditMappedRoute(
-  rows: readonly (StructureAuditRow | null)[],
-  coords: Coord[],
-  accessRisks = auditStructureAccess(rows, coords)
-): { risks: RouteRiskSegment[]; needsManualVerify: boolean; riskSummary?: string } {
-  const risks: RouteRiskSegment[] = []
-  let runDist = 0
-  let runCoords: Coord[] = []
-  const flushContraflow = () => {
-    if (runDist >= 80 && runCoords.length >= 2) {
-      const distanceM = Math.round(runDist)
-      risks.push({ kind: 'contraflow', label: `逆行借道 ${distanceM}m`, distanceM, coordinates: runCoords })
-    }
-    runDist = 0
-    runCoords = []
-  }
-  for (const row of rows) {
-    if (row && isTrueContraflowTags(row.tags)) {
-      runDist += row.distM
-      appendDedupCoords(runCoords, row.slice)
-    } else if (runDist > 0) {
-      flushContraflow()
-    }
-  }
-  flushContraflow()
-  risks.push(...accessRisks)
-
-  const steepRisks = detectSteepGradeRisks(coords)
-  if (steepRisks.length > 0) {
-    risks.push(...steepRisks)
-  }
-
-  const importantRisks = risks.filter(
-    (r) => r.kind === 'tunnel' || r.kind === 'bridge' || (r.kind === 'contraflow' && r.distanceM >= 150)
-  )
-  const riskSummary =
-    importantRisks.length > 0
-      ? `路线含需关注路段：${importantRisks
-          .slice(0, 2)
-          .map((r) => r.label)
-          .join('；')}`
-      : undefined
-
-  return { risks, needsManualVerify: accessRisks.length > 0, riskSummary }
-}
-
 export function auditRouteRisks(
   gj: GeoJSON.FeatureCollection | null | undefined,
   coords: Coord[],
@@ -529,9 +561,47 @@ type RouteSpanResult = SingleRouteResult & {
   accessDataMissing?: boolean
   reviewWindows?: ReviewWindow[]
   deniedSailing?: boolean
+  dynamicSnap?: boolean
+  objective?: 'distance' | 'major' | 'climb'
+  elevationSource?: string
 }
+
+const matchRoutedStops = (route: RouteSpanResult, points: [number, number][]) =>
+  matchRouteWaypoints(route.coordinates, points, route.dynamicSnap ? MAX_DYNAMIC_SNAP_M : WAYPOINT_SNAP_RADIUS_M)
+
+function describeWaypointSnaps(route: RouteSpanResult, waypoints: [number, number][]): RouteSpanResult {
+  const moved = matchRoutedStops(route, waypoints)?.flatMap(({ distanceM }, i) => distanceM >= WAYPOINT_SNAP_NOTICE_M
+    ? [`第 ${i + 1} 个路线点吸附到约 ${Math.round(distanceM)} 米外的可骑道路`] : [])
+  if (!moved?.length) return route
+  return { ...route, warning: [route.warning, ...moved].filter(Boolean).join('。') }
+}
+
 interface RouteSearchOptions extends RouteComputeOptions {
   restrictedRoadNogos?: NogoPoint[]
+  background?: boolean
+  snapWaypoints?: boolean
+  regionalTrunks?: boolean
+  secondaryProfile?: 'local' | 'online'
+  workerScope?: number
+  providerFallbackAvailable?: boolean
+  backupBaseUrl?: string
+  providerQueryCache?: CyclingQueryCache
+  strictBikeAccess?: boolean
+}
+
+const strategyProfile = 'cycling-distance'
+const engineObjective = (mode: RoutingMode) => mode === 'cycle-shortest' ? 'distance' :
+  mode === 'cycle-main' ? 'major' : mode === 'cycle-low-climb' ? 'climb' : undefined
+
+const complementaryMode = (mode: CyclingMode): CyclingMode =>
+  mode === 'cycle-main' || mode === 'cycle-shortest' ? 'cycle-frontage' : 'cycle-main'
+
+const unknownBoarding = (route: RouteSpanResult) => route.parts?.some((p) => p.ferry?.bicycle === 'unknown') ? 1 : 0
+function compareAuditedRoutes(a: RouteSpanResult, b: RouteSpanResult, mode: CyclingMode): number {
+  return Number(a.distanceM > ROUTE_LEG_LIMIT_M) - Number(b.distanceM > ROUTE_LEG_LIMIT_M) ||
+    unknownBoarding(a) - unknownBoarding(b) ||
+    (mode === 'cycle-low-climb' ? Number(Boolean(a.auditIncomplete)) - Number(Boolean(b.auditIncomplete)) || a.ascentM - b.ascentM : 0) ||
+    a.distanceM - b.distanceM
 }
 
 type ReviewCandidate = { route: RouteSpanResult; crossing?: Coord[]; meta: Pick<RouteAlternative, 'id' | 'section' | 'source' | 'bypass' | 'roadRef'> }
@@ -542,6 +612,11 @@ interface CrossingReview {
   section: number
   originalOptions: boolean
   bypassedPortions?: Coord[][]
+}
+interface ReviewedRestriction {
+  risk: RouteRiskSegment
+  nogo: NogoPoint
+  needsAccessCheck: boolean
 }
 
 function reviewKey(window: ReviewWindow): string {
@@ -646,21 +721,51 @@ function addPrivacyConnections(
 export class BRouterService {
   private baseDir: string
   private profilesDir: string
+  private readonly backupSettingsPath: string
+  private backupUrl?: string
+  private readonly onlineChecks = new Map<string, BRouterOnlineCheck>()
+  private readonly missingStrategyProfile = new Map<string, number>()
   private proc: ChildProcess | null = null
   private localRunning = false
   private localStartJob?: Promise<BRouterStatus>
   private localStopJob?: Promise<void>
-  private onlineProfileCache = new Map<string, string>()
-  private onlineProfilePromises = new Map<string, Promise<string | undefined>>()
   private previewAbort: AbortController | null = null
   private activeRouteControllers = new Map<string | symbol, AbortController>()
-  private onlineInFlight = 0
-  private onlineWaiters: Array<() => void> = []
+  private routingInFlight = 0
+  private routingWaiters: { wake: () => void; background: boolean }[] = []
   private readonly offlineOnly = process.argv.includes('--offline-routing')
 
-  constructor(userDataDir: string, profilesDir: string, private nationalRoads?: NationalRoadSource) {
+  constructor(userDataDir: string, profilesDir: string, private nationalRoads?: NationalRoadSource,
+    private readonly native?: HistoricalWorker) {
     this.baseDir = path.join(userDataDir, 'brouter')
     this.profilesDir = profilesDir
+    this.backupSettingsPath = path.join(this.baseDir, 'online-settings.json')
+    try {
+      const settings = JSON.parse(fs.readFileSync(this.backupSettingsPath, 'utf8'))
+      if (typeof settings?.backupUrl === 'string') this.backupUrl = normalizeBRouterBackupUrl(settings.backupUrl)
+    } catch {
+      // An empty profile starts with the public service.
+    }
+  }
+
+  async setOnlineBackup(value: unknown): Promise<BRouterStatus> {
+    if (typeof value !== 'string') throw new Error('请输入备用 BRouter 地址')
+    const input = value.trim()
+    const backupUrl = normalizeBRouterBackupUrl(input)
+    if (input && !backupUrl) throw new Error('请输入独立的 HTTPS BRouter 地址，或本机 HTTP 地址')
+    if (backupUrl !== this.backupUrl) {
+      fs.mkdirSync(this.baseDir, { recursive: true })
+      const pendingPath = this.backupSettingsPath + '.tmp'
+      try {
+        fs.writeFileSync(pendingPath, JSON.stringify({ backupUrl }), 'utf8')
+        fs.renameSync(pendingPath, this.backupSettingsPath)
+      } finally {
+        fs.rmSync(pendingPath, { force: true })
+      }
+      if (this.backupUrl) this.onlineChecks.delete(this.backupUrl)
+      this.backupUrl = backupUrl
+    }
+    return this.getStatus()
   }
 
   private getJarPath(): string {
@@ -687,7 +792,7 @@ export class BRouterService {
   }
 
   async getStatus(): Promise<BRouterStatus> {
-    const java = await this.checkJava()
+    const [java, workerStats] = await Promise.all([this.checkJava(), this.native?.stats()])
     const jarInstalled = fs.existsSync(this.getJarPath()) && fs.existsSync(this.getLookupsPath())
     const segDir = this.getSegmentsDir()
     const installedSegments = fs.existsSync(segDir)
@@ -700,7 +805,14 @@ export class BRouterService {
       jarInstalled,
       localRunning: this.localRunning,
       localUrl: `http://${LOCAL_HOST}:${LOCAL_PORT}/brouter`,
-      installedSegments
+      installedSegments,
+      routingBackend: this.native?.available ? 'go' : 'electron',
+      workerStats,
+      online: {
+        publicCheck: this.onlineChecks.get(resolveOnlineBRouterUrl()),
+        backupUrl: this.backupUrl,
+        backupCheck: this.backupUrl ? this.onlineChecks.get(this.backupUrl) : undefined
+      }
     }
   }
 
@@ -739,6 +851,11 @@ export class BRouterService {
 
   private syncLocalProfiles(profDir: string): void {
     fs.mkdirSync(profDir, { recursive: true })
+    const filename = strategyProfile + '.brf'
+    const strategyFile = [path.join(this.profilesDir, filename), path.join(process.cwd(), 'resources', 'profiles', filename)]
+      .find((file) => fs.existsSync(file))
+    if (!strategyFile) throw new Error(`缺少 BRouter 策略文件 ${filename}`)
+    fs.copyFileSync(strategyFile, path.join(profDir, filename))
     const modes: Array<{ mode: 'cycle-frontage' | 'cycle-main'; base: string }> = [
       { mode: 'cycle-frontage', base: 'cycling-frontage-first' },
       { mode: 'cycle-main', base: 'cycling-main-road' }
@@ -797,6 +914,7 @@ export class BRouterService {
       'java',
       [
         '-Xmx512m',
+        `-DmaxRunningTime=${LOCAL_SOLVE_SECONDS}`,
         '-cp',
         jarPath,
         'btools.server.RouteServer',
@@ -804,7 +922,7 @@ export class BRouterService {
         profDir,
         profDir,
         String(LOCAL_PORT),
-        '1',
+        String(MAX_ROUTING_CONCURRENCY),
         LOCAL_HOST
       ],
       {
@@ -899,91 +1017,42 @@ export class BRouterService {
     return climbPref === 'balanced' ? base : `${base}-${climbPref}`
   }
 
-  private ensureOnlineCustomProfile(
-    mode: 'cycle-frontage' | 'cycle-main',
-    climbPref: ClimbPreference = 'balanced'
-  ): Promise<string | undefined> {
-    const cacheKey = `${mode}:${climbPref}`
-    const cached = this.onlineProfileCache.get(cacheKey)
-    if (cached) return Promise.resolve(cached)
-
-    const pending = this.onlineProfilePromises.get(cacheKey)
-    if (pending) return pending
-
-    const nativeProfile = mode === 'cycle-frontage' ? 'trekking' : undefined
-    let brfContent: string
-    try {
-      brfContent = this.readProfileBrf(mode, climbPref)
-    } catch {
-      return Promise.resolve(nativeProfile)
-    }
-    const shortHash = crypto.createHash('sha256').update(brfContent).digest('hex').slice(0, 8)
-    const customId = `custom_rp_${shortHash}`
-
-    const job = (async () => {
-      try {
-        const res = await fetchWithProxy(`${resolveOnlineBRouterUrl()}/profile/${customId}`, {
-          method: 'POST',
-          body: brfContent,
-          signal: AbortSignal.timeout(8000)
-        })
-        if (res.ok) {
-          const json = (await res.json()) as { profileid?: string; error?: string }
-          if (json.profileid && !json.error) {
-            this.onlineProfileCache.set(cacheKey, json.profileid)
-            return json.profileid
-          }
-        }
-      } catch {
-        // Fallback to native regional cycling profile if custom profile upload is unavailable
-      } finally {
-        this.onlineProfilePromises.delete(cacheKey)
-      }
-      return nativeProfile
-    })()
-
-    this.onlineProfilePromises.set(cacheKey, job)
-    return job
-  }
-
-  warmUpOnlineProfiles(): void {
-    if (this.offlineOnly) return
-    void this.ensureOnlineCustomProfile('cycle-frontage', 'balanced').catch(() => {})
-    void this.ensureOnlineCustomProfile('cycle-main', 'balanced').catch(() => {})
-  }
-
-  private async runWithOnlineSlot<T>(
+  private async runWithRoutingSlot<T>(
     signal: AbortSignal | undefined,
-    fn: () => Promise<T>
+    fn: () => Promise<T>,
+    background = false
   ): Promise<T> {
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError')
     }
-    if (this.onlineInFlight >= MAX_ONLINE_CONCURRENCY) {
+    if (this.routingInFlight >= MAX_ROUTING_CONCURRENCY) {
       await new Promise<void>((resolve, reject) => {
         const wake = () => {
           signal?.removeEventListener('abort', onAbort)
-          this.onlineInFlight++
+          this.routingInFlight++
           resolve()
         }
         const onAbort = () => {
-          const idx = this.onlineWaiters.indexOf(wake)
-          if (idx !== -1) this.onlineWaiters.splice(idx, 1)
+          const idx = this.routingWaiters.indexOf(waiter)
+          if (idx !== -1) this.routingWaiters.splice(idx, 1)
           reject(new DOMException('Aborted', 'AbortError'))
         }
+        const waiter = { wake, background }
         signal?.addEventListener('abort', onAbort, { once: true })
-        this.onlineWaiters.push(wake)
+        const position = background ? -1 : this.routingWaiters.findIndex((item) => item.background)
+        if (position < 0) this.routingWaiters.push(waiter)
+        else this.routingWaiters.splice(position, 0, waiter)
       })
     } else {
-      this.onlineInFlight++
+      this.routingInFlight++
     }
     try {
       signal?.throwIfAborted()
       return await fn()
     } finally {
-      this.onlineInFlight--
-      const next = this.onlineWaiters.shift()
-      if (next) next()
+      this.routingInFlight--
+      const next = this.routingWaiters.shift()
+      next?.wake()
     }
   }
 
@@ -1021,6 +1090,9 @@ export class BRouterService {
     const controller = new AbortController()
     this.previewAbort = controller
     const timer = setTimeout(() => controller.abort(), 4500)
+    const publicCheck = this.onlineChecks.get(resolveOnlineBRouterUrl())
+    const backupBaseUrl = !this.localRunning && !this.offlineOnly && (publicCheck?.retryAt ?? 0) > Date.now()
+      ? this.backupUrl : undefined
 
     try {
       const results = await Promise.all(
@@ -1043,7 +1115,7 @@ export class BRouterService {
             leg.mode,
             controller.signal,
             true,
-            options,
+            { ...options, backupBaseUrl },
             options?.privacyZones
           )
           if (!this.isNavigationCandidate(res)) return []
@@ -1073,56 +1145,241 @@ export class BRouterService {
     _acceptedSegments?: FootprintSegment[],
     privacyZones?: PrivacyZone[] | null
   ): Promise<SingleRouteResult> {
-    const opts: RouteComputeOptions =
-      typeof requestKeyOrOpts === 'string'
-        ? { requestKey: requestKeyOrOpts }
-        : (requestKeyOrOpts ?? {})
+    const input = typeof requestKeyOrOpts === 'string' ? { requestKey: requestKeyOrOpts } : requestKeyOrOpts
+    const cycling = isCyclingMode(mode)
+    const strategy = cycling && mode !== 'cycle-frontage' ? mode : undefined
+    const baselineMode = strategy ? 'cycle-shortest' : mode
+    const estimatedM = cycling ? computeGeodesicLengthMeters(waypoints) : 0
+    const overLimit = (distanceM: number): SingleRouteResult => ({
+      ...directResult([], ROUTE_LEG_LIMIT_MESSAGE), limitExceededM: distanceM
+    })
+    if (estimatedM > ROUTE_LEG_LIMIT_M) return overLimit(estimatedM)
+    let opts: RouteSearchOptions = { ...input, workerScope: this.native?.begin(), providerQueryCache: new Map(),
+      strictBikeAccess: Boolean(strategy) }
+    const amapKey = (opts.amapReviewKey || process.env.AMAP_WEB_SERVICE_KEY)?.trim()
+    const amapAvailable = cycling && Boolean(amapKey) && !this.offlineOnly && privacyZones !== null &&
+      waypoints.length >= 2 && waypoints.every((point) => isMainlandPoint(point) && !isPrivateWaypoint(point, privacyZones))
+    const backupBaseUrl = cycling && !this.offlineOnly && privacyZones !== null && this.backupUrl !== resolveOnlineBRouterUrl()
+      ? this.backupUrl : undefined
+    const routingStops = (options: RouteSearchOptions): RouteSearchOptions => ({
+      ...options, snapWaypoints: true, providerFallbackAvailable: Boolean(amapAvailable || backupBaseUrl)
+    })
+    let userStops = routingStops(opts)
     const requestKey = opts.requestKey ?? Symbol()
 
     this.cancelPreview()
     this.activeRouteControllers.get(requestKey)?.abort()
     const controller = new AbortController()
     this.activeRouteControllers.set(requestKey, controller)
+    const budgetMs = opts.strategyChange === true ? STRATEGY_ROUTE_BUDGET_MS : ROUTE_BUDGET_MS
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(budgetMs)])
+    const graphBudgetMs = budgetMs - (amapAvailable ? AMAP_FALLBACK_BUDGET_MS : 0)
+    const graphDeadline = amapAvailable ? AbortSignal.timeout(graphBudgetMs) : undefined
+    const graphSignal = graphDeadline ? AbortSignal.any([signal, graphDeadline]) : signal
+    const publicDeadline = backupBaseUrl ? AbortSignal.timeout(Math.floor(graphBudgetMs / 2)) : graphDeadline
+    const primarySignal = backupBaseUrl && publicDeadline ? AbortSignal.any([graphSignal, publicDeadline]) : graphSignal
 
     try {
       let res = await this.routeWithChunking(
         waypoints,
-        mode,
-        controller.signal,
+        baselineMode,
+        primarySignal,
         false,
-        opts,
+        userStops,
         privacyZones
       )
-      const cycling = mode === 'cycle-main' || mode === 'cycle-frontage'
+      let providerWarning: string | undefined
+      if (res.aborted && publicDeadline?.aborted && !signal.aborted) {
+        res = { ...directResult(waypoints, '在线算路超时，可重算本段'), transientFailure: true }
+      }
+      const publicApproximation = Boolean(strategy && this.isResolvedRoute(res) && res.objective !== 'distance' && !res.privacySanitized)
+      if (backupBaseUrl && (res.transientFailure && !this.isResolvedRoute(res) || publicApproximation) && !graphSignal.aborted) {
+        const standbyOptions = { ...opts, backupBaseUrl }
+        const standbyStops = routingStops(standbyOptions)
+        const standby = await this.routeWithChunking(waypoints, baselineMode, graphSignal, false, standbyStops, privacyZones)
+        if (this.isResolvedRoute(standby) && (!publicApproximation || standby.objective === 'distance')) {
+          res = standby
+          opts = standbyOptions
+          userStops = standbyStops
+        } else if (!publicApproximation) {
+          providerWarning = standby.aborted ? '备用 BRouter 算路超时' : '备用 BRouter 未能完成算路'
+          if (standby.risks?.length) res = { ...res, risks: [...(res.risks ?? []), ...standby.risks] }
+        }
+      }
+      if (cycling && amapKey && amapAvailable && privacyZones !== null && !signal.aborted &&
+          !this.isResolvedRoute(res) && !res.privacySanitized) {
+        if (res.transientFailure) {
+          const fallback = await this.routeWithAmap(waypoints, mode, amapKey, opts, privacyZones, res.risks, signal)
+          if ('route' in fallback && !signal.aborted) {
+            const route = strategy ? this.describeCyclingStrategy(strategy, fallback.route, fallback.route, false) : fallback.route
+            return route.distanceM > ROUTE_LEG_LIMIT_M ? overLimit(route.distanceM) : describeWaypointSnaps(route, waypoints)
+          }
+          if ('warning' in fallback) providerWarning = [providerWarning, fallback.warning].filter(Boolean).join('。')
+        }
+      }
       const original = res
       if (cycling && !res.aborted &&
           (res.risks?.some((risk) => risk.access) || (res.source !== 'direct' && res.accessDataMissing))) {
-        res = await this.resolveStructureAccess(waypoints, mode, res, opts, privacyZones, controller.signal)
+        res = await this.resolveStructureAccess(waypoints, baselineMode, res, userStops, privacyZones, signal)
       }
-      if (mode === 'cycle-main' && this.nationalRoads && privacyZones !== null &&
-          !privacyZones?.some((zone) => zone.enabled) && this.isNavigationCandidate(res)) {
-        res = await this.preferNationalRoad(waypoints, res, opts, privacyZones, controller.signal)
-      }
-      if (cycling && !controller.signal.aborted && privacyZones !== null) {
-        res = await this.applyLocalReviews(waypoints, mode, original, res, opts, privacyZones, controller.signal)
+      if (cycling && !signal.aborted && privacyZones !== null) {
+        res = strategy ? await this.selectCyclingRoute(waypoints, strategy, original, res, opts, privacyZones, signal) :
+          await this.applyLocalReviews(waypoints, mode, original, res, opts, privacyZones, signal)
       }
       if (controller.signal.aborted) {
         return { coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, source: 'direct', aborted: true }
       }
-      if (cycling && this.isResolvedRoute(res)) {
-        const matches = matchRouteWaypoints(res.coordinates, waypoints)
-        const moved = matches?.flatMap(({ distanceM }, i) => distanceM >= WAYPOINT_SNAP_NOTICE_M
-          ? [`第 ${i + 1} 个路线点吸附到约 ${Math.round(distanceM)} 米外的可骑道路`]
-          : [])
-        if (moved?.length) res.warning = [res.warning, ...moved].filter(Boolean).join('。')
+      if (cycling && this.isResolvedRoute(res) && res.distanceM > ROUTE_LEG_LIMIT_M) return overLimit(res.distanceM)
+      if (signal.aborted) {
+        const pendingAccess = res.accessDataMissing || res.risks?.some((risk) => risk.access)
+        if (res.aborted || !this.isResolvedRoute(res) || pendingAccess) {
+          const route = res.coordinates.length >= 2 ? res : directResult(waypoints)
+          const risks = res.risks ?? original.risks
+          const accessRisk = risks?.find((risk) => risk.access)
+          const warning = [accessRisk?.label, providerWarning, '本段算路或通行核对超时，可单独重算'].filter(Boolean).join('。')
+          return { ...routeGeometry(route), risks, warning, source: 'direct', review: res.review,
+            transientFailure: !pendingAccess && !accessRisk || undefined,
+            parts: [{ startIndex: 0, endIndex: route.coordinates.length - 1, source: 'direct', warning }] }
+        }
       }
-      const { auditRows, accessDataMissing, reviewWindows, deniedSailing, ...result } = res
+      if (cycling && this.isResolvedRoute(res)) {
+        if (strategy && !res.strategyEvaluation) res = this.describeCyclingStrategy(strategy, res, res, res.objective === 'distance')
+        res = describeWaypointSnaps(res, waypoints)
+      }
+      if (providerWarning) res = { ...res, warning: [res.warning, providerWarning].filter(Boolean).join('。') }
+      if (cycling && res.review?.alternatives?.some((choice) => choice.path.distanceM > ROUTE_LEG_LIMIT_M)) {
+        res = { ...res, review: { ...res.review, alternatives: res.review.alternatives.filter((choice) => choice.path.distanceM <= ROUTE_LEG_LIMIT_M) } }
+      }
+      const { auditRows, accessDataMissing, reviewWindows, deniedSailing, dynamicSnap, objective, elevationSource, ...result } = res
       return result
     } finally {
+      this.native?.end(opts.workerScope)
       if (this.activeRouteControllers.get(requestKey) === controller) {
         this.activeRouteControllers.delete(requestKey)
       }
     }
+  }
+
+  private describeCyclingStrategy(mode: CyclingStrategy, baseline: RouteSpanResult, selected: RouteSpanResult,
+    exact: boolean, comparable?: boolean): RouteSpanResult {
+    const d0 = cyclingRouteMetrics(baseline), measured = cyclingRouteMetrics(selected)
+    const classified = measured.classifiedM + 2 >= measured.distanceM && measured.distanceM > 0
+    const benefit = climbBenefit(d0, measured)
+    const elevationComparable = comparable ?? (benefit !== undefined)
+    const commonElevation = elevationComparable && (d0.ascentM === undefined || measured.ascentM === undefined)
+    const source = selected.source === 'amap-cycling' ? '高德普通自行车' : 'BRouter 骑行候选'
+    const warning = [selected.warning, !exact && `未取得精确最短距离基准，采用${source}实测里程`,
+      mode === 'cycle-low-climb' && !elevationComparable && (exact ? '缺少同源完整高程，采用可骑最短基准' :
+        '缺少同源完整高程，采用当前骑行候选中的最短路线'), mode === 'cycle-low-climb' && commonElevation &&
+        '共同路段高程不全，按同源差异路段比较爬升，全程累计爬升不完整'].filter(Boolean).join('。') || undefined
+    return { ...selected, warning, strategyEvaluation: {
+      mode, baseline: exact ? 'distance-profile' : 'available-routes', baselineDistanceM: Math.round(d0.distanceM),
+      baselineAscentM: d0.ascentM, mainRoadRatio: measured.classifiedM > 0 && measured.distanceM > 0 ?
+        Math.min(1, measured.mainRoadM / measured.distanceM) : undefined,
+      unclassifiedDistanceM: Math.round(Math.max(0, measured.distanceM - measured.classifiedM)),
+      weightedDistanceM: classified ? weightedRoadDistance(measured) : undefined,
+      elevationComparable: mode === 'cycle-low-climb' ? elevationComparable : undefined,
+      elevationComparison: mode === 'cycle-low-climb' ? !elevationComparable ? 'unavailable' : commonElevation ? 'common-sections' : 'absolute' : undefined,
+      climbBenefitM: mode === 'cycle-low-climb' && elevationComparable ? benefit : undefined
+    } }
+  }
+
+  private async selectCyclingRoute(waypoints: [number, number][], mode: CyclingStrategy,
+    original: RouteSpanResult, base: RouteSpanResult, opts: RouteSearchOptions,
+    zones: PrivacyZone[] | undefined, signal: AbortSignal): Promise<RouteSpanResult> {
+    const frozen = this.isNavigationCandidate(base) && !base.privacySanitized ?
+      matchRoutedStops(base, waypoints)?.map((stop) => stop.point) : undefined
+    const mayCompare = frozen && !frozen.some((stop) => isPrivateWaypoint(stop, zones))
+    const fixed = (route: RouteSpanResult) => this.isNavigationCandidate(route) && !route.privacySanitized &&
+      (!frozen || !!matchRouteWaypoints(route.coordinates, frozen, 2))
+    const study = async (route: RouteSpanResult, requested: CyclingMode) => {
+      if (signal.aborted || !fixed(route)) return
+      const checked = await this.applyLocalReviews(waypoints, requested, original, route, opts, zones, signal)
+      if (fixed(checked)) return checked
+    }
+    const getCandidate = async () => {
+      if (!mayCompare || signal.aborted) return
+      if (mode === 'cycle-shortest' && (base.objective === 'distance' ||
+          base.distanceM <= computeGeodesicLengthMeters(frozen) + 2)) return
+      const opt = { ...opts, background: true,
+        secondaryProfile: mode === 'cycle-shortest' ? 'online' as const : undefined }
+      return this.routeWithChunking(frozen, mode, signal, false, opt, zones)
+    }
+    const nationalCandidate = mayCompare && mode === 'cycle-main' && this.nationalRoads && !zones?.some((zone) => zone.enabled)
+      ? this.preferNationalRoad(frozen, base, opts, zones, signal) : undefined
+    const [reviewed, strategyRoute, national] = await Promise.all([
+      this.applyLocalReviews(waypoints, mode === 'cycle-low-climb' ? 'cycle-shortest' : mode, original, base, opts, zones, signal),
+      getCandidate(), nationalCandidate
+    ])
+    const valid = [reviewed].filter(fixed)
+    for (const route of [strategyRoute, national]) {
+      if (!route || signal.aborted || !fixed(route)) continue
+      if (route.coordinates === base.coordinates && reviewed.coordinates === base.coordinates) {
+        if (route.reviewWindows?.length && !reviewed.review) {
+          const withReview = await study(route, mode)
+          if (withReview) valid[0] = withReview
+        } else if (route.parts?.some((p) => p.roadRef) && valid.length) valid[0] = { ...valid[0], parts: route.parts }
+        continue
+      }
+      if (valid.some((v) => v.coordinates === route.coordinates)) continue
+      const raw = cyclingRouteMetrics(route)
+      if (valid.length) {
+        const shortest = valid.reduce((a, b) => a.distanceM <= b.distanceM ? a : b)
+        const m0 = cyclingRouteMetrics(shortest)
+        if (unknownBoarding(route) > unknownBoarding(shortest)) continue
+        if (raw.distanceM >= m0.distanceM && chooseCyclingStrategy(mode, m0, [raw]) === 0) continue
+      }
+      const checked = await study(route, mode)
+      if (checked) valid.push(checked)
+    }
+    if (!valid.length) return reviewed
+    // Rebase on a genuinely shorter measured full route when a generic online
+    // preset, safety reroute, or graph rounding yielded a longer witness.
+    const boarding = Math.min(...valid.map(unknownBoarding))
+    const eligible = valid.filter((r) => unknownBoarding(r) === boarding)
+    const measured = eligible.map(cyclingRouteMetrics)
+    const shortestIndex = measured.reduce((at, metrics, i) => metrics.distanceM < measured[at].distanceM ? i : at, 0)
+    const shortest = eligible[shortestIndex], d0 = measured[shortestIndex]
+    const other = eligible.filter((_, i) => i !== shortestIndex)
+    const index = chooseCyclingStrategy(mode, d0, other.map(cyclingRouteMetrics))
+    const selected = index ? other[index - 1] : shortest
+    const comparable = strategyRoute && fixed(strategyRoute) ? climbBenefit(d0, cyclingRouteMetrics(strategyRoute)) !== undefined :
+      d0.ascentM !== undefined
+    const exact = shortest.objective === 'distance' && !unknownBoarding(shortest)
+    return { ...this.describeCyclingStrategy(mode, shortest, selected, exact, comparable),
+      dynamicSnap: base.dynamicSnap || selected.dynamicSnap }
+  }
+
+  private async routeWithAmap(waypoints: [number, number][], mode: CyclingMode, key: string, opts: RouteSearchOptions,
+    privacyZones: PrivacyZone[] | undefined, previousRisks: RouteRiskSegment[] | undefined, signal: AbortSignal
+  ): Promise<{ route: SingleRouteResult } | { warning: string }> {
+    const avoid = opts.nogos ?? []
+    const restrictions = previousRisks?.filter((risk) => risk.access || risk.kind === 'contraflow') ?? []
+    const permitsRoad = (route: RouteResult) => {
+      const line = route.coordinates
+      if (conflictsWithRouteLimits(line, avoid, privacyZones)) return false
+      const carriageways = route.parts?.some((part) => part.ferry)
+        ? route.parts.filter((part) => !part.ferry).map((part) => line.slice(part.startIndex, part.endIndex + 1)) : [line]
+      return carriageways.every((road) => !auditStructureAccess([], road).some((risk) => risk.access) &&
+        !restrictions.some((risk) => usesRestrictedCarriageway(risk.coordinates, road)))
+    }
+    const replies = await Promise.all(waypoints.slice(1).map((to, i) => queryAmapCyclingPaths([waypoints[i], to], mode, key, signal, {
+      endpointRadiusM: WAYPOINT_SNAP_RADIUS_M, cache: opts.providerQueryCache
+    })))
+    const spans = []
+    for (const reply of replies) {
+      if ('failure' in reply) return { warning: reply.failure.detail }
+      const routes = reply.candidates.filter(hasContinuousProviderSteps).flatMap((choice) => {
+        const route = providerRoadGeometry(choice, true)
+        return route && permitsRoad(route) ? [{ ...route, distanceM: Math.round(computeGeodesicLengthMeters(route.coordinates)) }] : []
+      })
+      spans.push(routes)
+    }
+    const route = joinProviderRoadSpans(spans)
+    if (!route || !permitsRoad(route)) return { warning: '高德未找到符合通行及接道条件的完整骑行路线' }
+    const ferryNotice = route.parts.some((part) => part.ferry) ? '。含轮渡，请核对当日班次' : ''
+    return { route: { ...route, warning: 'BRouter 服务暂不可用，已用高德普通自行车算路' + ferryNotice,
+      parts: route.parts.map((part) => ({ ...part, profile: AMAP_BICYCLING_PROFILE })) } }
   }
 
   private isResolvedRoute(result: SingleRouteResult): boolean {
@@ -1139,15 +1396,33 @@ export class BRouterService {
    * calculation and direction only; a provider detour is not a legal prohibition. */
   private async applyLocalReviews(
     waypoints: [number, number][], mode: RouteReviewOption['mode'], original: RouteSpanResult, base: RouteSpanResult,
-    options: RouteComputeOptions, zones: PrivacyZone[] | undefined, signal: AbortSignal
+    options: RouteSearchOptions, zones: PrivacyZone[] | undefined, signal: AbortSignal
   ): Promise<RouteSpanResult> {
-    const stops = matchRouteWaypoints(base.coordinates, waypoints)?.map((p) => p.point)
+    const anchors = matchRoutedStops(base, waypoints)
+    const stops = anchors?.map((p) => p.point)
     const reviews: CrossingReview[] = []
+    const fullTripWindows = new Map<number, Set<ReviewWindow>>()
     const queried = new Map<string, { window: ReviewWindow; result: Promise<CrossingReview | undefined> }>()
-    const disputed = new Map<string, { risk: RouteRiskSegment; nogo: NogoPoint }>()
+    const disputed = new Map<string, ReviewedRestriction>()
     const candidates: ReviewCandidate[] = []
+    const signedRoads = new WeakSet<RouteSpanResult>()
+    const providerPreviews: RouteAlternative[] = []
+    const prohibitedRoads = new Set<Coord[]>()
+    const conditionalRoads = new Set<Coord[]>()
+    let advisoryReviews = 0
+    const retainProhibitions = (route: RouteSpanResult) => {
+      for (const risk of route.risks ?? []) if (risk.access === 'prohibited') prohibitedRoads.add(risk.coordinates)
+      for (const row of route.auditRows ?? []) if (row) {
+        const access = taggedAccess(parseTags(row.tags))
+        if (access === 'prohibited') prohibitedRoads.add(row.slice)
+        else if (access === 'unverified' || isTrueContraflowTags(row.tags)) conditionalRoads.add(row.slice)
+      }
+    }
+    const passesProhibition = (line: Coord[]) => [...prohibitedRoads].some((axis) => usesRestrictedCarriageway(axis, line))
+    retainProhibitions(original)
+    retainProhibitions(base)
     const ordinaryRuns = new WeakMap<RouteSpanResult, Coord[][]>()
-    const checkedVersion = new WeakMap<RouteSpanResult, { version: number; conflicts: { risk: RouteRiskSegment; nogo: NogoPoint }[] }>()
+    const checkedVersion = new WeakMap<RouteSpanResult, { version: number; conflicts: ReviewedRestriction[] }>()
     const ordinaryRoads = (route: RouteSpanResult) => {
       let roads = ordinaryRuns.get(route)
       if (!roads) {
@@ -1185,23 +1460,55 @@ export class BRouterService {
       checkedVersion.set(route, { version: disputed.size, conflicts })
       return conflicts
     }
-    const remember = (coordinates: Coord[], kind: 'bridge' | 'tunnel', label: string, check?: CrossingReview) => {
+    const batchRestrictions = async (route: RouteSpanResult) => {
+      const version = disputed.size
+      if (!this.native?.available || !version || checkedVersion.get(route)?.version === version) return
+      const roads = ordinaryRoads(route)
+      if (!roads.length || version * roads.length > 512 || version + roads.length > 512) return
+      const restrictions = [...disputed.values()]
+      const queries = restrictions.flatMap((_, reference) => roads.map((_, index) => ({
+        reference, path: version + index, nearM: 4, minimumLengthM: 2, sharedRunM: 50
+      })))
+      const result = await this.native.align([...restrictions.map(({ risk }) => risk.coordinates), ...roads], queries, signal)
+        .catch(() => undefined)
+      if (result?.length !== queries.length || disputed.size !== version || signal.aborted) return
+      const conflicts = restrictions.filter((_, index) =>
+        result.slice(index * roads.length, (index + 1) * roads.length).includes('matches'))
+      checkedVersion.set(route, { version, conflicts })
+    }
+    const needsConfirmation = (route: RouteSpanResult) => blocked(route).some((item) => item.needsAccessCheck)
+    const knownSeparateLane = (route: RouteSpanResult, crossing: Coord[]) => route.auditRows?.some((r) => {
+      if (!r || !r.tags.includes('separate')) return false
+      const tags = parseTags(r.tags), side = tags.get('reversedirection') === 'yes' ? 'left' : 'right'
+      return (tags.get('cycleway:' + side) ?? tags.get('cycleway:both') ?? tags.get('cycleway')) === 'separate' &&
+        usesReviewedCrossing(r.slice, crossing)
+    })
+    const remember = (coordinates: Coord[], kind: 'bridge' | 'tunnel', label: string, check?: CrossingReview, needsAccessCheck = false) => {
       const key = JSON.stringify(coordinates.map(([x, y]) => [x, y]))
-      if (disputed.has(key)) return
+      const existing = disputed.get(key)
+      if (existing) { existing.needsAccessCheck ||= needsAccessCheck; return }
       const i = Math.max(1, Math.floor(coordinates.length / 2))
       const [lon, lat] = interpolateRouteCoordinate(coordinates[i - 1], coordinates[i], 0.5)
       disputed.set(key, { risk: { kind, access: 'unverified', label, coordinates, sourceUrl: check?.review.amapUrl,
-        distanceM: Math.round(computeGeodesicLengthMeters(coordinates)) }, nogo: { id: 'review-' + disputed.size, lon, lat, radiusM: 6 } })
+        distanceM: Math.round(computeGeodesicLengthMeters(coordinates)) }, nogo: { id: 'review-' + disputed.size, lon, lat, radiusM: 6 }, needsAccessCheck })
     }
-    const getReview = (window: ReviewWindow, selected: RouteSpanResult, localChoices: boolean) => {
+    const priorReview = (window: ReviewWindow) => queried.get(reviewKey(window)) ??
+      [...queried.values()].find((item) => sameDirectedCrossing(item.window, window))
+    const getReview = (window: ReviewWindow, selected: RouteSpanResult, localChoices: boolean, onFullTrip = true) => {
       const key = reviewKey(window)
-      const existing = queried.get(key) ?? [...queried.values()].find((item) => sameDirectedCrossing(item.window, window))
+      const existing = priorReview(window)
+      if (onFullTrip && window.waypointSpan !== undefined) {
+        const inSpan = fullTripWindows.get(window.waypointSpan) ?? new Set<ReviewWindow>()
+        inSpan.add(existing?.window ?? window)
+        fullTripWindows.set(window.waypointSpan, inSpan)
+      }
       if (existing) return existing.result
+      const section = queried.size
       const pending = (async () => {
           const provider: RouteReviewOption[] = [], bypassedPortions: Coord[][] = []
           const review = await this.buildRouteReview(window, selected, mode, options, zones, signal, provider, localChoices, bypassedPortions)
           if (!review) return
-          const entry = { review, provider, window, section: reviews.length, originalOptions: localChoices, bypassedPortions }
+          const entry = { review, provider, window, section, originalOptions: localChoices, bypassedPortions }
           reviews.push(entry)
           const crossing = window.crossing
           const nonCycling = crossing && review.amapCheck?.status === 'uncertain' && provider.some((choice) =>
@@ -1209,7 +1516,7 @@ export class BRouterService {
               usesReviewedCrossing(crossing, choice.coordinates.slice(p.startIndex, p.endIndex + 1), 10)))
           if (crossing && window.kind && (window.reason === 'structure' || review.amapCheck?.status === 'detour' || nonCycling)) {
             const detail = review.amapCheck?.status === 'detour' ? '高德普通自行车方案均绕行，此处骑行通道待核实' : window.label
-            remember(crossing, window.kind, detail, entry)
+            remember(crossing, window.kind, detail, entry, window.reason === 'structure' || !!nonCycling || !!knownSeparateLane(selected, crossing))
           }
           return entry
         })()
@@ -1217,45 +1524,68 @@ export class BRouterService {
       return pending
     }
     const inspect = async (route: RouteSpanResult, routeStops: [number, number][], localChoices = false) => {
-      if (!this.isNavigationCandidate(route) || (!localChoices && blocked(route).length)) return false
-      if (route.parts?.some((part) => part.source === 'amap-cycling' && !part.ferry &&
+      retainProhibitions(route)
+      if (!this.isNavigationCandidate(route)) return false
+      if (this.native?.available) await batchRestrictions(route)
+      if (!localChoices && needsConfirmation(route)) return false
+      if (!signedRoads.has(route) && route.parts?.some((part) => part.source === 'amap-cycling' && !part.ferry &&
           auditStructureAccess([], route.coordinates.slice(part.startIndex, part.endIndex + 1)).some((risk) => risk.access))) return false
       const replacement = disputed.size > 0 || !!original.risks?.some((risk) => risk.access)
       const crossings = carriagewayReviewCrossings(route.auditRows ?? [], replacement).filter((r) =>
         !r.replacementOnly || !usesReviewedCrossing(r.coordinates, original.coordinates))
-      const windows = this.structureReviewWindows(route, routeStops, zones, crossings, 'carriageway')
-      let clear = true
-      for (const crossing of crossings) {
+      const separateEntries = new Set(crossings.filter((crossing) => knownSeparateLane(route, crossing.coordinates)))
+      const followsRestriction = [...disputed.values()].some((item) => item.needsAccessCheck) || !!original.risks?.some((risk) => risk.access)
+      const windows = new Map(this.structureReviewWindows(route, routeStops, zones, crossings, 'carriageway')
+        .map((window) => [window.crossing, window]))
+      const checkCrossing = async (crossing: ReviewCrossing) => {
         const changedCrossing = replacement && !usesReviewedCrossing(crossing.coordinates, original.coordinates)
-        const window = windows.find((w) => w.crossing === crossing.coordinates)
+        const window = windows.get(crossing.coordinates)
         if (window) {
-          const entry = await getReview(window, route, localChoices)
-          if (changedCrossing && entry?.review.amapCheck?.status !== 'corroborated') {
-            remember(crossing.coordinates, crossing.kind, crossing.label, entry)
-            clear = false
+          // An already audited ordinary bridge is eligible without a bicycle
+          // tag. Reserve provider capacity for actual access and entrance doubts.
+          if (!separateEntries.has(crossing) && !(changedCrossing && followsRestriction) && !priorReview(window)) {
+            if (advisoryReviews >= MAX_ADVISORY_CROSSING_REVIEWS) return !signal.aborted
+            advisoryReviews++
           }
-          if (!localChoices && (!clear || blocked(route).length)) return false
+          const entry = await getReview(window, route, localChoices, routeStops === stops || routeStops === waypoints)
+          if (changedCrossing && entry?.review.amapCheck?.status !== 'corroborated') {
+            remember(crossing.coordinates, crossing.kind, crossing.label, entry, !!knownSeparateLane(route, crossing.coordinates))
+            if (needsConfirmation(route)) return false
+          }
         }
         // An endpoint on a suspicious bridge may leave no approach on one side.
         // Keep such a section unresolved; never query a private point to fill a gap.
         else if (changedCrossing && (crossing.coordinates.some(isMainlandPoint) || (routeStops.every(isMainlandPoint) && routeStops.length > 0))) {
-          remember(crossing.coordinates, crossing.kind, crossing.label)
-          clear = false
+          remember(crossing.coordinates, crossing.kind, crossing.label, undefined, !!knownSeparateLane(route, crossing.coordinates))
+          if (needsConfirmation(route)) return false
         }
+        return !signal.aborted
       }
-      return clear && !signal.aborted && !blocked(route).length
+      crossings.sort((a, b) => Number(separateEntries.has(b)) - Number(separateEntries.has(a)) ||
+        Number(b.kind === 'tunnel') - Number(a.kind === 'tunnel') ||
+        computeGeodesicLengthMeters(b.coordinates) - computeGeodesicLengthMeters(a.coordinates))
+      if (localChoices) {
+        const checked = await Promise.all(crossings.map(checkCrossing))
+        if (checked.includes(false)) return false
+      } else for (const crossing of crossings) {
+        if (!await checkCrossing(crossing) || needsConfirmation(route)) return false
+      }
+      return !signal.aborted && !needsConfirmation(route)
     }
     const originalAccess = original.risks?.filter((r) => (r.kind === 'bridge' || r.kind === 'tunnel') &&
       r.access && (r.access !== 'prohibited' || !this.isNavigationCandidate(base) || !!(options.amapReviewKey || process.env.AMAP_WEB_SERVICE_KEY))) ?? []
-    for (const window of this.structureReviewWindows(original, waypoints, zones, policyReviewRisks(original.coordinates, originalAccess), 'structure')) {
-      await getReview(window, base, true)
-    }
-    for (const window of base.reviewWindows ?? []) await getReview(window, base, true)
+    await Promise.all(this.structureReviewWindows(original, waypoints, zones, policyReviewRisks(original.coordinates, originalAccess), 'structure')
+      .map((window) => getReview(window, base, true)))
+    await Promise.all((base.reviewWindows ?? []).map((window) => getReview(window, base, true)))
     const baselineSafe = await inspect(base, waypoints, true)
+    const needsPrimaryCorrection = () => !baselineSafe || needsConfirmation(base)
+    let optionalRoadBudget: AbortSignal | undefined
+    const roadProofSignal = () => needsPrimaryCorrection() ? signal :
+      (optionalRoadBudget ??= AbortSignal.any([signal, AbortSignal.timeout(options.strategyChange ? 3600 : OPTIONAL_REVIEW_BUDGET_MS)]))
+    reviews.sort((a, b) => a.section - b.section)
     if (!reviews.length && !disputed.size) return base
 
     const safeCandidates: ReviewCandidate[] = []
-    const unknownBoarding = (route: RouteSpanResult) => route.parts?.some((p) => p.ferry?.bicycle === 'unknown') ? 1 : 0
     const competitive = (route: RouteSpanResult) => {
       const ferries = safeCandidates.filter((c) => c.route.parts?.some((p) => p.ferry) && !blocked(c.route).length &&
         (!unknownBoarding(c.route) || unknownBoarding(route)))
@@ -1263,8 +1593,142 @@ export class BRouterService {
       return route.distanceM <= bestM + Math.max(4500, bestM * 0.25)
     }
     const waterEvidence = new Map<string, Promise<RouteSpanResult>>()
+    let recommendations = 0
     let processed = 0, reviewIndex = 0, triedNogos = -1, triedMatchedProfile = false
-    if (stops && (this.isResolvedRoute(base) || this.isResolvedRoute(original))) {
+    if (stops && anchors && (this.isResolvedRoute(base) || this.isResolvedRoute(original))) {
+      const amapKey = options.amapReviewKey || process.env.AMAP_WEB_SERVICE_KEY
+      const endpointChecks = new Map<string, Promise<{ provider: RouteReviewOption[]; choices: RouteReviewOption[]; amapCheck: RouteReview['amapCheck'] }>>()
+      const checkEndpoints = (url: string, window: ReviewWindow, graphEnds?: ReturnType<typeof reviewEndpoints>) => {
+        let check = endpointChecks.get(url)
+        if (!check) {
+          check = (async () => {
+            const prior = reviews.find((entry) => entry.review.amapUrl === url)
+            if (prior) return { provider: prior.provider, choices: prior.review.options, amapCheck: prior.review.amapCheck }
+            const provider: RouteReviewOption[] = [], choices: RouteReviewOption[] = []
+            const amapCheck = await verifyAmapCycling(window, mode, choices, amapKey, signal, provider, undefined, graphEnds,
+              this.native, options.providerQueryCache)
+            return { provider, choices, amapCheck }
+          })()
+          endpointChecks.set(url, check)
+        }
+        return check
+      }
+      const reviewedRoadSpans = new Set<number>()
+      const roadEvidence = new Map<string, Promise<RouteSpanResult>>()
+      const checkRoadProvider = async (provider: RouteReviewOption[], span: number, section: number, fullSpan: boolean) => {
+        const providerRoad = provider.filter((p) => !p.hasFerry && !p.requiresWalking && hasContinuousProviderSteps(p) &&
+          !conflictsWithRouteLimits(p.coordinates, options.nogos ?? [], zones)).sort((a, b) => a.distanceM - b.distanceM)
+        // A complete, permitted primary route can keep an unconnected provider
+        // line as a comparison. Only its optional graph proofs share this cap.
+        const proofSignal = roadProofSignal()
+        // Prove any potentially overlapping statutory closure against a real local
+        // directed graph. Both queries use only public points on this dispute.
+        const solvePublicRoad = async (points: [number, number][]) => {
+          if (proofSignal.aborted || points.some((p) => isPrivateWaypoint(p, zones))) return directResult([], '接驳未核实')
+          const road = await this.routeSingleSpan(points, 'cycle-shortest', proofSignal, false, {
+            ...options, restrictedRoadNogos: [...disputed.values()].filter((r) => r.needsAccessCheck).map((r) => r.nogo), background: true
+          }, zones)
+          return conflictsWithRouteLimits(road.coordinates, options.nogos ?? [], zones) || needsConfirmation(road) ||
+            road.parts?.some((p) => p.ferry) || !await inspect(road, points) ? directResult([], '接驳未核实') : road
+        }
+        const solve = (points: [number, number][]) => {
+          const key = JSON.stringify(points.map(roundedPoint))
+          const existing = roadEvidence.get(key)
+          if (existing) return existing
+          const checked = solvePublicRoad(points)
+          roadEvidence.set(key, checked)
+          void checked.then(() => {
+            if (proofSignal.aborted && roadEvidence.get(key) === checked) roadEvidence.delete(key)
+          }, () => { if (roadEvidence.get(key) === checked) roadEvidence.delete(key) })
+          return checked
+        }
+        let shown = false
+        for (const choice of providerRoad) {
+          if (signal.aborted) return
+          const raw = providerRoadGeometry(choice)
+          if (!raw || passesProhibition(raw.coordinates)) continue
+          const independent = [base, original, ...safeCandidates.map((c) => c.route)].filter((r) => this.isNavigationCandidate(r) && !blocked(r).length)
+          const pending = reviews.some((r) => fullTripWindows.get(span)?.has(r.window) && r.window.crossing &&
+            r.review.amapCheck?.status !== 'corroborated' &&
+            unresolvedCarriageway(r.window.crossing, raw.coordinates, independent, r.review.amapCheck?.status === 'detour',
+              fullSpan ? r.provider.filter(hasContinuousProviderSteps) : []))
+          const safeCrossings = !proofSignal.aborted && !needsConfirmation(raw) && !pending &&
+            ![...conditionalRoads].some((r) => usesRestrictedCarriageway(r, raw.coordinates)) &&
+            await verifyProviderRoadCrossings(raw, solve, proofSignal)
+          const road = safeCrossings && await connectProviderRoad(raw, stops, span, solve, proofSignal, this.isResolvedRoute(base) ? base : original)
+          if (road && !conflictsWithRouteLimits(road.coordinates, options.nogos ?? [], zones) && matchRouteWaypoints(road.coordinates, stops, 2)) {
+            signedRoads.add(road)
+            if (await inspect(road, stops)) {
+              safeCandidates.push({ route: road, meta: { id: 'provider-road-' + span, section, source: 'amap', bypass: true } })
+              return true
+            }
+          }
+          // A signed same-stop trace may legitimately snap to another street. Show
+          // its actual endpoints; a straight segment to our waypoint would be fictitious.
+          if (!signal.aborted) {
+            const connected = !fullSpan && attachProviderRoadPreview(raw, this.isResolvedRoute(base) ? base : original)
+            const preview = fullSpan && stops.length === 2 ? raw : connected && matchRouteWaypoints(connected.coordinates, stops, 2) && connected
+            if (preview && !conflictsWithRouteLimits(preview.coordinates, options.nogos ?? [], zones) &&
+                !passesProhibition(preview.coordinates)) {
+              const middle = raw.coordinates[Math.floor(raw.coordinates.length / 2)]
+              if (!providerPreviews.length && compareRoutePaths(preview, base).kind === 'different') {
+                providerPreviews.push({ id: 'provider-road-review-' + span, section, source: 'amap', reviewOnly: true,
+                  anchor: [middle[0], middle[1]], path: { ...routeGeometry(preview), needsManualVerify: true,
+                    warning: safeCrossings ? '高德原线，途经点接驳待核' : '高德原线，桥隧车道通行待核' } })
+              }
+              shown = true
+              if (!fullSpan || proofSignal.aborted) return true
+            }
+          }
+          // Keep one genuine preview. A second variant in this same response
+          // may ride another crossing and qualify without a new provider call.
+        }
+        return shown
+      }
+      let guidedExclusions = 0
+      const solveAffectedRoadSpan = async () => {
+        if (this.offlineOnly || !amapKey?.trim() || signal.aborted || disputed.size < 2 ||
+            disputed.size === guidedExclusions || (baselineSafe && !blocked(base).length) ||
+            safeCandidates.some((c) => !blocked(c.route).length) ||
+            [...waypoints, ...stops].some((point) => isPrivateWaypoint(point, zones))) return
+        guidedExclusions = disputed.size
+        const disputes = new Set([...disputed.values()].map((entry) => entry.risk.coordinates))
+        const guided: [number, number][] = [stops[0]]
+        let section: number | undefined
+        for (let i = 0; i + 1 < stops.length; i++) {
+          const reviewed = reviews.filter((entry) => entry.provider.length && entry.window.crossing && disputes.has(entry.window.crossing) &&
+            fullTripWindows.get(i)?.has(entry.window))
+          const providerEndpoints: [[number, number], [number, number]] = [waypoints[i], waypoints[i + 1]]
+          const url = reviewed.length >= 2 && amapCyclingReviewUrl(providerEndpoints)
+          if (url) {
+            // Query only these adjacent user stops. Approach-only windows from a
+            // ferry probe never inherit the index of an unrelated itinerary leg.
+            const { provider } = await checkEndpoints(url, { reason: 'carriageway', label: '本段骑行复核', coordinates: providerEndpoints }, [stops[i], stops[i + 1]])
+            if (!reviewedRoadSpans.has(i)) {
+              reviewedRoadSpans.add(i)
+              await checkRoadProvider(provider, i, reviewed[0].section, true)
+            }
+            const ride = provider.filter((p) => !p.hasFerry && !p.requiresWalking &&
+              !conflictsWithRouteLimits(p.coordinates, options.nogos ?? [], zones)).sort((a, b) => a.distanceM - b.distanceM)[0]
+            if (ride) {
+              const via = corridorGuides(ride.coordinates, waypointSpan(base.coordinates, anchors, i), 12)
+              if (via.length) { guided.push(...via); section ??= reviewed[0].section }
+            }
+          }
+          guided.push(stops[i + 1])
+        }
+        if (section === undefined || signal.aborted) return
+        const budget = AbortSignal.any([roadProofSignal(), AbortSignal.timeout(OPTIONAL_REVIEW_BUDGET_MS)])
+        const modeForConnection = mode === 'cycle-low-climb' ? mode : 'cycle-shortest'
+        const candidate = await this.routeSingleSpan(guided, modeForConnection, budget, false, {
+          ...options, restrictedRoadNogos: [...disputed.values()].map((entry) => entry.nogo), background: true
+        }, zones)
+        if (!candidate.parts?.some((part) => part.ferry) && matchRouteWaypoints(candidate.coordinates, stops, 2) &&
+            matchRouteWaypoints(candidate.coordinates, guided, 25) &&
+            competitive(candidate) && await inspect(candidate, stops)) {
+          safeCandidates.push({ route: candidate, meta: { id: 'connected-road-span', section, source: 'brouter', bypass: true } })
+        }
+      }
       const addFerry = async (entry: CrossingReview, choice: RouteReviewOption, providerMatchesStops = false) => {
         const span = entry.window.waypointSpan
         if (span === undefined || !choice.hasFerry || conflictsWithRouteLimits(choice.coordinates, options.nogos ?? [], zones)) return
@@ -1303,8 +1767,12 @@ export class BRouterService {
             meta: { id: entry.section + '-' + choice.id, section: entry.section, source: 'amap', bypass: true } })
         }
       }
+      if (disputed.size > 1 && !reviews.some((entry) => entry.provider.some((choice) => choice.hasFerry))) {
+        await solveAffectedRoadSpan()
+      }
       // Bound iterative searches; exhausting a budget never turns a pending bridge into a recommendation.
       for (let round = 0; round < 5 && !signal.aborted; round++) {
+        if (safeCandidates.some((c) => c.meta.id === 'connected-road-span' && !blocked(c.route).length)) break
         const end = reviews.length
         for (; reviewIndex < end; reviewIndex++) {
           const entry = reviews[reviewIndex]
@@ -1315,33 +1783,40 @@ export class BRouterService {
           // Rechecking a proposed path is a safety test, not a new request for more
           // alternatives. Recursively branching at each inspected bridge wastes API
           // calls and can turn a short crossing into an 80 km suggestion.
-          if (entry.originalOptions) await this.completeReviewOptions(stops, base, entry.window, entry.review, entry.provider,
-            entry.section, candidates, { ...options, restrictedRoadNogos: [...disputed.values()].map((r) => r.nogo) }, zones, signal)
+          if (entry.originalOptions && recommendations < 2) {
+            const attempted = await this.completeReviewOptions(stops, anchors, base, entry, candidates,
+              { ...options, restrictedRoadNogos: [...disputed.values()].map((r) => r.nogo) }, zones, roadProofSignal(), needsPrimaryCorrection())
+            if (attempted) recommendations++
+          }
           if (entry.bypassedPortions?.length && !triedMatchedProfile) {
             triedMatchedProfile = true
-            const other = await this.routeWithChunking(stops, mode === 'cycle-main' ? 'cycle-frontage' : 'cycle-main', signal, false, options, zones)
+            const optional = !needsPrimaryCorrection()
+            const budget = roadProofSignal()
+            const other = await this.routeWithChunking(stops, complementaryMode(mode), budget, false, { ...options, background: optional }, zones)
             candidates.push({ route: other, crossing: entry.window.crossing,
               meta: { id: entry.section + '-matched-approach', section: entry.section, source: 'brouter' } })
           }
         }
         if ((!baselineSafe || blocked(base).length) && disputed.size && triedNogos !== disputed.size) {
           triedNogos = disputed.size
-          const optionsWithNogos = { ...options, restrictedRoadNogos: [...disputed.values()].map((r) => r.nogo) }
-          // North/south endpoints remain the original graph positions. A longer land or ferry
-          // crossing is valid if it serves every mandated stop and passes the same full audit.
-          const detour = await this.routeWithChunking(stops, mode, signal, false, optionsWithNogos, zones)
+          const optional = !needsPrimaryCorrection()
+          const budget = roadProofSignal()
+          const optionsWithNogos = { ...options, restrictedRoadNogos: [...disputed.values()].map((r) => r.nogo), background: optional }
+          const otherMode = complementaryMode(mode)
+          // These solves use the same frozen stops and exclusions. The graph queue
+          // can run them together. Inspect the results in the usual order below.
+          const [detour, other] = await Promise.all([
+            this.routeWithChunking(stops, mode, budget, false, optionsWithNogos, zones),
+            this.routeWithChunking(stops, otherMode, budget, false, optionsWithNogos, zones)
+          ])
           const issue = reviews.find((entry) => entry.window.crossing && usesReviewedCrossing(entry.window.crossing, base.coordinates))
           candidates.push({ route: detour, crossing: issue?.window.crossing,
             meta: { id: (issue?.section ?? 0) + '-verified', section: issue?.section ?? 0, source: 'brouter', bypass: true } })
-          const otherMode = mode === 'cycle-main' ? 'cycle-frontage' : 'cycle-main'
-          // Both profiles must receive the accumulated exclusions. The unmodified
-          // frontage route may itself cross a second carriageway already rejected.
-          const other = await this.routeWithChunking(stops, otherMode, signal, false, optionsWithNogos, zones)
           candidates.push({ route: other, crossing: issue?.window.crossing,
             meta: { id: (issue?.section ?? 0) + '-frontage', section: issue?.section ?? 0, source: 'brouter' } })
-          if (!this.isNavigationCandidate(other) || blocked(other).length) {
+          if (!optional && !budget.aborted && (!this.isNavigationCandidate(other) || blocked(other).length)) {
             // An exclusion may sit on a separately mapped cycleway on the same deck.
-            const separate = await this.routeWithChunking(stops, otherMode, signal, false, options, zones)
+            const separate = await this.routeWithChunking(stops, otherMode, budget, false, { ...options, background: optional }, zones)
             candidates.push({ route: separate, crossing: issue?.window.crossing,
               meta: { id: (issue?.section ?? 0) + '-separate', section: issue?.section ?? 0, source: 'brouter' } })
           }
@@ -1375,10 +1850,9 @@ export class BRouterService {
             let checked = prior
             if (!checked) {
               const window: ReviewWindow = { ...entry.window, coordinates: endpoints }
-              const provider: RouteReviewOption[] = [], choices: RouteReviewOption[] = []
-              const amapCheck = await verifyAmapCycling(window, mode, choices, options.amapReviewKey || process.env.AMAP_WEB_SERVICE_KEY, signal, provider)
+              const { provider, choices, amapCheck } = await checkEndpoints(url, window)
               if (provider.some((p) => p.hasFerry)) {
-                checked = { window, section: reviews.length, provider, originalOptions: false, review: {
+                checked = { window, section: queried.size, provider, originalOptions: false, review: {
                   reason: window.reason, label: '实际途经点轮渡复核', amapUrl: url, options: choices, amapCheck } }
                 reviews.push(checked)
               }
@@ -1389,14 +1863,67 @@ export class BRouterService {
           }
         }
       }
+      await solveAffectedRoadSpan()
+      if (!signal.aborted && !this.offlineOnly && amapKey?.trim() && ![...waypoints, ...stops].some((p) => isPrivateWaypoint(p, zones))) {
+        for (const [span, windows] of fullTripWindows) {
+          if (reviewedRoadSpans.has(span)) continue
+          const issues = reviews.filter((r) => r.originalOptions && windows.has(r.window) && r.window.crossing &&
+            (r.window.reason === 'structure' || r.review.amapCheck?.status === 'detour' || r.review.amapCheck?.status === 'uncertain') &&
+            r.provider.some((p) => !p.hasFerry && !p.requiresWalking))
+          if (!issues.length || issues.some((r) => r.provider.some((p) => p.hasFerry))) continue
+          const ends: [[number, number], [number, number]] = [waypoints[span], waypoints[span + 1]], url = amapCyclingReviewUrl(ends)
+          if (!url) continue
+          const local = issues.find((r) => r.review.amapUrl === url)
+          // One uncertain crossing can often be resolved with the existing local
+          // response, connected to both original stops over the road network.
+          if (!local && issues.length === 1 && base.distanceM <= ROUTE_LEG_LIMIT_M && mode !== 'cycle-shortest') {
+            const attached = await checkRoadProvider(issues[0].provider, span, issues[0].section, false)
+            if (attached) continue
+          }
+          const full = local?.provider ?? (await checkEndpoints(url, { reason: 'carriageway', label: '本段骑行复核', coordinates: ends }, [stops[span], stops[span + 1]])).provider
+          await checkRoadProvider(full, span, issues[0].section, true)
+        }
+      }
     }
-    let safe = safeCandidates.filter((c) => !blocked(c.route).length && competitive(c.route))
+    let safe = safeCandidates.filter((c) => competitive(c.route) &&
+      (signedRoads.has(c.route) ? !needsConfirmation(c.route) && !passesProhibition(c.route.coordinates) : !blocked(c.route).length))
+    const allowedOriginal = (baselineSafe || signal.aborted) && this.isNavigationCandidate(base) && !needsConfirmation(base) &&
+      !ordinaryRoads(base).some(passesProhibition)
+    if (!allowedOriginal && !safe.some((c) => !signedRoads.has(c.route))) {
+      // The service's line by itself cannot establish a new river crossing
+      // when the native graph found no connected and audited crossing at all.
+      const [unconfirmed] = safe.filter((c) => signedRoads.has(c.route))
+      if (unconfirmed && !providerPreviews.length) {
+        const { route, meta } = unconfirmed, [x, y] = route.coordinates[Math.floor(route.coordinates.length / 2)]
+        providerPreviews.push({ ...meta, anchor: [x, y], reviewOnly: true, path: { ...routeGeometry(route),
+          needsManualVerify: true, warning: '高德原线，路网尚未核实连续过桥或过隧通道' } })
+      }
+      safe = safe.filter((c) => !signedRoads.has(c.route))
+    }
     let selected = base
-    if (!baselineSafe || blocked(base).length || (unknownBoarding(base) && safe.some((c) => !unknownBoarding(c.route)))) {
-      const best = [...safe].sort((a, b) => unknownBoarding(a.route) - unknownBoarding(b.route) || a.route.distanceM - b.route.distanceM)[0]
+    const rank = (a: RouteSpanResult, b: RouteSpanResult) => compareAuditedRoutes(a, b, mode)
+    // The provider's choice of a different road alone never turns an ordinary
+    // non-motorway into a closure. A genuine prohibition, concrete opposite-
+    // lane/walking evidence or an independently verified water crossing can
+    // justify preferring a replacement; regular alternatives remain selectable.
+    const confirmedWaterInstead = safe.some((c) => c.route.parts?.some((p) => p.ferry && p.ferry.bicycle !== 'unknown')) &&
+      reviews.some((r) => r.review.amapCheck?.status === 'detour' && r.provider.some((p) => p.hasFerry) &&
+        r.window.crossing && usesRestrictedCarriageway(r.window.crossing, base.coordinates))
+    const replace = !allowedOriginal || (blocked(base).length && (originalAccess.length > 0 || confirmedWaterInstead)) ||
+      (unknownBoarding(base) && safe.some((c) => !unknownBoarding(c.route)))
+    if (replace) {
+      if (!safe.length && !allowedOriginal) {
+        // A rejected motor carriageway may have a different, ordinarily
+        // rideable graph route for which the provider was unavailable or chose
+        // another road. It has already passed the same full native audit.
+        safe = safeCandidates.filter((c) => !needsConfirmation(c.route) && !signedRoads.has(c.route) && competitive(c.route))
+      }
+      const best = [...safe].sort((a, b) => rank(a.route, b.route))[0]
       if (best) {
         selected = { ...best.route, warning: [best.route.warning, '已避开未获确认的骑行通道'].filter(Boolean).join('。') }
-      } else if (this.isResolvedRoute(base)) {
+        if (allowedOriginal && best.route.coordinates !== base.coordinates) safe.push({ route: base,
+          meta: { id: 'original-road', section: 0, source: 'brouter' } })
+      } else if (!allowedOriginal && this.isResolvedRoute(base)) {
         const risks = [...(base.risks ?? []), ...blocked(base).map((hit) => hit.risk)]
         const warning = [base.warning, '未找到已核实的过桥、过隧或携车轮渡路线，仅保存草稿'].filter(Boolean).join('。')
         selected = { ...base, source: 'direct', needsManualVerify: true, risks, warning,
@@ -1419,13 +1946,29 @@ export class BRouterService {
         }
       }
     }
+    if (allowedOriginal && this.isNavigationCandidate(selected) &&
+        (mode === 'cycle-shortest' || mode === 'cycle-low-climb' || selected.distanceM > ROUTE_LEG_LIMIT_M)) {
+      const better = safe.filter(({ route }) => route.distanceM <= ROUTE_LEG_LIMIT_M && rank(route, selected) < 0)
+        .sort((a, b) => rank(a.route, b.route))[0]
+      if (better) {
+        if (selected.distanceM <= ROUTE_LEG_LIMIT_M && !blocked(selected).length) safe.push({ route: selected,
+          meta: { id: 'original-road', section: 0, source: 'brouter' } })
+        selected = better.route
+      }
+    }
     if (reviews.length) {
       const alternatives: RouteAlternative[] = []
-      if (this.isNavigationCandidate(selected)) for (const c of safe) {
-        if (c.route.coordinates !== selected.coordinates) addRouteAlternative(alternatives, selected, c.route, c.meta, c.crossing)
+      const value = ({ route, meta }: ReviewCandidate) => route.parts?.some((p) => p.ferry && p.ferry.bicycle !== 'unknown') ? 3 :
+        meta.bypass ? 2 : meta.roadRef ? 1 : 0
+      const realProvider = safe.filter((c) => signedRoads.has(c.route))
+      if (this.isNavigationCandidate(selected)) for (const c of [...realProvider, ...safe.sort((a, b) => unknownBoarding(a.route) - unknownBoarding(b.route) ||
+        value(b) - value(a) || a.route.distanceM - b.route.distanceM || Number(b.meta.source === 'amap') - Number(a.meta.source === 'amap'))]) {
+        if (c.route.coordinates !== selected.coordinates && addRouteAlternative(alternatives, selected, c.route, c.meta, c.crossing)) break
       }
+      if (!realProvider.length && providerPreviews.length && !passesProhibition(providerPreviews[0].path.coordinates)) alternatives.push(providerPreviews[0])
       const [first, ...other] = reviews.map((r) => r.review)
-      selected = { ...selected, review: { ...first, otherSections: other.length ? other : undefined, alternatives } }
+      selected = { ...selected, dynamicSnap: base.dynamicSnap || selected.dynamicSnap,
+        review: { ...first, otherSections: other.length ? other : undefined, alternatives } }
     }
     return selected
   }
@@ -1435,7 +1978,7 @@ export class BRouterService {
     risks: Pick<RouteRiskSegment, 'label' | 'coordinates' | 'kind'>[], reason: 'structure' | 'carriageway'
   ): ReviewWindow[] {
     if (!risks.length || !this.isResolvedRoute(original)) return []
-    const anchors = matchRouteWaypoints(original.coordinates, waypoints)
+    const anchors = matchRoutedStops(original, waypoints)
     if (!anchors) return []
     const windows: ReviewWindow[] = []
     for (let i = 0; i < anchors.length - 1; i++) {
@@ -1464,7 +2007,7 @@ export class BRouterService {
     window: ReviewWindow,
     selected: RouteSpanResult,
     mode: RouteReviewOption['mode'],
-    options: RouteComputeOptions,
+    options: RouteSearchOptions,
     privacyZones: PrivacyZone[] | undefined,
     signal: AbortSignal, providerPaths: RouteReviewOption[], localChoices: boolean, bypassedPortions: Coord[][]
   ): Promise<RouteReview | undefined> {
@@ -1473,20 +2016,14 @@ export class BRouterService {
     const amapUrl = amapCyclingReviewUrl(points)
     if (!amapUrl) return
 
-    const { nationalRoad, crossingPoint } = window
-    const bypassRadiusM = 70
-    const passesCrossing = (coordinates: Coord[]) => crossingPoint && coordinates.slice(1).some((b, i) => {
-      const a = coordinates[i]
-      return pointToSegmentMeters(...crossingPoint, a[0], a[1], b[0], b[1]) <= bypassRadiusM
-    })
+    const { nationalRoad } = window
     const makeOption = (id: RouteReviewOption['id'], mode: RouteReviewOption['mode'], coordinates: Coord[], candidate?: RouteSpanResult): RouteReviewOption => ({
       id, mode, coordinates,
       distanceM: Math.round(computeGeodesicLengthMeters(coordinates)),
       ascentM: coordinates.every((coord) => Number.isFinite(coord[2])) ? computeElevationStats(coordinates).ascentM : undefined,
       roadRef: nationalRoad && followedNationalRoad(coordinates, new Map([[nationalRoad.ref, nationalRoad.lines]]), nationalRoad.toleranceM,
         mainRoadStructureEnds(candidate?.auditRows)),
-      hasFerry: candidate?.warning?.includes('路线含轮渡') || undefined,
-      passesReviewCrossing: window.reason === 'carriageway' && passesCrossing(coordinates) || undefined
+      hasFerry: candidate?.parts?.some((part) => part.ferry) || undefined
     })
     const choices: RouteReviewOption[] = []
     const add = (option: RouteReviewOption) => {
@@ -1506,95 +2043,101 @@ export class BRouterService {
       add(makeOption('current', mode, window.coordinates))
     }
 
-    const reviewSignal = AbortSignal.any([signal, AbortSignal.timeout(8000)])
-    const otherMode = mode === 'cycle-main' ? 'cycle-frontage' : 'cycle-main'
-    const requests: { id: RouteReviewOption['id']; mode: RouteReviewOption['mode']; route: Promise<RouteSpanResult> }[] = localChoices ? [
-      { id: 'alternate', mode, route: this.routeSingleSpan(points, mode, reviewSignal, false, options, privacyZones, false, 1) },
-      { id: 'other-mode', mode: otherMode, route: this.routeSingleSpan(points, otherMode, reviewSignal, false, options, privacyZones) }
-    ] : []
-    if (localChoices && window.reason === 'carriageway' && crossingPoint) {
-      const [lon, lat] = crossingPoint
-      const bypass = { id: 'review-crossing', lon, lat, radiusM: bypassRadiusM }
-      requests.push({ id: 'bypass', mode, route: this.routeSingleSpan(points, mode, reviewSignal, false,
-        { ...options, nogos: [...(options.nogos ?? []), bypass] }, privacyZones) })
-    }
-    const candidates = await Promise.allSettled(requests.map((r) => r.route))
-    for (const [i, result] of candidates.entries()) {
-      if (result.status !== 'fulfilled' || !this.isNavigationCandidate(result.value)) continue
-      const candidate = result.value
-      const matches = matchRouteWaypoints(candidate.coordinates, points)
-      if (!matches || matches.some((match) => match.distanceM > 80)) continue
-      const { id, mode: choiceMode } = requests[i]
-      if (id === 'bypass' && passesCrossing(candidate.coordinates)) continue
-      add(makeOption(id, choiceMode, candidate.coordinates, candidate))
-    }
-    if (signal.aborted) return
+    const key = options.amapReviewKey || process.env.AMAP_WEB_SERVICE_KEY
+    const verify = () => verifyAmapCycling(window, mode, choices, key, signal, providerPaths, bypassedPortions,
+      undefined, this.native, options.providerQueryCache)
     const amapCheck: RouteReview['amapCheck'] = this.offlineOnly
       ? { status: 'unavailable', detail: '纯离线模式未请求高德' }
-      : await verifyAmapCycling(window, mode, choices, options.amapReviewKey || process.env.AMAP_WEB_SERVICE_KEY, signal, providerPaths, bypassedPortions)
+      : await verify()
+    if (signal.aborted) return
+
+    // Only probe a second strategy where independent traces indicate a different
+    // entrance, or one local graph route for a measurable national-road detour.
+    const testEntrance = localChoices && bypassedPortions.length > 0
+    const testNationalRoad = localChoices && nationalRoad && amapCheck?.status !== 'national-road'
+    if (testEntrance || testNationalRoad) {
+      const choiceMode = testEntrance ? complementaryMode(mode) : mode
+      const budget = AbortSignal.any([signal, AbortSignal.timeout(4500)])
+      const candidate = await this.routeSingleSpan(points, choiceMode, budget, false, { ...options, background: true }, privacyZones,
+        false, testEntrance ? 0 : 1)
+      const matches = this.isNavigationCandidate(candidate) && matchRouteWaypoints(candidate.coordinates, points)
+      if (matches && matches.every((match) => match.distanceM <= 80)) {
+        const choice = makeOption(testEntrance ? 'other-mode' : 'alternate', choiceMode, candidate.coordinates, candidate)
+        if (testEntrance && !choice.hasFerry) choice.amapMatched = providerPaths.some((provided) => !provided.hasFerry && !provided.requiresWalking &&
+          Math.abs(choice.distanceM - provided.distanceM) <= Math.max(45, provided.distanceM * 0.06) &&
+          matchesCyclingPath(choice.coordinates, provided.coordinates))
+        if (choice.amapMatched) {
+          const duplicate = choices.findIndex((option) => option.id.startsWith('amap-') && sameReviewPath(choice, option))
+          if (duplicate < 0) choices.push(choice)
+          else choices[duplicate] = choice
+        } else if (testNationalRoad && choice.roadRef === nationalRoad.ref &&
+            choice.distanceM + MIN_MEANINGFUL_SAVING_M < choices[0].distanceM) add(choice)
+      }
+      if (testEntrance && !choices.some((choice) => choice.id === 'other-mode' && choice.amapMatched)) bypassedPortions.length = 0
+    }
     return { reason: window.reason, label: window.label, amapUrl, options: choices, amapCheck }
   }
 
   private async completeReviewOptions(
-    stops: [number, number][], baseline: RouteSpanResult, window: ReviewWindow, review: RouteReview,
-    providerPaths: RouteReviewOption[], section: number, candidates: ReviewCandidate[], options: RouteSearchOptions, privacyZones: PrivacyZone[] | undefined,
-    signal: AbortSignal
-  ): Promise<void> {
+    stops: [number, number][], originalStops: MatchedRoutePoint[], baseline: RouteSpanResult, entry: CrossingReview,
+    candidates: ReviewCandidate[], options: RouteSearchOptions, privacyZones: PrivacyZone[] | undefined, signal: AbortSignal,
+    needsSafePath: boolean
+  ): Promise<boolean> {
+    const { window, review, provider: providerPaths, section } = entry
     const span = window.waypointSpan
-    if (span === undefined || span + 1 >= stops.length || signal.aborted) return
-    const originalStops = matchRouteWaypoints(baseline.coordinates, stops)
-    if (!originalStops) return
+    if (span === undefined || span + 1 >= stops.length || signal.aborted) return false
+    const local = review.options.filter((choice) => choice.id === 'alternate' || (choice.id === 'other-mode' && choice.amapMatched))
+    const proposals = [...local, ...providerPaths].filter((choice) => !choice.requiresWalking && !choice.hasFerry)
+    if (!proposals.length) return false
     const original = waypointSpan(baseline.coordinates, originalStops, span)
+    const originalSection = { coordinates: window.coordinates }
+    const originalLength = computeGeodesicLengthMeters(window.coordinates)
+    const optionalExtraM = Math.max(1500, baseline.distanceM * 0.25)
+    const useful = proposals.filter((choice) => {
+      if (!needsSafePath && !choice.amapMatched && choice.distanceM > originalLength + optionalExtraM) return false
+      return !!choice.amapMatched || (!!window.crossing && bypassesReviewedCrossing(window.crossing, window.coordinates, choice.coordinates)) ||
+        (window.nationalRoad ? choice.roadRef === window.nationalRoad.ref && choice.distanceM + MIN_MEANINGFUL_SAVING_M < originalLength :
+          compareRoutePaths({ coordinates: choice.coordinates }, originalSection).kind === 'different')
+    }).sort((a, b) => Number(!!b.amapMatched) - Number(!!a.amapMatched) || a.distanceM - b.distanceM)
+    if (!useful.length) return false
     const anchorCorridor = anchorReviewCorridor(original, window.coordinates)
-    const budget = AbortSignal.any([signal, AbortSignal.timeout(14000)])
-    const localPaths = review.options.filter((choice) => ['alternate', 'other-mode', 'bypass'].includes(choice.id))
-    const optionsToRoute = [...providerPaths.filter((choice) => !choice.hasFerry), ...localPaths].filter((choice) => !choice.requiresWalking)
-    const inFlight = new Map<string, Promise<RouteSpanResult>>()
-    // One full road-graph path per recommendation. The local provider line is evidence,
-    // never a drawable connector or a substitution for the distance between the stops.
-    const completed = await Promise.allSettled(optionsToRoute.map(async (choice) => {
+    for (const choice of useful) {
       const provider = choice.id.startsWith('amap-')
-      if (provider && conflictsWithRouteLimits(choice.coordinates, options.nogos ?? [], privacyZones)) return
+      if (provider && conflictsWithRouteLimits(choice.coordinates, options.nogos ?? [], privacyZones)) continue
       const corridor = anchorCorridor(choice.coordinates)
       const via = corridorGuides(corridor.coordinates, original, provider ? 12 : 5)
-      if (!via.length) return
+      if (!via.length) continue
       const guided = [...stops.slice(0, span + 1), ...via, ...stops.slice(span + 1)]
-      const choiceMode = provider ? localPaths.find((p) => p.amapMatched && matchesCyclingPath(p.coordinates, choice.coordinates))?.mode ?? choice.mode : choice.mode
-      const key = JSON.stringify([choiceMode, guided.map(([x, y]) => [x.toFixed(6), y.toFixed(6)])])
-      let request = inFlight.get(key)
-      if (!request) {
-        // Keep approach direction across all artificial guides, also for the frontage profile.
-        request = this.routeSingleSpan(guided, choiceMode, budget, false, options, privacyZones)
-        inFlight.set(key, request)
-      }
-      const route = await request
-      if (!this.isNavigationCandidate(route) || (choice.hasFerry && !route.parts?.some((p) => p.ferry))) return
+      // Draw only the audited BRouter geometry. Provider points constrain a single
+      // graph solve and cannot supply road segments or overwrite mandatory stops.
+      const budget = AbortSignal.any([signal, AbortSignal.timeout(needsSafePath ? 8000 : 4500)])
+      const route = await this.routeSingleSpan(guided, choice.mode, budget, false, { ...options, background: !needsSafePath }, privacyZones)
+      if (!this.isNavigationCandidate(route)) return true
+      if (!needsSafePath && !choice.amapMatched && route.distanceM > baseline.distanceM + optionalExtraM) return true
       const viaOriginalM = baseline.distanceM + corridor.extraM
-      if (!window.crossing && route.distanceM > viaOriginalM + Math.max(150, viaOriginalM * 0.02)) return
+      if (!window.crossing && route.distanceM > viaOriginalM + Math.max(150, viaOriginalM * 0.02)) return true
       const anchors = matchRouteWaypoints(route.coordinates, stops)
-      if (!anchors || anchors.some((m) => m.distanceM >= 2)) return
+      if (!anchors || anchors.some((m) => m.distanceM >= 2)) return true
       const road = waypointSpan(route.coordinates, anchors, span)
-      if (!followsCorridor(corridor.coordinates, road, via, provider)) return
-      const bypass = window.crossing && avoidsCyclingCrossing(window.crossing, road)
-      if ((choice.id === 'bypass' || (provider && review.amapCheck?.status === 'detour')) && window.crossing && !bypass) return
+      if (!followsCorridor(corridor.coordinates, road, via, provider)) return true
+      const bypass = window.crossing && bypassesReviewedCrossing(window.crossing, window.coordinates, road)
+      if (provider && review.amapCheck?.status === 'detour' && window.crossing && !bypass) return true
       if (provider && choice.passesReviewCrossing && window.crossing) {
         const crossing = sharedReviewSection(road, reviewEndpoints(window.crossing))
-        if (!crossing || !matchesCyclingPath(window.crossing, crossing)) return
+        if (!crossing || !matchesCyclingPath(window.crossing, crossing)) return true
       }
-      const local = sharedReviewSection(road, reviewEndpoints(choice.coordinates))
+      const sectionPath = sharedReviewSection(road, reviewEndpoints(choice.coordinates))
       const national = window.nationalRoad
-      const roadRef = national && local && followedNationalRoad(local, new Map([[national.ref, national.lines]]),
+      const roadRef = national && sectionPath && followedNationalRoad(sectionPath, new Map([[national.ref, national.lines]]),
         national.toleranceM, mainRoadStructureEnds(route.auditRows))
-      return { route, choice, provider, roadRef, bypass }
-    }))
-    for (const entry of completed) {
-      if (entry.status !== 'fulfilled' || !entry.value) continue
-      const { route, choice, provider, roadRef, bypass } = entry.value
+      if (national && !roadRef) return true
       candidates.push({ route, crossing: window.crossing, meta: {
-        id: section + '-' + choice.id, section, source: provider ? 'amap' : 'brouter',
+        id: section + '-' + choice.id, section, source: provider || choice.amapMatched ? 'amap' : 'brouter',
         bypass, roadRef
       } })
+      return true
     }
+    return false
   }
 
 
@@ -1602,9 +2145,9 @@ export class BRouterService {
     waypoints: [number, number][],
     mode: RoutingMode,
     original: RouteSpanResult,
-    options: RouteComputeOptions,
+    options: RouteSearchOptions,
     privacyZones: PrivacyZone[] | null | undefined,
-    signal: AbortSignal
+    signal: AbortSignal, allowProfileFallback = true
   ): Promise<RouteSpanResult> {
     const hazards = original.risks?.filter((risk) => risk.access) ?? []
     if (hazards.length) {
@@ -1629,20 +2172,22 @@ export class BRouterService {
           if (this.isNavigationCandidate(next)) safe = next
         }
       }
-      let usedFrontage = false
-      if (!safe && mode === 'cycle-main' && !retrySignal.aborted) {
-        const frontage = await this.routeWithChunking(waypoints, 'cycle-frontage', retrySignal, false, options, privacyZones)
-        const checked = frontage.risks?.some((risk) => risk.access)
-          ? await this.resolveStructureAccess(waypoints, 'cycle-frontage', frontage, options, privacyZones, retrySignal)
-          : frontage
+      let fallbackMode: CyclingMode | undefined
+      if (!safe && allowProfileFallback && isCyclingMode(mode) && mode !== 'cycle-frontage' && !retrySignal.aborted) {
+        const otherMode = complementaryMode(mode)
+        const alternate = await this.routeWithChunking(waypoints, otherMode, retrySignal, false, options, privacyZones)
+        const checked = alternate.risks?.some((risk) => risk.access)
+          ? await this.resolveStructureAccess(waypoints, otherMode, alternate, options, privacyZones, retrySignal, false)
+          : alternate
         if (this.isNavigationCandidate(checked)) {
           safe = checked
-          usedFrontage = true
+          fallbackMode = otherMode
         }
       }
       if (safe) {
         const avoided = `已绕开${hazards.some((risk) => risk.access === 'prohibited') ? '禁骑' : '通行待核实的'}路段`
-        const notices = new Set([...(safe.warning?.split('。') ?? []), avoided, usedFrontage ? '采用已核对的辅路方案' : undefined])
+        const fallbackNotice = fallbackMode === 'cycle-frontage' ? '采用已核对的辅路方案' : fallbackMode ? '采用已核对的主路方案' : undefined
+        const notices = new Set([...(safe.warning?.split('。') ?? []), avoided, fallbackNotice])
         return { ...safe, warning: [...notices].filter(Boolean).join('。') }
       }
     }
@@ -1662,23 +2207,35 @@ export class BRouterService {
   private async preferNationalRoad(
     waypoints: [number, number][],
     shortest: RouteSpanResult,
-    options: RouteComputeOptions,
+    options: RouteSearchOptions,
     privacyZones: PrivacyZone[] | undefined,
     signal: AbortSignal
   ): Promise<RouteSpanResult> {
     try {
+      const frozen = matchRoutedStops(shortest, waypoints)
+      if (!frozen) return shortest
+      const fixedStops = frozen.map((m) => m.point)
+      const mainland = waypoints.every(isMainlandPoint)
+      const longSpans = fixedStops.slice(1).map((to, i) => {
+        const direct = fastHaversineMeters(...fixedStops[i], ...to)
+        if (!mainland || direct < 40000) return false
+        const actual = computeGeodesicLengthMeters(waypointSpan(shortest.coordinates, frozen, i))
+        return actual > direct * 1.5 || (actual > ROUTE_LEG_LIMIT_M && direct < ROUTE_LEG_LIMIT_M)
+      })
+      const longDetour = longSpans.includes(true)
       const lookupSignal = AbortSignal.any([signal, AbortSignal.timeout(3000)])
       const { roads, toleranceM } = await this.nationalRoads!.find(
-        [...waypoints, ...shortest.coordinates], lookupSignal,
-        (url, init) => this.runWithOnlineSlot(lookupSignal, () => fetchWithProxy(url, init))
-      )
-      const roadsBySpan = nationalRoadsBetweenWaypoints(waypoints, roads)
+        longDetour ? fixedStops : [...waypoints, ...shortest.coordinates], lookupSignal,
+        (url, init) => this.runWithRoutingSlot(lookupSignal, () => fetchWithProxy(url, init), true)
+      ).catch(() => ({ roads: [], toleranceM: 0 }))
+      const roadsBySpan = nationalRoadsBetweenWaypoints(fixedStops, roads)
       const eligible = roadsBySpan.filter((roads) => roads.size > 0).length
-      if (eligible === 0 || signal.aborted) return shortest
+      if ((!eligible && !longDetour) || signal.aborted) return shortest
 
       const evaluate = (route: RouteSpanResult) => {
         if (!this.isNavigationCandidate(route)) return
-        const anchors = matchRouteWaypoints(route.coordinates, waypoints)
+        const anchors = route === shortest ? frozen : longDetour || shortest.dynamicSnap
+          ? matchRouteWaypoints(route.coordinates, fixedStops, 2) : matchRoutedStops(route, waypoints)
         if (!anchors) return
         const structureEnds = mainRoadStructureEnds(route.auditRows)
         let lastRef: string | undefined
@@ -1707,9 +2264,9 @@ export class BRouterService {
       const retryEnd = roadsBySpan[last - 1].size > 0
         ? findEndpointRevisit(shortest.coordinates.slice(anchors[last - 1].index).reverse(), waypoints[last], anchors[last].distanceM)
         : undefined
-      const candidateSignal = AbortSignal.any([signal, AbortSignal.timeout(6000)])
+      const candidateSignal = AbortSignal.any([signal, AbortSignal.timeout(longDetour ? 14000 : 6000)])
       const routeCandidate = (points: [number, number][], alternative = 0) =>
-        this.routeSingleSpan(points, 'cycle-main', candidateSignal, false, options, privacyZones, false, alternative)
+        this.routeSingleSpan(points, 'cycle-main', candidateSignal, false, { ...options, background: true }, privacyZones, false, alternative)
       const candidates: Promise<RouteSpanResult | undefined>[] = []
       const removesWholeRoute = last === 1 && (retryStart?.travelledM ?? 0) + (retryEnd?.travelledM ?? 0) >= shortest.distanceM
       if ((retryStart || retryEnd) && !removesWholeRoute) {
@@ -1721,25 +2278,67 @@ export class BRouterService {
           return route
         }))
       }
-      if (baseline.followedSpans < eligible) {
-        const guided: [number, number][] = [waypoints[0]]
-        for (const [i, roads] of roadsBySpan.entries()) {
-          if (roads.size > 0 && !baseline.refs[i]) {
+      if (baseline.followedSpans < eligible || longDetour) {
+        const referenceStops = longDetour || shortest.dynamicSnap ? fixedStops : waypoints
+        const guided: [number, number][] = [referenceStops[0]]
+        for (const [i, byRef] of roadsBySpan.entries()) {
+          if (longSpans[i]) {
+            guided.push(...longNationalRoadGuides(referenceStops[i], referenceStops[i + 1], roads))
+          } else if (byRef.size > 0 && !baseline.refs[i]) {
             const span = shortest.coordinates.slice(baseline.anchors[i].index, baseline.anchors[i + 1].index + 1)
             guided.push(...nationalRoadGuides(
-              [waypoints[i], waypoints[i + 1]], [...roads.values()].flat(), span, toleranceM, baseline.structureEnds
+              [referenceStops[i], referenceStops[i + 1]], [...byRef.values()].flat(), span, toleranceM, baseline.structureEnds
             ))
           }
-          guided.push(waypoints[i + 1])
+          guided.push(referenceStops[i + 1])
         }
-        candidates.push(routeCandidate(waypoints, 1))
-        if (guided.length > waypoints.length) candidates.push(routeCandidate(guided))
+        if (shortest.source === 'online-brouter' && mainland) {
+          // The regional preset lowers the cost of ordinary trunk roads. It also
+          // relaxes motorway costs, so audit every way before accepting a result.
+          const solveRegional = (points: [number, number][], restrictedRoadNogos: NogoPoint[] = []) =>
+            this.routeSingleSpan(points, 'cycle-main', candidateSignal, false, {
+              ...options, background: true, regionalTrunks: true, restrictedRoadNogos: [...(options.restrictedRoadNogos ?? []), ...restrictedRoadNogos]
+            }, privacyZones)
+          const forbidden = (route: RouteSpanResult) => structureRetryNogos(route.auditRows?.flatMap((row) => {
+              if (!row) return []
+              const tags = parseTags(row.tags)
+              if (tags.get('route') === 'ferry' || (tags.has('highway') && !taggedAccess(tags) && !isTrueContraflowTags(row.tags))) return []
+              return [{ coordinates: row.slice, access: 'prohibited' as const }]
+            }) ?? [])
+          const improves = (route: RouteSpanResult) => this.isNavigationCandidate(route) && route.distanceM < shortest.distanceM
+          const checkedRegional = async (points: [number, number][], retry: boolean) => {
+            let route = await solveRegional(points)
+            if (this.isResolvedRoute(route) && route.distanceM < shortest.distanceM) {
+              const exclusions = forbidden(route)
+              if (!exclusions.length && improves(route)) return route
+              if (exclusions.length && retry && !candidateSignal.aborted) {
+                route = await solveRegional(points, exclusions)
+                if (improves(route) && !forbidden(route).length) return route
+              }
+            }
+          }
+          if (longDetour) {
+            // One unconstrained regional solve and at most one guided corridor.
+            // Both must keep all frozen user stops and pass the same access audit.
+            candidates.push(checkedRegional(referenceStops, guided.length === referenceStops.length))
+            if (guided.length > referenceStops.length) candidates.push(checkedRegional(guided, false))
+          } else {
+            candidates.push(checkedRegional(referenceStops, true).then((route) => route ??
+              (guided.length > referenceStops.length ? routeCandidate(guided) : undefined)))
+          }
+        } else {
+          candidates.push(routeCandidate(referenceStops, 1))
+          if (guided.length > waypoints.length) candidates.push(routeCandidate(guided))
+        }
       }
       for (const result of await Promise.allSettled(candidates)) {
         if (result.status !== 'fulfilled' || !result.value) continue
         const candidate = evaluate(result.value)
-        if (!candidate || baseline.refs.some((ref, i) => ref && !candidate.refs[i])) continue
-        if (candidate.followedSpans > best.followedSpans ||
+        if (!candidate || baseline.refs.some((ref, i) => ref && !longSpans[i] && !candidate.refs[i])) continue
+        const shorter = Math.min(candidate.route.distanceM, best.route.distanceM)
+        const longer = Math.max(candidate.route.distanceM, best.route.distanceM)
+        const byDistance = longDetour && (longer > ROUTE_LEG_LIMIT_M || longer > shorter * 1.3)
+        if (byDistance ? candidate.route.distanceM < best.route.distanceM : candidate.followedSpans > best.followedSpans ||
             (candidate.followedSpans === best.followedSpans && candidate.changes < best.changes) ||
             (candidate.followedSpans === best.followedSpans && candidate.changes === best.changes &&
               candidate.route.distanceM < best.route.distanceM)) {
@@ -1759,7 +2358,7 @@ export class BRouterService {
       const parts = best.followedSpans && best.route.parts
         ? markNationalRoadParts(best.route.parts, best.anchors, best.refs)
         : best.route.parts
-      return { ...best.route, parts, reviewWindows }
+      return { ...best.route, dynamicSnap: best.route.dynamicSnap || shortest.dynamicSnap, parts, reviewWindows }
     } catch {
       return shortest
     }
@@ -1779,11 +2378,11 @@ export class BRouterService {
     if (waypoints.length <= 3 && !(waypoints.length === 3 && isPrivateWaypoint(waypoints[1], privacyZones))) {
       return this.routeSingleSpan(waypoints, mode, signal, isPreview, options, privacyZones, false, alternativeIdx)
     }
-    if (waypoints.length > 3 && mode === 'cycle-main' && !isPreview &&
+    if (waypoints.length > 3 && mode !== 'cycle-frontage' && !isPreview &&
         !waypoints.slice(1, -1).some((point) => isPrivateWaypoint(point, privacyZones))) {
       // Let BRouter resolve the whole waypoint chain before trying smaller overlapping chunks.
       const whole = await this.routeSingleSpan(waypoints, mode, signal, false, options, privacyZones, false, alternativeIdx)
-      if (whole.aborted || this.isResolvedRoute(whole)) return whole
+      if (whole.aborted || this.isResolvedRoute(whole) || (whole.transientFailure && options?.providerFallbackAvailable)) return whole
     }
 
     const coordinates: Coord[] = []
@@ -1792,10 +2391,14 @@ export class BRouterService {
     const warnings = new Set<string>()
     let hasRoutedSpan = false
     let hasFailedSpan = false
+    let hasNonTransientFailure = false
     let auditIncomplete = false
     let accessDataMissing = false
     let privacySanitized = false
+    let dynamicSnap = false
     let source: RouteSource = 'local-brouter'
+    const objectives = new Set<RouteSpanResult['objective']>()
+    const elevationSources = new Set<string | undefined>()
 
     for (let i = 0; i < waypoints.length - 1; ) {
       // Make a private via an endpoint so its local connectors remain visible.
@@ -1807,12 +2410,19 @@ export class BRouterService {
         options, privacyZones, true, alternativeIdx
       )
       if (signal?.aborted || result.aborted) return { ...directResult([]), aborted: true }
-      if (result.source === 'direct') hasFailedSpan = true
-      else hasRoutedSpan = true
+      if (result.source === 'direct') {
+        hasFailedSpan = true
+        hasNonTransientFailure ||= !result.transientFailure
+      } else {
+        hasRoutedSpan = true
+      }
       if (result.source === 'online-brouter') source = 'online-brouter'
+      objectives.add(result.objective)
+      elevationSources.add(result.elevationSource)
       auditIncomplete ||= Boolean(result.auditIncomplete)
       accessDataMissing ||= Boolean(result.accessDataMissing)
       privacySanitized ||= Boolean(result.privacySanitized)
+      dynamicSnap ||= Boolean(result.dynamicSnap)
       if (result.warning) warnings.add(result.warning)
 
       const previous = coordinates[coordinates.length - 1]
@@ -1843,13 +2453,16 @@ export class BRouterService {
     if (hasFailedSpan && hasRoutedSpan) warnings.add('部分路段未能连通，已局部退回直连')
     const elevation = computeElevationStats(coordinates)
     const accessRisks = auditStructureAccess(auditRows, coordinates)
-    const audit = isPreview ? undefined : auditMappedRoute(auditRows, coordinates, accessRisks)
+    const audit = isPreview ? undefined : auditMappedRoute(auditRows, coordinates, accessRisks, Boolean(options?.strictBikeAccess || engineObjective(mode)))
     return {
       coordinates,
       distanceM: Math.round(computeGeodesicLengthMeters(coordinates)),
       ascentM: elevation.ascentM,
       descentM: elevation.descentM,
       source: hasRoutedSpan ? source : 'direct',
+      objective: objectives.size === 1 && !hasFailedSpan ? [...objectives][0] : undefined,
+      elevationSource: elevationSources.size === 1 && !hasFailedSpan ? [...elevationSources][0] : undefined,
+      transientFailure: hasFailedSpan && !hasNonTransientFailure && !privacySanitized && !accessRisks.some((risk) => risk.access) || undefined,
       warning: [...warnings].join('。') || undefined,
       needsManualVerify: audit?.needsManualVerify,
       privacySanitized: privacySanitized || undefined,
@@ -1857,7 +2470,8 @@ export class BRouterService {
       parts,
       risks: audit?.risks ?? accessRisks,
       auditRows,
-      accessDataMissing
+      accessDataMissing,
+      dynamicSnap
     }
   }
 
@@ -1874,40 +2488,55 @@ export class BRouterService {
     const aborted = () => ({ ...directResult([]), aborted: true })
     if (externalSignal?.aborted) return aborted()
 
-    const profileMode = mode === 'cycle-main' ? 'cycle-main' : 'cycle-frontage'
-    const climbPref = profileMode === 'cycle-main' ? 'balanced' : (options?.climbPreference ?? 'balanced')
-    const nativeProfile = profileMode === 'cycle-frontage' ? 'trekking' : undefined
+    const shortest = mode === 'cycle-shortest'
+    const objective = engineObjective(mode)
+    const exactParameters = '&profile:roadplan_strategy=' + (objective === 'major' ? '1' : objective === 'climb' ? '2' : '0') +
+      '&profile:processUnusedTags=1'
+    const profileMode = mode === 'cycle-main' || shortest || options?.secondaryProfile ? 'cycle-main' : 'cycle-frontage'
+    const climbPref = profileMode === 'cycle-main' ? 'balanced' : mode === 'cycle-low-climb' ? 'flat' : (options?.climbPreference ?? 'balanced')
+    const nativeProfile = shortest ? (options?.secondaryProfile ? 'fastbike' : 'trekking') :
+      profileMode === 'cycle-frontage' ? 'trekking' : options?.regionalTrunks ? 'fastbike-asia-pacific' : 'fastbike'
+    const onlineParameters = Object.entries(shortest ? { uphillcost: 0, downhillcost: 0, consider_elevation: 0, consider_traffic: 0 } :
+      profileMode === 'cycle-frontage' ? { ...(CLIMB_COSTS[climbPref] ?? CLIMB_COSTS.balanced), ...(mode === 'cycle-low-climb' ? { consider_elevation: 1 } : {}) } :
+      { uphillcost: 0, downhillcost: 0, ...(options?.regionalTrunks ? { consider_traffic: 0 } : {}) })
+      .map(([key, value]) => `&profile:${key}=${value}`).join('') + '&profile:processUnusedTags=1'
     const [first, last] = [waypoints[0], waypoints[waypoints.length - 1]]
     const spanM = fastHaversineMeters(first[0], first[1], last[0], last[1])
-    const onlineTimeoutMs = isPreview ? 4200 : spanM > 100000 ? 24000 : 14000
+    const snapWaypoints = !isPreview && options?.snapWaypoints && !options.background && alternativeIdx === 0
+    const onlineTimeoutMs = isPreview ? 4200 : spanM > 100000 ? (options?.strategyChange ? 16_000 : 19_000) : 12_000
     const makeSignal = (ms: number) => {
       const timeout = AbortSignal.timeout(ms)
       return externalSignal ? AbortSignal.any([externalSignal, timeout]) : timeout
     }
     const queryUrl = (
       base: string, points: [number, number][], profile: string,
-      nogos?: NogoPoint[], restrictedRoadNogos?: NogoPoint[]
+      nogos?: NogoPoint[], restrictedRoadNogos?: NogoPoint[], parameters = ''
     ): string => {
       const lonlats = points.map(([lon, lat]) => `${lon.toFixed(6)},${lat.toFixed(6)}`).join('|')
       const avoid = [
         formatNogosParam(points, [...officialStructureNogos, ...(restrictedRoadNogos ?? [])], 1),
         formatNogosParam(points, nogos)
       ].filter(Boolean).join('|')
-      return `${base}?lonlats=${lonlats}${avoid ? `&nogos=${avoid}` : ''}&profile=${profile}&alternativeidx=${alternativeIdx}&format=geojson`
+      const matching = snapWaypoints ? '&exportWaypoints=1&profile:use_dynamic_range=1&profile:add_beeline=0' : ''
+      return `${base}?lonlats=${lonlats}${avoid ? `&nogos=${avoid}` : ''}&profile=${profile}&alternativeidx=${alternativeIdx}&format=geojson${matching}${parameters}`
     }
     const finish = (
-      json: GeoJSON.FeatureCollection,
+      json: GeoJSON.FeatureCollection | undefined,
       coords: Coord[],
       source: Exclude<RouteSource, 'direct'>,
       profile: string,
       baseWarning?: string,
-      sanitized?: SanitizedOnlineWaypoints
+      sanitized?: SanitizedOnlineWaypoints,
+      prepared?: NativeGraph
     ): RouteSpanResult => {
       const coordinates = [...coords]
       const baseParts: RoutePart[] = [{ startIndex: 0, endIndex: coords.length - 1, source, profile, warning: baseWarning }]
       addPrivacyConnections(coordinates, baseParts, sanitized)
       const elevation = computeElevationStats(coordinates)
-      const { rows, complete } = mapRouteRows(json, coords)
+      const { rows, complete } = prepared ? {
+        complete: prepared.complete,
+        rows: prepared.rows.map((row) => row && { distM: row.distM, tags: row.tags, slice: coords.slice(row.start, row.end + 1) })
+      } : mapRouteRows(json, coords)
       const parts = markFerryParts(coordinates, baseParts, rows)
       if (!parts) {
         const deniedSailing = complete && rows.every((row) => row && /(?:^|\s)route=ferry(?:\s|$)/.test(row.tags))
@@ -1915,17 +2544,22 @@ export class BRouterService {
       }
       const accessDataMissing = !complete
       const accessRisks = deferAudit ? [] : auditStructureAccess(rows, coords)
-      const audit = isPreview || deferAudit ? undefined : auditMappedRoute(rows, coordinates, accessRisks)
+      const audit = isPreview || deferAudit ? undefined : auditMappedRoute(rows, coordinates, accessRisks, Boolean(options?.strictBikeAccess || objective))
+      if ((options?.strictBikeAccess || objective) && options?.nogos?.length && conflictsWithRouteLimits(coords, options.nogos, undefined)) {
+        return directResult(coordinates, '算得的路线经过用户避让区域，请调整点位或避让范围')
+      }
       const warnings = new Set(parts.flatMap((part) => part.warning ? [part.warning] : []))
       if (rows.some((row) => row && /(?:^|\s)route=ferry(?=\s|$)/.test(row.tags))) {
         warnings.add('路线含轮渡，请核对班次和自行车登船条件')
       }
       return {
         coordinates,
-        distanceM: Math.round(computeGeodesicLengthMeters(coordinates)),
+        distanceM: Math.round(prepared && coordinates.length === coords.length ? prepared.distanceM : computeGeodesicLengthMeters(coordinates)),
         ascentM: elevation.ascentM,
         descentM: elevation.descentM,
         source,
+        objective: profile === strategyProfile && alternativeIdx === 0 ? objective : undefined,
+        elevationSource: source === 'local-brouter' ? source : options?.backupBaseUrl ?? resolveOnlineBRouterUrl(),
         warning: [...warnings].join('。') || undefined,
         needsManualVerify: audit?.needsManualVerify,
         privacySanitized: Boolean(sanitized?.redactedCount) || undefined,
@@ -1937,25 +2571,58 @@ export class BRouterService {
       }
     }
 
+    const matchingRadius = (json: GeoJSON.FeatureCollection | undefined, coords: Coord[], points: [number, number][],
+      redacted?: boolean, prepared?: NativeGraph): number => {
+      if (matchRouteWaypoints(coords, points)) return WAYPOINT_SNAP_RADIUS_M
+      if (!snapWaypoints || redacted) return 0
+      // A full BRouter match echoes all submitted stops in their original order.
+      // Distinguish that solve from partial geometry that just passed near a stop.
+      const trackM = Number(prepared?.trackLength ?? json?.features?.[0]?.properties?.['track-length'])
+      const echoes = prepared?.echoes ?? (json?.features?.filter((f) => f.geometry?.type === 'Point' &&
+        ['via', 'shaping'].includes(f.properties?.type)).map((f) => (f.geometry as GeoJSON.Point).coordinates) ?? [])
+      if (!(trackM > 0) || echoes.length !== points.length || echoes.some(([x, y], i) =>
+        !(fastHaversineMeters(x, y, ...points[i]) <= 1))) return 0
+      const measuredM = prepared?.distanceM ?? computeGeodesicLengthMeters(coords)
+      if (Math.abs(trackM - measuredM) > Math.max(15, measuredM * 0.08)) return 0
+      return matchRouteWaypoints(coords, points, MAX_DYNAMIC_SNAP_M) ? MAX_DYNAMIC_SNAP_M : 0
+    }
+    const finishMatched = (
+      json: GeoJSON.FeatureCollection | undefined, coords: Coord[], radius: number, source: Exclude<RouteSource, 'direct'>,
+      profile: string, warning?: string, sanitized?: SanitizedOnlineWaypoints, prepared?: NativeGraph
+    ) => {
+      if (!radius) return
+      const result = finish(json, coords, source, profile, warning, sanitized, prepared)
+      if (radius === WAYPOINT_SNAP_RADIUS_M) return result
+      if (this.isResolvedRoute(result) && !result.accessDataMissing) return { ...result, dynamicSnap: true }
+    }
+
     let localWarning: string | undefined
-    if (this.localRunning) {
+    if (this.localRunning && !options?.backupBaseUrl && options?.secondaryProfile !== 'online') {
       try {
-        const localProfile = this.getLocalProfileName(profileMode, climbPref)
-        const url = queryUrl(`http://${LOCAL_HOST}:${LOCAL_PORT}/brouter`, waypoints, localProfile, options?.nogos, options?.restrictedRoadNogos)
-        const response = await fetchWithProxy(url, { signal: makeSignal(isPreview ? 2500 : 12000) })
-        if (response.ok) {
-          const json = (await response.json()) as GeoJSON.FeatureCollection
-          const coords = extractLineCoords(json)
-          if (matchRouteWaypoints(coords, waypoints)) {
-            return finish(json, coords, 'local-brouter', localProfile)
+        const localProfile = objective ? strategyProfile : this.getLocalProfileName(profileMode, climbPref)
+        const url = queryUrl(`http://${LOCAL_HOST}:${LOCAL_PORT}/brouter`, waypoints, localProfile, options?.nogos,
+          options?.restrictedRoadNogos, objective ? exactParameters : '')
+        const localRequest = this.runWithRoutingSlot(externalSignal, async () => {
+          // RouteServer keeps computing after an HTTP client disconnects. Hold
+          // this slot until the Java reply or its matching watchdog expires.
+          const signal = AbortSignal.timeout(LOCAL_SOLVE_SECONDS * 1000 + 1500)
+          const response = await fetchWithProxy(url, { signal })
+          if (response.ok) {
+            const json = (await response.json()) as GeoJSON.FeatureCollection
+            if (externalSignal?.aborted) return aborted()
+            const coords = extractLineCoords(json)
+            const result = finishMatched(json, coords, matchingRadius(json, coords, waypoints), 'local-brouter', localProfile)
+            if (result) return result
+            localWarning = '本地路线未覆盖全部途经点，已尝试在线算路'
+          } else {
+            const missing = (await response.text()).match(/\b[EW]\d+_[NS]\d+\.rd5\b/i)
+            localWarning = missing
+              ? `本地缺少 ${missing[0]}，已尝试在线算路`
+              : '本地引擎未能完成算路，已尝试在线算路'
           }
-          localWarning = '本地路线未覆盖全部途经点，已尝试在线算路'
-        } else {
-          const missing = (await response.text()).match(/\b[EW]\d+_[NS]\d+\.rd5\b/i)
-          localWarning = missing
-            ? `本地缺少 ${missing[0]}，已尝试在线算路`
-            : '本地引擎未能完成算路，已尝试在线算路'
-        }
+        }, isPreview || options?.background)
+        const result = await untilCancelled(localRequest, externalSignal)
+        if (result) return result
       } catch {
         if (externalSignal?.aborted) return aborted()
         localWarning = '本地引擎未能完成算路，已尝试在线算路'
@@ -1971,26 +2638,20 @@ export class BRouterService {
     const onlineNogos = options?.nogos?.filter((nogo) => !privateNogos.has(nogo))
     const privateRoadNogos = new Set(options?.restrictedRoadNogos?.filter(({ lon, lat }) => isPrivateWaypoint([lon, lat], privacyZones)))
     const onlineRoadNogos = options?.restrictedRoadNogos?.filter((nogo) => !privateRoadNogos.has(nogo))
-    const onlineBase = resolveOnlineBRouterUrl()
-    const request = (profile: string, timeout: number) => this.runWithOnlineSlot(externalSignal, () =>
-      fetchWithProxy(queryUrl(onlineBase, sanitized.sanitizedWaypoints, profile, onlineNogos, onlineRoadNogos), {
-        signal: makeSignal(timeout)
-      })
-    )
-
+    const onlineBase = options?.backupBaseUrl ?? resolveOnlineBRouterUrl()
+    const backupNotice = options?.backupBaseUrl ? '已使用备用 BRouter' : undefined
     let lastError = ''
+    let lastStatus = 0
+    let retryAfter: string | null = null
+    let retryAtFromWorker: number | undefined
+    let backedOff = false
     let localNogoConflict = false
     let missedWaypoint = false
-    const readOnline = async (response: Response, profile: string, fallbackWarning?: string) => {
-      if (externalSignal?.aborted) return aborted()
-      if (!response.ok) {
-        lastError = (await response.text().catch(() => '')).trim().slice(0, 160)
-        return
-      }
-      const json = (await response.json()) as GeoJSON.FeatureCollection
-      const coords = extractLineCoords(json)
+    const finishOnline = (profile: string, fallbackWarning?: string, json?: GeoJSON.FeatureCollection, prepared?: NativeGraph) => {
+      const coords = prepared?.coordinates ?? (json ? extractLineCoords(json) : [])
       if (coords.length < 2) return
-      if (!matchRouteWaypoints(coords, sanitized.sanitizedWaypoints)) {
+      const radius = matchingRadius(json, coords, sanitized.sanitizedWaypoints, !!sanitized.redactedCount, prepared)
+      if (!radius) {
         missedWaypoint = true
         return
       }
@@ -2006,71 +2667,122 @@ export class BRouterService {
           }
         }
       }
-      const warning = [localWarning, fallbackWarning].filter(Boolean).join('。') || undefined
-      return finish(json, coords, 'online-brouter', profile, warning, sanitized)
+      const warning = [localWarning, backupNotice, fallbackWarning].filter(Boolean).join('。') || undefined
+      const result = finishMatched(json, coords, radius, 'online-brouter', profile, warning, sanitized, prepared)
+      if (!result) missedWaypoint = true
+      return result
     }
 
-    const cacheKey = `${profileMode}:${climbPref}`
-    if (isPreview) {
-      try {
-        const profile = this.onlineProfileCache.get(cacheKey) ?? nativeProfile
-        if (!profile) return directResult(waypoints)
-        return await readOnline(await request(profile, onlineTimeoutMs), profile) ?? directResult(waypoints)
-      } catch {
-        return externalSignal?.aborted ? aborted() : directResult(waypoints)
+    const request = async (profile: string, timeout: number, warning?: string) => {
+      // Queueing shares the leg deadline. Start the server request budget
+      // once a slot is available, and include reading the response body.
+      const url = queryUrl(onlineBase, sanitized.sanitizedWaypoints, profile, onlineNogos, onlineRoadNogos,
+        profile === strategyProfile ? exactParameters : onlineParameters)
+      const background = isPreview || !!options?.background
+      const reply = options?.backupBaseUrl ? undefined :
+        await this.native?.network<NativeGraphReply>('graph', url, timeout, background, externalSignal, options?.workerScope)
+      externalSignal?.throwIfAborted()
+      if (reply) {
+        lastStatus = reply.status
+        lastError = reply.message?.trim().slice(0, 160) ?? ''
+        retryAtFromWorker = reply.retryAt
+        backedOff = Boolean(reply.backedOff)
+        if (reply.graph) return finishOnline(profile, warning, undefined, reply.graph)
+        return
       }
+      return this.runWithRoutingSlot(externalSignal, async () => {
+        const signal = makeSignal(timeout)
+        const response = await untilCancelled(fetchWithProxy(url,
+          options?.backupBaseUrl ? { signal, redirect: 'error', credentials: 'omit' } : { signal }), signal)
+        signal.throwIfAborted()
+        lastStatus = response.status
+        retryAfter = response.headers.get('Retry-After')
+        if (!response.ok) {
+          const message = await readGraphBody(response, signal)
+          signal.throwIfAborted()
+          lastError = message.trim().slice(0, 160)
+          return
+        }
+        const json = JSON.parse(await readGraphBody(response, signal)) as GeoJSON.FeatureCollection
+        signal.throwIfAborted()
+        return finishOnline(profile, warning, json)
+      }, background)
     }
 
-    const unavailable = () => {
-      const message = '主路距离策略暂不可用，请重试或启用离线算路（已退回直连草线）'
-      return directResult(waypoints, localWarning ? `${localWarning}。${message}` : message)
-    }
-    let profile = await this.ensureOnlineCustomProfile(profileMode, climbPref)
-    if (externalSignal?.aborted) return aborted()
-    if (!profile) return unavailable()
-    try {
-      let response = await request(profile, onlineTimeoutMs)
-      if (!response.ok && profile !== nativeProfile) {
-        const detail = await response.clone().text().catch(() => '')
-        if (response.status === 404 || /profile.*not found|invalid profile/i.test(detail)) {
-          this.onlineProfileCache.delete(cacheKey)
-          profile = await this.ensureOnlineCustomProfile(profileMode, climbPref)
-          if (!profile) return unavailable()
-          response = await request(profile, onlineTimeoutMs)
+    const tryOnline = async (profile: string, timeout: number, warning?: string) => {
+      const recent = this.onlineChecks.get(onlineBase)
+      if ((recent?.retryAt ?? 0) > Date.now()) {
+        lastStatus = recent?.httpStatus ?? 0
+        backedOff = true
+        return
+      }
+      const startedAt = Date.now()
+      lastStatus = 0
+      lastError = ''
+      retryAfter = null
+      retryAtFromWorker = undefined
+      backedOff = false
+      let routed: RouteSpanResult | undefined
+      try {
+        routed = await request(profile, timeout, warning)
+        return routed
+      } catch (error) {
+        lastError = `${(error as Error).name} ${(error as Error).message}`
+        if (externalSignal?.aborted) return aborted()
+      } finally {
+        const phaseTimedOut = externalSignal?.reason instanceof Error && externalSignal.reason.name === 'TimeoutError'
+        if ((!externalSignal?.aborted || phaseTimedOut) && (!options?.backupBaseUrl || this.backupUrl === onlineBase)) {
+          const checkedAt = Date.now()
+          const outcome: BRouterOnlineCheck['outcome'] = routed ? 'route' : graphTimedOut(lastStatus, lastError) || phaseTimedOut ? 'timeout' :
+            /SyntaxError/.test(lastError) ? 'invalid-response' : lastStatus >= 401 ? 'http-error' :
+              lastError && lastStatus === 0 ? 'network-error' : 'no-route'
+          const retryAt = Math.max(this.onlineChecks.get(onlineBase)?.retryAt ?? 0, retryAtFromWorker ?? 0,
+            graphRetryAt(lastStatus, retryAfter, checkedAt) ?? 0)
+          this.onlineChecks.set(onlineBase, { outcome, checkedAt, elapsedMs: checkedAt - startedAt,
+            httpStatus: lastStatus || undefined, retryAt: retryAt > checkedAt ? retryAt : undefined })
         }
       }
-      const warning = profile === nativeProfile ? '自定义算路策略不可用，已使用服务器内置规则' : undefined
-      const result = await readOnline(response, profile, warning)
-      if (result) return result
-    } catch (error) {
-      if (externalSignal?.aborted) return aborted()
-      lastError = `${(error as Error).name} ${(error as Error).message}`
     }
-
-    if (nativeProfile && profile !== nativeProfile && (spanM > 80000 || /watchdog|timeout|aborted/i.test(lastError))) {
-      try {
-        const result = await readOnline(
-          await request(nativeProfile, 22000), nativeProfile,
-          '自定义策略未能完成算路，已切换服务器内置规则'
-        )
-        if (result) return result
-      } catch (error) {
-        if (externalSignal?.aborted) return aborted()
-        lastError = `${(error as Error).name} ${(error as Error).message}`
+    if (objective && options?.backupBaseUrl &&
+        (this.missingStrategyProfile.get(onlineBase) ?? 0) < Date.now()) {
+      const fixed = await tryOnline(strategyProfile, onlineTimeoutMs)
+      if (fixed) return fixed
+      // A RouteServer with ordinary presets may not have the project profile installed.
+      // Service-wide 403/429/5xx and timeouts retain their usual backoff/failover.
+      if (lastStatus === 400 && /profile|\.brf/i.test(lastError) && /not found|does not exist|cannot find|FileNotFound|No such file/i.test(lastError)) {
+        this.missingStrategyProfile.set(onlineBase, Date.now() + 60_000)
+      } else if (!lastStatus || lastStatus !== 400 || backedOff || graphTimedOut(lastStatus, lastError)) {
+        return { ...directResult(waypoints, '备用 BRouter 暂时无法使用'), transientFailure: true }
       }
+    }
+    const result = await tryOnline(nativeProfile, onlineTimeoutMs)
+    if (result) return result
+    if (isPreview) return directResult(waypoints)
+    const fallbackProfile = nativeProfile === 'fastbike' ? 'trekking' : shortest ? 'fastbike' : undefined
+    const timedOut = () => graphTimedOut(lastStatus, lastError)
+    if (!backedOff && fallbackProfile && waypoints.length === 2 && lastStatus !== 403 && lastStatus !== 429 && lastStatus < 500 && !deferAudit && !options?.background &&
+        !(options?.providerFallbackAvailable && timedOut()) && alternativeIdx === 0 &&
+        (timedOut() || /profile.*not found|invalid profile|not mapped|island|no route|disconnected/i.test(lastError))) {
+      const fallback = await tryOnline(fallbackProfile, 8000, shortest ? '已采用备选骑行路网' : '大路策略未连通，已采用通用骑行道路')
+      if (fallback) return fallback
     }
 
     let warning = '当前区域暂无算路数据，已退回直连草线'
+    let transientFailure = false
     if (localNogoConflict) {
       warning = '在线路线穿过隐私区内的避让点，请使用本地算路或调整途经点'
     } else if (missedWaypoint) {
       warning = '算路结果未覆盖全部途经点，请调整点位或重算（已退回直连草线）'
-    } else if (/watchdog|timeout/i.test(lastError)) {
-      warning = '在线算路熔断或超时，请补充中间途经点或启用离线引擎（已退回直连草线）'
+    } else if (timedOut()) {
+      warning = '在线算路超时，可重算本段或补充中间途经点'
+      transientFailure = true
+    } else if (backedOff || graphUnavailable(lastStatus, lastError)) {
+      warning = lastStatus || backedOff ? '在线算路服务暂时繁忙，可稍后重算本段' : '在线算路服务连接失败，可重算本段'
+      transientFailure = true
     } else if (/not mapped|island|no route|disconnected/i.test(lastError)) {
       warning = '点位附近暂无连通道路，请调整至附近路网（已退回直连草线）'
     }
-    return directResult(waypoints, localWarning ? `${localWarning}。${warning}` : warning)
+    return { ...directResult(waypoints, localWarning ? `${localWarning}。${warning}` : warning), transientFailure: transientFailure || undefined }
   }
 }
 
