@@ -25,6 +25,12 @@ function roadMessages(lon: number, lat: number) {
   ]
 }
 
+function profileAssignment(profile: string, name: string): string {
+  const assignment = profile.split(/\r?\n/).filter((line) => !line.trimStart().startsWith('#')).join('\n')
+    .split(/\n(?=(?:assign |---context:))/).find((statement) => statement.startsWith(`assign ${name} =`))
+  return assignment?.slice(`assign ${name} =`.length).replace(/\s+/g, ' ').trim() ?? ''
+}
+
 afterEach(() => {
   vi.restoreAllMocks()
 })
@@ -50,7 +56,8 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
       .join('\n')
     // Must NOT contain unsupported BRouter lookups.dat tokens
     expect(executableLines).not.toMatch(/service=frontage|junction=circular|access=customers/)
-    expect(executableLines).not.toMatch(/bridge=yes|tunnel=yes/)
+    expect(executableLines).toContain('bridge=yes|movable')
+    expect(executableLines).toContain('tunnel=yes')
     expect(executableLines).toContain('and highway= not route=ferry')
     expect(executableLines).toContain('highway=proposed|abandoned|construction')
     expect(executableLines).toContain('else 10000')
@@ -60,8 +67,61 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
     const mainRoadContent = fs.readFileSync(path.join(profilesDir, 'cycling-main-road.brf'), 'utf8')
     expect(mainRoadContent).toContain('considerTurnRestrictions = true')
     expect(mainRoadContent).toContain('processUnusedTags = true')
-    expect(mainRoadContent).toContain('assign uphillcost = 0')
-    expect(mainRoadContent).toContain('assign downhillcost = 0')
+    expect(mainRoadContent).toContain('assign uphillcost = 65')
+    expect(mainRoadContent).toContain('assign downhillcost = 40')
+  })
+
+  it.each(['cycling-frontage-first', 'cycling-main-road'])('limits %s facility discounts to attached riding facilities', (name) => {
+    const profile = fs.readFileSync(path.join(profilesDir, `${name}.brf`), 'utf8')
+    const positiveFacilities = [profileAssignment(profile, 'has_protected_track'), profileAssignment(profile, 'hascycleway')]
+      .join(' ').match(/cycleway(?::(?:left|right|both))?=[a-z_|]+/g) ?? []
+    const values = new Set(positiveFacilities.flatMap((condition) => condition.split('=')[1].split('|')))
+    expect(values).toEqual(new Set(['lane', 'track', 'opposite_lane', 'opposite_track', 'share_busway', 'shared_lane']))
+    expect(profileAssignment(profile, 'is_standalone_cycleway')).toBe('or highway=cycleway bicycle_road=yes')
+    expect(profileAssignment(profile, 'cycleway_discount')).toBe('if and is_classified_road hascycleway then ( if has_protected_track then -0.10 else -0.05 ) else 0')
+    expect(profileAssignment(profile, 'costfactor')).toContain('max 1 ( add road_cost cycleway_discount )')
+  })
+
+  it.each([['cycling-frontage-first', '0.60', '0.15'], ['cycling-main-road', '1.00', '0.30']])(
+    'applies %s flat surface penalties and treats known paved tracks as paved', (name, roughPenalty, mildPenalty) => {
+      const profile = fs.readFileSync(path.join(profilesDir, `${name}.brf`), 'utf8')
+      expect(profileAssignment(profile, 'is_paved_surface')).toBe('surface=paved|asphalt|concrete|paving_stones')
+      expect(profileAssignment(profile, 'is_unpaved_way')).toContain('and highway=track not is_paved_surface')
+      expect(profileAssignment(profile, 'is_mild_rough_surface')).toBe('surface=compacted|fine_gravel')
+      expect(profileAssignment(profile, 'surface_penalty')).toContain(`if is_rough_surface then ${roughPenalty}`)
+      expect(profileAssignment(profile, 'surface_penalty')).toContain(`if is_mild_rough_surface then ${mildPenalty}`)
+      expect(profileAssignment(profile, 'costfactor')).toContain('surface_penalty')
+    })
+
+  it.each(['cycling-frontage-first', 'cycling-main-road'])('exempts bike evidence from the %s motor-trunk penalty', (name) => {
+    const profile = fs.readFileSync(path.join(profilesDir, `${name}.brf`), 'utf8')
+    expect(profileAssignment(profile, 'is_motor_trunk')).toContain('and ( not has_bike_access_evidence )')
+  })
+
+  it('keeps main-road motor trunks dearer than tertiary and sets traffic signals to 55', () => {
+    const profile = fs.readFileSync(path.join(profilesDir, 'cycling-main-road.brf'), 'utf8')
+    const roadCost = profileAssignment(profile, 'road_cost')
+    expect(roadCost).toContain('if is_motor_trunk then 1.85')
+    expect(roadCost).toContain('if highway=tertiary|tertiary_link then 1.40')
+    expect(profile).toContain('else if highway=traffic_signals then 55')
+  })
+
+  it('sets separate primary and secondary costs in the frontage profile', () => {
+    const profile = fs.readFileSync(path.join(profilesDir, 'cycling-frontage-first.brf'), 'utf8')
+    const roadCost = profileAssignment(profile, 'road_cost')
+    expect(roadCost).toContain('if highway=primary|primary_link then 1.26')
+    expect(roadCost).toContain('if highway=trunk|trunk_link then 1.34')
+    expect(roadCost).toContain('if highway=secondary|secondary_link then 1.05')
+  })
+
+  it.each(['cycling-frontage-first', 'cycling-main-road'])('preserves hard access checks before %s slope and structure costs', (name) => {
+    const profile = fs.readFileSync(path.join(profilesDir, `${name}.brf`), 'utf8')
+    expect(profileAssignment(profile, 'requires_sidepath')).toBe('bicycle=use_sidepath')
+    expect(profileAssignment(profile, 'is_private')).toContain('if or requires_sidepath bicycle=no|private|dismount|permit then true')
+    expect(profileAssignment(profile, 'is_motor_tunnel')).toContain('and ( not has_bike_access_evidence ) ( or is_motor_oneway or is_high_exposure lanes=2 )')
+    expect(profileAssignment(profile, 'structure_penalty')).toContain('if is_motor_tunnel then 4.0')
+    expect(profileAssignment(profile, 'costfactor')).toMatch(/^if .+is_private.+ then 10000 else /)
+    expect(profileAssignment(profile, 'elevationbufferreduce')).toBe('0.333')
   })
 
   it('dynamically rewrites uphill/downhill costs for flat, balanced, and climber tiers', () => {

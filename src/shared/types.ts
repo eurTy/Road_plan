@@ -189,6 +189,8 @@ export interface RouteRiskSegment {
   label: string
   distanceM: number
   access?: 'prohibited' | 'unverified'
+  /** Missing OSM cycling evidence on a sensitive crossing, with no recorded prohibition. */
+  requiresExportReview?: true
   sourceUrl?: string
   maxGradePct?: number
   coordinates: Coord[]
@@ -212,9 +214,12 @@ export interface RouteComputeOptions {
   climbPreference?: ClimbPreference
   nogos?: NogoPoint[]
   amapReviewKey?: string
+  onlineFallback?: 'never'
+  dragEdit?: true
 }
 
-export type RouteSource = 'local-go' | 'local-brouter' | 'online-brouter' | 'amap-cycling' | 'direct'
+export type RouteSource = 'local-go' | 'local-brouter' | 'online-brouter' | 'amap-cycling' |
+  'online-valhalla' | 'online-osrm' | 'direct'
 
 /** Inclusive coordinate indices in the containing route geometry. */
 export interface RoutePart {
@@ -252,7 +257,7 @@ export interface RouteReviewSection {
 }
 
 export type RouteGeometry = Pick<RouteLeg, 'coordinates' | 'distanceM' | 'ascentM' | 'descentM' |
-  'parts' | 'risks' | 'warning' | 'auditIncomplete' | 'needsManualVerify'>
+  'parts' | 'risks' | 'warning' | 'routingIssue' | 'auditIncomplete' | 'needsManualVerify'>
 
 export interface RouteAlternative {
   id: string
@@ -268,6 +273,15 @@ export interface RouteAlternative {
 export interface RouteReview extends RouteReviewSection {
   otherSections?: RouteReviewSection[]
   alternatives?: RouteAlternative[]
+}
+
+export type RouteProgressStage = 'preparing-coverage' | 'routing' | 'routing-online'
+
+export interface RoutingTileProgress {
+  tile: string
+  downloadedBytes: number
+  totalBytes?: number
+  canUseOnline?: boolean
 }
 
 export interface RoutingIssue {
@@ -298,6 +312,7 @@ export interface RouteResult {
   review?: RouteReview
   strategyEvaluation?: {
     mode: CyclingStrategy
+    climbPreference?: ClimbPreference
     baseline: 'distance-profile' | 'available-routes'
     baselineDistanceM: number
     baselineAscentM?: number
@@ -407,6 +422,7 @@ export interface BRouterStatus {
   localRunning: boolean
   localUrl: string
   installedSegments: string[]
+  bundledSegments?: string[]
   routingBackend?: 'go' | 'electron'
   workerStats?: RoutingWorkerStats
   online?: {
@@ -426,6 +442,8 @@ export interface LocalRoadMap {
 export interface LocalRoutingStatus {
   state: 'ready' | 'missing' | 'unavailable' | 'invalid'
   revision?: string
+  running?: boolean
+  segments?: { bundled: string[]; cached: string[] }
   map?: LocalRoadMap
   additionalMaps?: LocalRoadMap[]
 }

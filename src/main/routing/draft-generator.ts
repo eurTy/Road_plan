@@ -7,9 +7,8 @@
 import crypto from 'crypto'
 import * as turf from '@turf/turf'
 import { computeGeodesicLengthMeters, computeGeometryHash } from '../../shared/geo'
-import type { Coord, FootprintSegment, ParsedTrack, SegmentKind } from '../../shared/types'
+import type { Coord, FootprintSegment, ParsedTrack, RouteResult, SegmentKind } from '../../shared/types'
 import type { GeoPackageStore } from '../db/geopackage'
-import type { LocalRoutingService } from './local-routing-service'
 
 function sampleAnchors(coords: [number, number][], maxAnchors = 12): [number, number][] {
   if (coords.length <= 2) return coords
@@ -35,7 +34,7 @@ function sampleAnchors(coords: [number, number][], maxAnchors = 12): [number, nu
  */
 export async function generateDraftCandidates(
   store: GeoPackageStore,
-  routing: Pick<LocalRoutingService, 'route'>,
+  routing: { route: (points: [number, number][], mode: 'cycle-frontage' | 'cycle-main') => Promise<RouteResult> },
   track: ParsedTrack,
   preferMode: 'cycle-frontage' | 'cycle-main'
 ): Promise<{

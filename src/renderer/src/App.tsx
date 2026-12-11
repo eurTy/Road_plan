@@ -86,7 +86,9 @@ export const App: React.FC = () => {
   }, [])
 
   useEffect(() => {
-    void window.roadplan.getLocalRoutingStatus().then(setLocalRoutingStatus)
+    void window.roadplan.getLocalRoutingStatus().then((status) => {
+      if (!useAppStore.getState().localRoutingStatus) setLocalRoutingStatus(status)
+    }).catch(() => { /* The offline-routing panel reports status errors. */ })
   }, [setLocalRoutingStatus])
 
   // Keyboard shortcuts Ctrl+Z / Ctrl+Y

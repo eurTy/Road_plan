@@ -6,7 +6,10 @@ import type { Coord, RoutePart, RouteReview, RouteReviewOption } from '../../sha
 import { clipByDistance, distanceSamples, reviewEndpoints, sameReviewPath, type ReviewWindow } from './local-route-review'
 import { followedNationalRoad } from './national-roads'
 import { fetchWithProxy, untilCancelled } from './net-fetch'
-import type { NativeRouting } from './native-routing'
+export interface RouteAlignmentWorker {
+  align(lines: Coord[][], comparisons: { reference: number; path: number; nearM: number; minimumLengthM: number;
+    sharedRunM?: number }[], signal: AbortSignal): Promise<('matches' | 'away' | 'uncertain')[] | undefined>
+}
 
 export { avoidsCyclingCrossing, matchesCyclingPath, usesReviewedCrossing, usesRestrictedCarriageway } from '../../shared/route-alignment'
 
@@ -218,7 +221,7 @@ export async function queryAmapCyclingPaths(ends: ReturnType<typeof reviewEndpoi
 export async function verifyAmapCycling(window: ReviewWindow, mode: RouteReviewOption['mode'],
   options: RouteReviewOption[], key: string | undefined, signal: AbortSignal,
   providerPaths?: RouteReviewOption[], bypassedPortions?: Coord[][], graphEnds?: ReturnType<typeof reviewEndpoints>,
-  native?: Pick<NativeRouting, 'align'>, cache?: CyclingQueryCache): Promise<Check> {
+  native?: RouteAlignmentWorker, cache?: CyclingQueryCache): Promise<Check> {
   const lookup = await queryAmapCyclingPaths(reviewEndpoints(window.coordinates), mode, key, signal, { graphEnds, cache })
   if ('failure' in lookup) return lookup.failure
   const { candidates, complete } = lookup

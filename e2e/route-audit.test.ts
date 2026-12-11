@@ -667,8 +667,9 @@ describe('routing preference and fault matrix', () => {
     const baseline = measuredBranches(100_000, 700), branch = measuredBranches(length, ascent)
     const stops: Point[] = [baseline[0], baseline[2], baseline[4]].map(([x, y]) => [x, y])
     const { engine, routes } = recordOnline((u) => {
-      const candidate = u.searchParams.get('profile:roadplan_strategy')
-      return candidate === '1' || candidate === '2' ? auditedGraph(branch, tags) : auditedGraph(baseline, 'highway=residential')
+      const candidate = u.searchParams.get('profile') === 'cycling-main-road' ||
+        u.searchParams.get('profile:roadplan_strategy') === '2'
+      return candidate ? auditedGraph(branch, tags) : auditedGraph(baseline, 'highway=residential')
     })
     Object.assign(engine, { localRunning: true })
     const result = await engine.route(stops, mode, { nogos: [{ id: 'avoid', lon: stops[1][0], lat: 0.0009, radiusM: 30, label: 'avoid' }] })
@@ -690,9 +691,9 @@ describe('routing preference and fault matrix', () => {
     const baselineCalls = local.filter((u) => u.searchParams.get('profile') === 'cycling-distance' &&
       u.searchParams.get('profile:roadplan_strategy') === '0')
     expect(baselineCalls.length).toBeGreaterThan(0)
-    const candidateValue = mode === 'cycle-main' ? '1' : '2'
-    const candidates = local.filter((u) => u.searchParams.get('profile') === 'cycling-distance' &&
-      u.searchParams.get('profile:roadplan_strategy') === candidateValue)
+    const candidates = local.filter((u) => mode === 'cycle-main' ?
+      u.searchParams.get('profile') === 'cycling-main-road' && !u.searchParams.has('profile:roadplan_strategy') :
+      u.searchParams.get('profile') === 'cycling-distance' && u.searchParams.get('profile:roadplan_strategy') === '2')
     if (mode !== 'cycle-shortest') expect(candidates.length).toBeGreaterThan(0)
     for (const u of [...baselineCalls, ...candidates]) {
       expect(u.searchParams.get('lonlats')).toBe(stops.map((p) => p.map((v) => v.toFixed(6)).join(',')).join('|'))
@@ -705,7 +706,7 @@ describe('routing preference and fault matrix', () => {
     const tags = ['highway=residential', 'highway=primary', 'highway=secondary']
     const stops: Point[] = [lines[0][0], lines[0][2], lines[0][4]].map(([x, y]) => [x, y])
     const { engine, routes } = recordOnline((u) => {
-      const strategy = Number(u.searchParams.get('profile:roadplan_strategy'))
+      const strategy = u.searchParams.get('profile') === 'cycling-main-road' ? 1 : Number(u.searchParams.get('profile:roadplan_strategy'))
       return auditedGraph(lines[strategy], tags[strategy])
     })
     Object.assign(engine, { localRunning: true })
@@ -715,12 +716,10 @@ describe('routing preference and fault matrix', () => {
       const first = routes.length
       const result = await engine.route(stops, mode)
       expect(result.coordinates).toEqual(lines[selected])
-      const requests = routes.slice(first).filter((u) => u.searchParams.get('profile') === 'cycling-distance')
-      const variants = requests.map((u) => [...u.searchParams.keys()].filter((p) => p.startsWith('profile:roadplan_')))
-      expect(variants.length).toBeGreaterThan(0)
-      expect(variants.every((keys) => keys.length === 1 && keys[0] === 'profile:roadplan_strategy')).toBe(true)
-      const values = new Set(requests.map((u) => u.searchParams.get('profile:roadplan_strategy')))
-      expect(values.has('0') && values.has(String(selected))).toBe(true)
+      const requests = routes.slice(first).map((u) => [u.searchParams.get('profile'), u.searchParams.get('profile:roadplan_strategy')])
+      if (mode === 'cycle-main') expect(requests).toEqual([['cycling-distance', '0'], ['cycling-main-road', null]])
+      else expect(requests).toEqual(mode === 'cycle-shortest' ? [['cycling-distance', '0']] :
+        [['cycling-distance', '0'], ['cycling-distance', '2']])
     }
   })
 
@@ -1264,7 +1263,7 @@ describe('routing preference and fault matrix', () => {
     expect(routes, 'retry should be evaluated rather than reuse the partly disconnected result').toHaveLength(6)
   })
 
-  it('keeps an untagged ordinary bridge routable across multiple routing chunks', async () => {
+  it('keeps the complete unmarked overpass geometry across routing chunks without requiring review for length alone', async () => {
     const { engine, routes } = recordOnline((_, points) =>
       points.length > 3 ? new Response('no route', { status: 422 }) : geoJson(points, 'bridge=yes highway=primary'))
     const result = await engine.route([point(0), point(2), point(4), point(8)], 'cycle-main')
@@ -1328,6 +1327,10 @@ describe('routing preference and fault matrix', () => {
     const result = await engine.route([point(0), point(10)], 'cycle-main')
     expect(result.source).toBe(source)
     if (source === 'direct') expect(result.warning).toContain('草稿')
+    if (tags && source === 'direct') {
+      expect(result.coordinates).toEqual([])
+      expect(result.routingIssue?.code).toBe('blocked-crossing')
+    }
   })
 
   it('rejects the officially closed Xiang’an bridge even if the provider marks it bicycle=yes', async () => {
@@ -1552,7 +1555,7 @@ describe('routing preference and fault matrix', () => {
     expect(next.source).toBe('online-brouter')
   })
 
-  it('preserves an ordinary bridge with no bicycle tag when the advisory lookup reaches the deadline', async () => {
+  it('preserves an ordinary overpass when the advisory lookup reaches the deadline', async () => {
     const timeout = AbortSignal.timeout.bind(AbortSignal)
     vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => timeout(ms === 26_000 ? 100 : ms))
     const original = [point(0), point(12), point(33), point(52)]
@@ -1566,7 +1569,7 @@ describe('routing preference and fault matrix', () => {
     expect(result.risks?.some((risk) => risk.access)).toBeFalsy()
   })
 
-  it('keeps an ordinary road when one advisory detour is already recorded and the next crossing times out', async () => {
+  it('keeps the ordinary road when one advisory detour is recorded and the next crossing times out', async () => {
     const timeout = AbortSignal.timeout.bind(AbortSignal)
     vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => timeout(ms === 26_000 ? 180 : ms))
     const line = [0,15,30,60,75,90].map(point), trunk = 'highway=primary oneway=yes lanes=3'

@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { BRouterService } from '../main/routing/brouter-service'
 import { buildRouteGeoJson, buildRouteGpxXml } from '../main/io/route-exporter'
 import { canPrepareRoutingCoverage, routeGeometry } from '../shared/route-choices'
@@ -6,7 +8,13 @@ import { computeGeodesicLengthMeters, navigationExportIssue, ROUTE_LEG_LIMIT_M, 
 import { prepareLegBend } from '../shared/route-measurements'
 import type { RoadPlanAPI } from '../shared/ipc'
 import { clearLegCacheForTests, useAppStore } from '../renderer/src/store/useAppStore'
-import type { Coord, ProjectStatePayload, RouteResult, RouteReview, RoutingMode } from '../shared/types'
+import type { Coord, ProjectStatePayload, RouteComputeOptions, RouteLeg, RouteProgressStage, RouteResult, RouteReview, RoutingMode, RoutingTileProgress } from '../shared/types'
+
+async function renderSourceBadge(leg: RouteLeg): Promise<string> {
+  const componentModule = '../renderer/src/components/PlannerSidebar.tsx'
+  const { LegRouteSource } = await import(componentModule)
+  return renderToStaticMarkup(createElement(LegRouteSource, { leg, index: 0 }))
+}
 
 function buildCurvedLegCoords(
   a: [number, number],
@@ -25,7 +33,7 @@ function buildCurvedLegCoords(
 describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', () => {
   let computeRouteCalls = 0
   let lastComputeRouteWaypoints: [number, number][] = []
-  let api: Pick<RoadPlanAPI, 'computeRoute' | 'cancelRoute'>
+  let api: Pick<RoadPlanAPI, 'computeRoute' | 'cancelRoute' | 'onRouteProgress' | 'useOnlineRouting'>
 
   beforeEach(() => {
     computeRouteCalls = 0
@@ -61,7 +69,9 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
         coordinatesList: legs.map((l) => buildCurvedLegCoords(l.waypoints[0], l.waypoints[l.waypoints.length - 1], 80))
       }),
       cancelPreviewRoute: async () => {},
-      cancelRoute: async () => {}
+      onRouteProgress: (_key: string, _listener: (stage: RouteProgressStage) => void) => () => {},
+      cancelRoute: async () => {},
+      useOnlineRouting: async () => true
     }
     api = mockApi
     ;(globalThis as unknown as { window: { roadplan: typeof mockApi } }).window = {
@@ -269,14 +279,232 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
   it('settles pending work when the planner is cleared even if the IPC connection never replies', async () => {
     const store = useAppStore.getState()
     await store.addWaypoint(116.3, 39.9)
+    let receive!: (stage: RouteProgressStage) => void
+    const unsubscribe = vi.fn()
+    vi.spyOn(api, 'onRouteProgress').mockImplementationOnce((_key, listener) => {
+      receive = listener
+      return unsubscribe
+    })
     vi.spyOn(api, 'computeRoute').mockImplementationOnce(() => new Promise(() => {}))
     vi.spyOn(api, 'cancelRoute').mockRejectedValueOnce(new Error('IPC closed'))
     const waiting = store.addWaypoint(116.4, 39.9)
+    receive('preparing-coverage')
     expect(useAppStore.getState().isRouting).toBe(true)
     store.clearRoute()
     await waiting
+    receive('routing')
+    expect(unsubscribe).toHaveBeenCalledOnce()
+    expect(useAppStore.getState().routeProgress).toEqual({})
     expect(useAppStore.getState().isRouting).toBe(false)
     expect(useAppStore.getState().legs).toEqual([])
+  })
+
+  it('allows automatic coverage to run longer than normal routing and blocks navigation until the replacement arrives', async () => {
+    vi.useFakeTimers()
+    try {
+      const store = useAppStore.getState()
+      await store.addWaypoint(116.3, 39.9)
+      await store.addWaypoint(116.4, 39.9)
+      const original = useAppStore.getState().legs[0]
+      const result = { ...routeGeometry(original), source: 'local-go' as const }
+      let receive!: (stage: RouteProgressStage, tile?: RoutingTileProgress) => void
+      let complete!: (route: RouteResult) => void
+      const unsubscribe = vi.fn()
+      vi.spyOn(api, 'onRouteProgress').mockImplementationOnce((_key, listener) => {
+        receive = listener
+        return unsubscribe
+      })
+      vi.spyOn(api, 'computeRoute').mockImplementationOnce(() => new Promise((resolve) => { complete = resolve }))
+      const waiting = store.retryLeg(original.id)
+      receive('preparing-coverage', { tile: 'E115_N35.rd5', downloadedBytes: 0, totalBytes: 2000 })
+      await vi.advanceTimersByTimeAsync(31_000)
+      expect(store.isLegRouting(original.id)).toBe(true)
+      expect(useAppStore.getState().routeProgress[original.id]).toBe('preparing-coverage')
+      expect(navigationExportIssue(store.getRoutePlan().legs)).toContain('未完成')
+      receive('preparing-coverage', { tile: 'E115_N35.rd5', downloadedBytes: 2000, totalBytes: 2000 })
+      expect(useAppStore.getState().routeTileProgress[original.id]?.downloadedBytes).toBe(2000)
+      receive('routing')
+      expect(useAppStore.getState().routeTileProgress).toEqual({})
+      receive('preparing-coverage', { tile: 'E120_N35.rd5', downloadedBytes: 500 })
+      expect(useAppStore.getState().routeProgress[original.id]).toBe('preparing-coverage')
+      expect(useAppStore.getState().routeTileProgress[original.id]?.tile).toBe('E120_N35.rd5')
+      receive('routing')
+      await vi.advanceTimersByTimeAsync(29_000)
+      expect(store.isLegRouting(original.id)).toBe(true)
+      expect(navigationExportIssue(store.getRoutePlan().legs)).toBeTruthy()
+      complete(result)
+      await waiting
+      expect(useAppStore.getState().routeProgress).toEqual({})
+      expect(navigationExportIssue(store.getRoutePlan().legs)).toBeUndefined()
+      expect(unsubscribe).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels the selected tile download and ignores progress and results from its replaced request', async () => {
+    const store = useAppStore.getState()
+    await store.addWaypoint(116.3, 39.9)
+    let receive!: (stage: RouteProgressStage, tile?: RoutingTileProgress) => void
+    let complete!: (result: RouteResult) => void
+    const unsubscribe = vi.fn()
+    const progress = vi.spyOn(api, 'onRouteProgress').mockImplementationOnce((_key, listener) => {
+      receive = listener
+      return unsubscribe
+    })
+    vi.spyOn(api, 'computeRoute').mockImplementationOnce(() => new Promise((resolve) => { complete = resolve }))
+    const cancel = vi.spyOn(api, 'cancelRoute')
+    const waiting = store.addWaypoint(116.4, 39.9)
+    const [pending] = useAppStore.getState().legs
+    receive('preparing-coverage', { tile: 'E115_N35.rd5', downloadedBytes: 0 })
+    store.cancelLegDownload(pending.id)
+    await waiting
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(progress.mock.calls[0][0])
+    expect(unsubscribe).toHaveBeenCalledOnce()
+    expect(useAppStore.getState().legs[0]).toMatchObject({ id: pending.id, isDirectFallback: true,
+      warning: expect.stringContaining('取消') })
+    expect(store.isLegRouting(pending.id)).toBe(false)
+    expect(useAppStore.getState().routeTileProgress).toEqual({})
+
+    await store.retryLeg(pending.id)
+    const [replacement] = useAppStore.getState().legs
+    receive('preparing-coverage', { tile: 'E115_N35.rd5', downloadedBytes: 500 })
+    complete({ ...routeGeometry(replacement), distanceM: 1, source: 'local-brouter' })
+    await Promise.resolve()
+    expect(useAppStore.getState().routeTileProgress).toEqual({})
+    expect(useAppStore.getState().legs[0]).toBe(replacement)
+  })
+
+  it('switches one active tile download to online on the same request and reports the actual provider', async () => {
+    const store = useAppStore.getState()
+    const start: [number, number] = [14.40, 50.08]
+    const end: [number, number] = [14.43, 50.08]
+    await store.addWaypoint(...start)
+    let receive!: (stage: RouteProgressStage, tile?: RoutingTileProgress) => void
+    let complete!: (route: RouteResult) => void
+    const progress = vi.spyOn(api, 'onRouteProgress').mockImplementationOnce((_key, listener) => {
+      receive = listener
+      return () => {}
+    })
+    const useOnline = vi.spyOn(api, 'useOnlineRouting')
+    const cancel = vi.spyOn(api, 'cancelRoute')
+    vi.spyOn(api, 'computeRoute').mockImplementationOnce(() => new Promise((resolve) => { complete = resolve }))
+    const waiting = store.addWaypoint(...end)
+    const [{ id }] = useAppStore.getState().legs
+    const tile = { tile: 'E10_N50.rd5', downloadedBytes: 0 }
+    receive('preparing-coverage', tile)
+    await store.useOnlineLegRouting(id)
+    expect(useOnline).not.toHaveBeenCalled()
+    receive('preparing-coverage', { ...tile, canUseOnline: true })
+    await store.useOnlineLegRouting(id)
+    expect(useOnline).toHaveBeenCalledExactlyOnceWith(progress.mock.calls[0][0])
+    expect(cancel).not.toHaveBeenCalled()
+    receive('routing-online')
+    expect(useAppStore.getState().routeProgress[id]).toBe('routing-online')
+    receive('preparing-coverage', { ...tile, downloadedBytes: 40, canUseOnline: true })
+    expect(useAppStore.getState().routeTileProgress).toEqual({})
+    complete({ coordinates: [start, end], source: 'online-osrm', distanceM: 2500, ascentM: 0, descentM: 0 })
+    await waiting
+    const [leg] = useAppStore.getState().legs
+    expect(leg).toMatchObject({ id, needsManualVerify: true, parts: [{ source: 'online-osrm' }] })
+    const badge = await renderSourceBadge(leg)
+    expect(badge).toContain('全球在线应急（OSRM）')
+    expect(badge).toContain('补离线瓦片并重算')
+    expect(badge).not.toContain('本地 BRouter 离线')
+    expect(useAppStore.getState().routeProgress).toEqual({})
+  })
+
+  it('retries offline with original pins and preserves the online result when local coverage still fails', async () => {
+    const store = useAppStore.getState()
+    const start: [number, number] = [-0.135, 51.50]
+    const end: [number, number] = [-0.12, 51.511]
+    const online = { coordinates: [[-0.131, 51.50], end] as Coord[], source: 'online-valhalla' as const,
+      distanceM: 2500, ascentM: 0, descentM: 0 }
+    const compute = vi.spyOn(api, 'computeRoute').mockResolvedValueOnce(online)
+    await store.addWaypoint(...start)
+    await store.addWaypoint(...end)
+    const [oldRoute] = useAppStore.getState().legs
+    compute.mockResolvedValueOnce({ coordinates: [], source: 'direct', distanceM: 0, ascentM: 0, descentM: 0,
+      transientFailure: true, routingIssue: { code: 'outside-coverage' } })
+    await store.retryLeg(oldRoute.id, 'never')
+    expect(compute).toHaveBeenLastCalledWith([start, end], oldRoute.mode, expect.objectContaining({ onlineFallback: 'never' }))
+    expect(useAppStore.getState().legs[0]).toBe(oldRoute)
+    await store.retryLeg(oldRoute.id, 'never')
+    const [local] = useAppStore.getState().legs
+    expect(local.parts?.map(({ source }) => source)).toEqual(['local-brouter'])
+    expect(await renderSourceBadge(local)).toContain('本地 BRouter 离线')
+  })
+
+  it('passes current online slope preference and identifies drag edits for public network debounce', async () => {
+    const store = useAppStore.getState()
+    const start: [number, number] = [14.40, 50.08]
+    const end: [number, number] = [14.43, 50.08]
+    const solve = async (coordinates: [number, number][]): Promise<RouteResult> => ({ coordinates,
+      source: 'online-valhalla', distanceM: 2500, ascentM: 0, descentM: 0 })
+    const compute = vi.spyOn(api, 'computeRoute').mockImplementation(solve)
+    await store.addWaypoint(...start)
+    await store.addWaypoint(...end)
+    await store.setClimbPreference('climber')
+    expect(compute).toHaveBeenLastCalledWith([start, end], 'cycle-main', expect.objectContaining({ climbPreference: 'climber' }))
+    const shifted: [number, number] = [14.44, 50.09]
+    await store.moveWaypoint(1, ...shifted)
+    expect(compute).toHaveBeenLastCalledWith([start, shifted], 'cycle-main', expect.objectContaining({ dragEdit: true, climbPreference: 'climber' }))
+  })
+
+  it.each(['cycle-main', 'cycle-frontage'] as const)('uses distinct slope cache entries for %s with the same pins', async (mode) => {
+    const store = useAppStore.getState()
+    const start: [number, number] = [14.40, 50.08], end: [number, number] = [14.43, 50.08]
+    const compute = vi.spyOn(api, 'computeRoute').mockImplementation(async (points, _mode, options) => {
+      const preference = typeof options === 'object' ? options.climbPreference : 'balanced'
+      const climb = preference === 'flat' ? 10 : preference === 'climber' ? 75 : 38
+      return { coordinates: [points[0], [14.415, 50.08, climb], points[1]],
+        distanceM: 2200, ascentM: climb, descentM: climb, source: 'local-brouter' }
+    })
+    store.setDefaultRoutingMode(mode)
+    await store.addWaypoint(...start)
+    await store.addWaypoint(...end)
+    expect(useAppStore.getState().legs[0].ascentM).toBe(38)
+    await store.setClimbPreference('flat')
+    expect(compute).toHaveBeenLastCalledWith([start, end], mode, expect.objectContaining({ climbPreference: 'flat' }))
+    expect(useAppStore.getState().legs[0].ascentM).toBe(10)
+    await store.setClimbPreference('climber')
+    expect(compute).toHaveBeenLastCalledWith([start, end], mode, expect.objectContaining({ climbPreference: 'climber' }))
+    expect(useAppStore.getState().legs[0].ascentM).toBe(75)
+    await store.setClimbPreference('balanced')
+    expect(compute).toHaveBeenCalledTimes(3)
+    expect(useAppStore.getState().legs[0].ascentM).toBe(38)
+    expect(useAppStore.getState().waypoints.map(({ lon, lat }) => [lon, lat])).toEqual([start, end])
+  })
+
+  it('keeps one watchdog deadline for a leg across tile progress and follow-up downloads', async () => {
+    vi.useFakeTimers()
+    try {
+      const store = useAppStore.getState()
+      await store.addWaypoint(116.3, 39.9)
+      let receive!: (stage: RouteProgressStage, tile?: RoutingTileProgress) => void
+      vi.spyOn(api, 'onRouteProgress').mockImplementationOnce((_key, listener) => {
+        receive = listener
+        return () => {}
+      })
+      vi.spyOn(api, 'computeRoute').mockImplementationOnce(() => new Promise(() => {}))
+      const cancel = vi.spyOn(api, 'cancelRoute')
+      const waiting = store.addWaypoint(116.4, 39.9)
+      const [leg] = useAppStore.getState().legs
+      receive('preparing-coverage', { tile: 'E115_N35.rd5', downloadedBytes: 0 })
+      await vi.advanceTimersByTimeAsync(480_000)
+      expect(store.isLegRouting(leg.id)).toBe(true)
+      receive('preparing-coverage', { tile: 'E115_N35.rd5', downloadedBytes: 1000 })
+      receive('routing')
+      receive('preparing-coverage', { tile: 'E120_N35.rd5', downloadedBytes: 0 })
+      await vi.advanceTimersByTimeAsync(11_000)
+      expect(store.isLegRouting(leg.id)).toBe(false)
+      await waiting
+      expect(cancel).toHaveBeenCalledOnce()
+      expect(useAppStore.getState().routeTileProgress).toEqual({})
+      expect(useAppStore.getState().legs[0].routingIssue?.code).toBe('timeout')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('keeps a verified portion and its known prohibition when a draft retry cannot reach the service', async () => {
@@ -772,7 +1000,8 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     let abortedCount = 0
     const pendingAborters = new Map<string, () => void>()
     const mockApi = {
-      computeRoute: (waypoints: [number, number][], _mode: RoutingMode, requestKey?: string) => {
+      computeRoute: (waypoints: [number, number][], _mode: RoutingMode, input?: string | RouteComputeOptions) => {
+        const requestKey = typeof input === 'string' ? input : input?.requestKey
         if (requestKey) {
           const prevAbort = pendingAborters.get(requestKey)
           if (prevAbort) prevAbort()

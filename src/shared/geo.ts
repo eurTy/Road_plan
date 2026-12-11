@@ -414,12 +414,28 @@ export function completedRouteParts(leg: RouteLeg): (Omit<RoutePart, 'source'> &
   return [{ startIndex: 0, endIndex: leg.coordinates.length - 1 }]
 }
 
+export function crossingRequiresExportReview(risk: RouteRiskSegment): boolean {
+  return risk.requiresExportReview === true && risk.access === 'unverified' && (risk.kind === 'bridge' || risk.kind === 'tunnel')
+}
+
+export function navigationExportReviewCrossings(legs: readonly Pick<RouteLeg, 'risks'>[]) {
+  return legs.flatMap((leg, legIndex) => (leg.risks ?? []).filter(crossingRequiresExportReview).map((risk) => ({ legIndex, risk })))
+}
+
+export function routeAccessHold(leg: Pick<RouteLeg, 'risks' | 'routingIssue'>): RouteRiskSegment['access'] {
+  if (leg.routingIssue?.code === 'blocked-crossing' || leg.risks?.some((risk) => risk.access === 'prohibited')) {
+    return 'prohibited'
+  }
+  if (leg.risks?.some((risk) => risk.access === 'unverified' && !crossingRequiresExportReview(risk))) return 'unverified'
+  return undefined
+}
+
 export function navigationExportIssue(legs: RouteLeg[]): string | undefined {
   if (legs.some((leg) => leg.isPending)) return '路线仍有未完成的分段，请先完成算路'
   if (legs.some((leg) => isCyclingMode(leg.mode) && (leg.limitExceededM || leg.distanceM > ROUTE_LEG_LIMIT_M))) {
     return ROUTE_LEG_LIMIT_MESSAGE
   }
-  if (legs.some((leg) => leg.risks?.some((risk) => risk.access))) {
+  if (legs.some((leg) => routeAccessHold(leg))) {
     return '路线包含禁骑或通行待核实的桥隧，请绕行或使用 GeoJSON 保存草稿'
   }
   for (const leg of legs) {

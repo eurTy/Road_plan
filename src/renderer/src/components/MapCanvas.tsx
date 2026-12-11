@@ -1092,14 +1092,15 @@ export const MapCanvas: React.FC = () => {
     if (riskSrc) {
       const riskFeatures: GeoJSON.Feature[] = []
       legs.forEach((l, legIdx) => {
-        if (l.isPending || l.isDirectFallback) return
+        if (l.isPending) return
         for (const r of l.risks ?? []) {
-          if (r.coordinates.length < 2) continue
+          if (r.coordinates.length < 2 || (l.isDirectFallback && !r.access)) continue
           riskFeatures.push({
             type: 'Feature',
             properties: {
               legIndex: legIdx,
               kind: r.kind,
+              access: r.access ?? null,
               label: r.label
             },
             geometry: {

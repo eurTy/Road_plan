@@ -1,5 +1,5 @@
-import { computeGeodesicLengthMeters, elevationGainForDelta, ROUTE_LEG_LIMIT_M } from '../../shared/geo'
-import type { Coord, CyclingStrategy, RouteResult } from '../../shared/types'
+import { computeElevationStats, computeGeodesicLengthMeters, elevationGainForDelta, ROUTE_LEG_LIMIT_M } from '../../shared/geo'
+import type { ClimbPreference, Coord, CyclingStrategy, RouteResult } from '../../shared/types'
 import { isTrueContraflowTags, parseTags, taggedAccess, type StructureAuditRow } from './structure-access'
 
 export interface CyclingRouteMetrics {
@@ -10,6 +10,7 @@ export interface CyclingRouteMetrics {
   secondaryRoadM: number
   classifiedM: number
   continuityM: number
+  roadAdjustmentM?: number
   elevationTrace?: Coord[]
 }
 
@@ -18,9 +19,33 @@ type MeasuredRoute = Pick<RouteResult, 'coordinates' | 'source' | 'ascentM' | 'p
   elevationSource?: string
 }
 
+function mainRoadAdjustment(tags: Map<string, string>, highway: string | undefined, length: number): number {
+  const surface = tags.get('surface') ?? ''
+  const rough = /^(unpaved|gravel|ground|dirt|grass|cobblestone|sand|pebblestone|earth|sett|mud|clay|rock|stone)$/.test(surface)
+  const compact = /^(compacted|fine_gravel)$/.test(surface)
+  const paved = /^(paved|asphalt|concrete(?::(?:plates|lanes))?|paving_stones)$/.test(surface)
+  const separated = highway === 'cycleway' || tags.get('bicycle_road') === 'yes'
+  const facilities = ['cycleway', 'cycleway:left', 'cycleway:right', 'cycleway:both'].map((key) => tags.get(key) ?? '')
+  const direction = tags.get('reversedirection') === 'yes' ? 'backward' : 'forward'
+  const bicycleAccess = tags.get('bicycle:' + direction) ?? tags.get('bicycle') ?? ''
+  const hasBikeEvidence = separated || /^(yes|designated|permissive)$/.test(bicycleAccess) ||
+    facilities.some((facility) => /^(track|opposite_track|lane|opposite_lane|share_busway|shared_lane)$/.test(facility))
+  const exposedTrunk = !hasBikeEvidence && /^(trunk|trunk_link)$/.test(highway ?? '') &&
+    (/^(yes|true|1|-1)$/.test(tags.get('oneway') ?? '') || /^[3-8]$/.test(tags.get('lanes') ?? '') ||
+      /^(60|70|80|90|100|110|120|130)$/.test(tags.get('maxspeed') ?? ''))
+  const classified = /^(trunk|primary|secondary|tertiary)(_link)?$/.test(highway ?? '')
+  const facilityDiscount = separated ? 0.22 : !classified ? 0 :
+    facilities.some((facility) => /^(track|opposite_track)$/.test(facility)) ? 0.10 :
+    facilities.some((facility) => /^(lane|opposite_lane|share_busway|shared_lane)$/.test(facility)) ? 0.05 : 0
+  // Keep the whole-route comparison from crediting high-exposure or unpaved
+  // edges as ordinary main roads when the shortest profile generated that path.
+  return length * ((exposedTrunk ? 0.45 : 0) + (highway === 'track' && !paved ? 0.45 : 0) +
+    (rough ? 1.00 : compact ? 0.30 : 0) - facilityDiscount)
+}
+
 export function cyclingRouteMetrics(route: MeasuredRoute): CyclingRouteMetrics {
   const distanceM = computeGeodesicLengthMeters(route.coordinates)
-  let mainRoadM = 0, secondaryRoadM = 0, classifiedM = 0, continuityM = 0, runM = 0
+  let mainRoadM = 0, secondaryRoadM = 0, classifiedM = 0, continuityM = 0, runM = 0, roadAdjustmentM = 0
   let nationalRuns = new Map<string, number>()
   for (const row of route.auditRows ?? []) {
     const tags = row && parseTags(row.tags)
@@ -34,6 +59,10 @@ export function cyclingRouteMetrics(route: MeasuredRoute): CyclingRouteMetrics {
     if (highway || ferry) classifiedM += length
     if (!ferry && (highway === 'trunk' || highway === 'primary')) mainRoadM += length
     else if (!ferry && highway === 'secondary') secondaryRoadM += length
+    if (!ferry) {
+      roadAdjustmentM += mainRoadAdjustment(tags, highway, length)
+      if (row.nodeTags && /(?:^|\s)highway=traffic_signals(?:\s|$)/.test(row.nodeTags)) roadAdjustmentM += 55
+    }
     const refs = !ferry && highway ? (tags.get('ref') ?? '').toUpperCase().match(/\bG\d{3}\b/g) ?? [] : []
     nationalRuns = new Map(refs.map((ref) => [ref, (nationalRuns.get(ref) ?? 0) + length]))
     for (const metres of nationalRuns.values()) continuityM = Math.max(continuityM, metres)
@@ -56,16 +85,21 @@ export function cyclingRouteMetrics(route: MeasuredRoute): CyclingRouteMetrics {
   const elevationSource = route.elevationSource ?? (route.source.startsWith('local-') ? route.source : undefined)
   const hasElevation = elevationSource && !route.auditIncomplete && Number.isFinite(route.ascentM) &&
     route.coordinates.length >= 2 && route.coordinates.every((point) => Number.isFinite(point[2]))
+  const hasFerry = route.parts?.some((part) => part.ferry)
+  const ascentM = hasElevation ? hasFerry
+    ? route.parts!.reduce((sum, part) => part.ferry ? sum : sum +
+      computeElevationStats(route.coordinates.slice(part.startIndex, part.endIndex + 1)).ascentM, 0)
+    : route.ascentM : undefined
   const fromOneGraph = route.source !== 'direct' && route.source !== 'amap-cycling'
-  const trace = fromOneGraph && elevationSource && route.parts?.every((p) => p.source === route.source) !== false &&
+  const trace = !hasFerry && fromOneGraph && elevationSource && route.parts?.every((p) => p.source === route.source) !== false &&
     route.coordinates.some((point) => Number.isFinite(point[2]))
-  return { distanceM, mainRoadM, secondaryRoadM, classifiedM, continuityM,
-    ascentM: hasElevation ? route.ascentM : undefined, elevationSource: hasElevation || trace ? elevationSource : undefined,
+  return { distanceM, mainRoadM, secondaryRoadM, classifiedM, continuityM, roadAdjustmentM,
+    ascentM, elevationSource: hasElevation || trace ? elevationSource : undefined,
     elevationTrace: trace ? route.coordinates : undefined }
 }
 
 export const weightedRoadDistance = (route: CyclingRouteMetrics): number =>
-  route.distanceM - 0.10 * route.mainRoadM - 0.04 * route.secondaryRoadM
+  route.distanceM - 0.10 * route.mainRoadM - 0.04 * route.secondaryRoadM + (route.roadAdjustmentM ?? 0)
 
 function relativeAscentSaving(a: Coord[], b: Coord[]): number | undefined {
   const sameSample = (x: Coord, y: Coord) => x[0] === y[0] && x[1] === y[1] && x[2] === y[2]
@@ -93,17 +127,51 @@ function relativeAscentSaving(a: Coord[], b: Coord[]): number | undefined {
   return aGain !== undefined && bGain !== undefined ? aGain - bGain : undefined
 }
 
-export function climbBenefit(baseline: CyclingRouteMetrics, route: CyclingRouteMetrics): number | undefined {
+export function comparableAscentSaving(baseline: CyclingRouteMetrics, route: CyclingRouteMetrics): number | undefined {
   if (!baseline.elevationSource || route.elevationSource !== baseline.elevationSource) return
-  const saved = baseline.ascentM !== undefined && route.ascentM !== undefined ? baseline.ascentM - route.ascentM :
+  return baseline.ascentM !== undefined && route.ascentM !== undefined ? baseline.ascentM - route.ascentM :
     baseline.elevationTrace && route.elevationTrace ? relativeAscentSaving(baseline.elevationTrace, route.elevationTrace) : undefined
+}
+
+export function climbBenefit(baseline: CyclingRouteMetrics, route: CyclingRouteMetrics): number | undefined {
+  const saved = comparableAscentSaving(baseline, route)
   return saved === undefined ? undefined : 20 * Math.max(saved - 20, 0) - (route.distanceM - baseline.distanceM)
 }
 
-/** Index 0 is the shortest legal baseline. All candidates must connect the same fixed road points. */
-export function chooseCyclingStrategy(mode: CyclingStrategy, baseline: CyclingRouteMetrics, candidates: CyclingRouteMetrics[]): number {
+const scoreEpsilon = 0.000001
+const mainRoadClimbWeights: Readonly<Record<ClimbPreference, number>> = { flat: 17, balanced: 8, climber: 3 }
+
+export function mainRoadSelection(baseline: CyclingRouteMetrics, candidates: CyclingRouteMetrics[],
+  pref: ClimbPreference = 'balanced'): { index: number; elevationComparable: boolean } {
   const pool = [baseline, ...candidates]
-  const epsilon = 0.000001 // Floating point subtraction only; all scores are in metres.
+  if (baseline.distanceM > ROUTE_LEG_LIMIT_M) {
+    return { index: chooseCyclingStrategy('cycle-shortest', baseline, candidates), elevationComparable: false }
+  }
+  const cap = Math.min(baseline.distanceM * 0.08, 8000)
+  const eligible = candidates.flatMap((route, i) => route.distanceM > 0 && route.distanceM <= ROUTE_LEG_LIMIT_M &&
+    route.distanceM - baseline.distanceM <= cap + scoreEpsilon && route.classifiedM + 2 >= route.distanceM &&
+    baseline.classifiedM + 2 >= baseline.distanceM ? [i + 1] : [])
+  const gains = [0, ...candidates.map((route) => comparableAscentSaving(baseline, route))]
+  // A single absolute ascent term would bias routes with partial or different-source elevation.
+  const elevationComparable = eligible.length > 0 ? eligible.every((i) => gains[i] !== undefined) :
+    comparableAscentSaving(baseline, baseline) !== undefined
+  const weight = elevationComparable ? mainRoadClimbWeights[pref] : 0
+  const score = (i: number) => weightedRoadDistance(pool[i]) - weight * (gains[i] ?? 0)
+  let index = 0
+  for (const i of eligible) {
+    const costDiff = score(i) - score(index)
+    const distanceDiff = pool[i].distanceM - pool[index].distanceM
+    if (costDiff < -scoreEpsilon || Math.abs(costDiff) <= scoreEpsilon &&
+        (distanceDiff < -scoreEpsilon || Math.abs(distanceDiff) <= scoreEpsilon && pool[i].continuityM > pool[index].continuityM)) index = i
+  }
+  return { index, elevationComparable }
+}
+
+/** Index 0 is the shortest legal baseline. All candidates must connect the same fixed road points. */
+export function chooseCyclingStrategy(mode: CyclingStrategy, baseline: CyclingRouteMetrics, candidates: CyclingRouteMetrics[],
+  pref: ClimbPreference = 'balanced'): number {
+  if (mode === 'cycle-main') return mainRoadSelection(baseline, candidates, pref).index
+  const pool = [baseline, ...candidates]
   let best = 0, bestBenefit = 0
   for (let i = 1; i < pool.length; i++) {
     const candidate = pool[i], current = pool[best]
@@ -113,21 +181,12 @@ export function chooseCyclingStrategy(mode: CyclingStrategy, baseline: CyclingRo
       continue
     }
     const extra = candidate.distanceM - baseline.distanceM
-    if (mode === 'cycle-main') {
-      if (extra > Math.min(baseline.distanceM * 0.08, 8000) + epsilon) continue
-      if (candidate.classifiedM + 2 < candidate.distanceM || baseline.classifiedM + 2 < baseline.distanceM) continue
-      const costDiff = weightedRoadDistance(candidate) - weightedRoadDistance(current)
-      if (costDiff < -epsilon || Math.abs(costDiff) <= epsilon &&
-          (candidate.distanceM < current.distanceM - epsilon || Math.abs(candidate.distanceM - current.distanceM) <= epsilon &&
-          candidate.continuityM > current.continuityM)) best = i
-    } else {
-      if (extra > Math.min(baseline.distanceM * 0.05, 5000) + epsilon) continue
-      const benefit = climbBenefit(baseline, candidate)
-      if (benefit === undefined || benefit <= epsilon) continue
-      if (benefit > bestBenefit + epsilon || Math.abs(benefit - bestBenefit) <= epsilon && candidate.distanceM < current.distanceM) {
-        best = i
-        bestBenefit = benefit
-      }
+    if (extra > Math.min(baseline.distanceM * 0.05, 5000) + scoreEpsilon) continue
+    const benefit = climbBenefit(baseline, candidate)
+    if (benefit === undefined || benefit <= scoreEpsilon) continue
+    if (benefit > bestBenefit + scoreEpsilon || Math.abs(benefit - bestBenefit) <= scoreEpsilon && candidate.distanceM < current.distanceM) {
+      best = i
+      bestBenefit = benefit
     }
   }
   return best

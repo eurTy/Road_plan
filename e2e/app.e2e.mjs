@@ -109,6 +109,7 @@ async function main() {
   let mainFerry
   let graphUnavailable = false
   let overLimitDetour = false
+  let fixtureAmapRequests = 0
   let graphRequests = 0
   const runtimeErrors = []
   try {
@@ -121,6 +122,7 @@ async function main() {
     mockBrouterServer = http.createServer(async (req, res) => {
       const reqUrl = req.url || ''
       if (reqUrl.startsWith('/fixture-cycling?')) {
+        fixtureAmapRequests++
         const query = new URL(reqUrl, 'http://127.0.0.1').searchParams
         const [a, b] = ['origin', 'destination'].map((key) => gcoord.transform(query.get(key).split(',').map(Number), gcoord.GCJ02, gcoord.WGS84))
         const points = Array.from({ length: 25 }, (_, i) => a.map((v, j) => v + (b[j] - v) * i / 24))
@@ -260,7 +262,8 @@ async function main() {
           parsed.searchParams.delete('key')
           return productionFetch('http://127.0.0.1:' + fixturePort + '/fixture-cycling?' + parsed.searchParams, options)
         }
-        return productionFetch(url, options)
+        if (parsed.origin === 'http://127.0.0.1:' + fixturePort) return productionFetch(url, options)
+        return Promise.resolve(new Response(null, { status: 503 }))
       }
     }, mockPort)
 
@@ -347,6 +350,63 @@ async function main() {
     const canvas = win.locator('.maplibregl-canvas')
     const box = await canvas.boundingBox()
     assert(box && box.width > 300 && box.height > 200, 'Map canvas bounding box invalid')
+    const enableFixtureAmap = () => app.evaluate(({ shell }) => {
+      globalThis.reviewTestOpenedUrls = []
+      shell.openExternal = async (url) => { globalThis.reviewTestOpenedUrls.push(url) }
+      process.env.AMAP_WEB_SERVICE_KEY = 'fixture-local-only'
+    })
+    const clickReviewStops = async () => {
+      for (const [index, point] of reviewStops.entries()) {
+        const pixel = await win.evaluate((point) => {
+          const m = window.__roadplanMap
+          m.jumpTo({ center: point, zoom: 18 })
+          const p = m.project(point), rect = m.getCanvas().getBoundingClientRect()
+          return { x: rect.x + p.x, y: rect.y + p.y }
+        }, point)
+        if (index === 0) await win.mouse.dblclick(pixel.x, pixel.y)
+        else await win.mouse.click(pixel.x, pixel.y)
+        await win.locator('[data-waypoint-index="' + index + '"]').waitFor()
+      }
+    }
+    const verifyAmapReviewLink = async (reviewCard) => {
+      await reviewCard.locator('summary').click()
+      const reviewLink = reviewCard.getByRole('link', { name: '高德自行车' })
+      const reviewUrl = new URL(await reviewLink.getAttribute('href'))
+      assert.strictEqual(reviewUrl.origin + reviewUrl.pathname, 'https://www.amap.com/ssr/embed/dir')
+      assert.strictEqual(reviewUrl.searchParams.get('type'), 'ride')
+      assert.strictEqual(reviewUrl.searchParams.get('ride_type'), 'bike')
+      assert.strictEqual((await app.evaluate(() => globalThis.reviewTestOpenedUrls)).length, 0, 'Review opens only on click')
+      await reviewLink.click()
+      assert.strictEqual(await app.evaluate(() => globalThis.reviewTestOpenedUrls[0]), reviewUrl.href)
+    }
+    const verifyLocalStatusModal = async () => {
+      await win.getByRole('button', { name: '离线算路', exact: true }).click()
+      await win.getByText('本地 BRouter 离线算路', { exact: true }).waitFor({ timeout: 5000 })
+      const localStatus = await win.evaluate(() => window.roadplan.getLocalRoutingStatus())
+      const statusText = {
+        ready: localStatus.running ? '本地引擎正在运行' : '本地引擎就绪', missing: '尚无本地瓦片',
+        invalid: '本地 BRouter 资源不完整', unavailable: '内置 Java 运行时不可用'
+      }
+      const localStatusLabel = win.getByTestId('local-road-map-status')
+      await localStatusLabel.filter({ hasText: statusText[localStatus.state] }).waitFor()
+      assert.equal(await localStatusLabel.innerText(), statusText[localStatus.state])
+      await win.getByText(`内置 ${localStatus.segments.bundled.length} 块`, { exact: true }).waitFor()
+      await win.getByText(`已缓存 ${localStatus.segments.cached.length} 块`, { exact: true }).waitFor()
+    }
+    if (process.argv.includes('--routing-contract-only')) {
+      await enableFixtureAmap()
+      reviewBridge = true
+      await clickReviewStops()
+      const reviewCard = win.getByTestId('route-review').first()
+      await reviewCard.waitFor({ timeout: 20000 })
+      await verifyAmapReviewLink(reviewCard)
+      assert(fixtureAmapRequests > 0, 'A configured fixture key must trigger the supplementary AMap lookup')
+      await verifyLocalStatusModal()
+      await assertIsolated()
+      assert.deepEqual(runtimeErrors, [])
+      console.log(`E2E PASS: AMap review card link (${fixtureAmapRequests} local fixture requests) and LOCAL_ROUTING_STATUS panel.`)
+      return
+    }
     const visibilityToggle = win.getByTestId('toggle-route-alternatives')
     const toDraft = win.getByRole('button', { name: '转为历史足迹“待核草线”' })
     assert.equal(await visibilityToggle.count(), 0, 'Ordinary routes do not need an alternatives toggle')
@@ -392,7 +452,7 @@ async function main() {
     const legSelector = (index) => win.getByRole('combobox', { name: '第 ' + (index + 1) + ' 段骑行策略', exact: true })
     const legLabels = win.locator('[data-leg-mode]')
     const allLegLines = () => win.evaluate(async () => (await window.__roadplanMap.getSource('planner-route').getData()).features)
-    const colors = { 'cycle-main': '#F97316', 'cycle-low-climb': '#10B981', 'cycle-shortest': '#2563EB' }
+    const colors = { 'cycle-frontage': '#10B981', 'cycle-main': '#F97316', 'cycle-low-climb': '#10B981', 'cycle-shortest': '#2563EB' }
     const waitForLegModes = async (expected) => {
       const started = Date.now()
       for (;;) {
@@ -413,7 +473,10 @@ async function main() {
     assert.equal(await strategyGroup.locator('button svg').count(), 3)
     assert.equal(new Set(await strategyGroup.locator('button').evaluateAll((els) => els.map((el) => getComputedStyle(el).color))).size, 3)
     assert.equal(await strategy('cycle-main').getAttribute('aria-pressed'), 'true')
-    assert.equal(await win.locator('[data-climb-pref], [data-waypoint-mode]').count(), 0)
+    const climbPreference = win.getByRole('combobox', { name: '骑行坡度偏好' })
+    assert.deepEqual(await climbPreference.locator('option').allTextContents(), ['更偏平缓', '均衡标准', '接受爬坡'])
+    assert.equal(await climbPreference.inputValue(), 'balanced')
+    assert.equal(await win.locator('[data-waypoint-mode]').count(), 0)
     await win.getByText('双击地图设起点，单击添加途经点').waitFor()
     const firstX = box.x + box.width * .32, firstY = box.y + box.height * .6
     const startingZoom = await win.evaluate(() => window.__roadplanMap.getZoom())
@@ -428,6 +491,16 @@ async function main() {
       await win.mouse.click(box.x + box.width * fx, box.y + box.height * fy)
     }
     await waitForMode('cycle-main', 2)
+    await legSelector(0).selectOption('cycle-frontage')
+    await waitForLegModes(['cycle-frontage', 'cycle-main'])
+    for (const preference of ['flat', 'climber', 'balanced']) {
+      await climbPreference.selectOption(preference)
+      await waitForLegModes(['cycle-frontage', 'cycle-main'])
+      assert.equal(await climbPreference.inputValue(), preference)
+    }
+    await legSelector(0).selectOption('cycle-main')
+    await waitForMode('cycle-main', 2)
+    console.log('E2E: per-segment frontage and all three climbing preferences passed')
     const firstTwo = await allLegLines(), beforeNext = graphRequests
     await scope('next').click()
     await strategy('cycle-shortest').click()
@@ -789,8 +862,9 @@ async function main() {
     await win.mouse.dblclick(box.x + box.width * .37, box.y + box.height * .47)
     await win.locator('[data-waypoint-index="0"]').waitFor()
     await win.mouse.click(box.x + box.width * .61, box.y + box.height * .62)
-    await win.getByText('桥隧通行受限', { exact: true }).waitFor({ timeout: 8000 })
+    await win.getByText('桥隧禁止骑行', { exact: true }).waitFor({ timeout: 8000 })
     assert(await toDraft.isDisabled(), 'A failed cycling leg has no footprint to convert')
+    assert(await win.getByRole('button', { name: 'GPX', exact: true }).isDisabled(), 'A prohibited crossing cannot be exported')
     assert.strictEqual(
       await win.locator('[data-sidebar-risk="bridge"]').count(),
       0,
@@ -862,26 +936,12 @@ async function main() {
 
     // The fixture has one ambiguous carriageway and two connected alternative corridors.
     console.log('E2E: stop editing, blocked bridge and elevation passed')
-    await app.evaluate(({ shell }) => {
-      globalThis.reviewTestOpenedUrls = []
-      shell.openExternal = async (url) => { globalThis.reviewTestOpenedUrls.push(url) }
-      process.env.AMAP_WEB_SERVICE_KEY = 'fixture-local-only'
-    })
+    await enableFixtureAmap()
     await win.getByTitle('清空路线').click()
     await strategy('cycle-main').click()
     reviewBridge = true
     routeGate = new Promise((resolve) => { releaseRouteGate = resolve })
-    for (const [index, point] of reviewStops.entries()) {
-      const pixel = await win.evaluate((point) => {
-        const m = window.__roadplanMap
-        m.jumpTo({ center: point, zoom: 18 })
-        const p = m.project(point), rect = m.getCanvas().getBoundingClientRect()
-        return { x: rect.x + p.x, y: rect.y + p.y }
-      }, point)
-      if (index === 0) await win.mouse.dblclick(pixel.x, pixel.y)
-      else await win.mouse.click(pixel.x, pixel.y)
-      await win.locator('[data-waypoint-index="' + index + '"]').waitFor()
-    }
+    await clickReviewStops()
     await win.getByText('算路中…', { exact: true }).first().waitFor()
     assert.equal(await win.getByTestId('plan-ascent').innerText(), '—')
     assert.equal(await win.getByTestId('plan-descent').innerText(), '—')
@@ -1062,16 +1122,7 @@ async function main() {
       'Returning to a detailed zoom should restore the selected badge')
     await checkBadgeFootprints(win)
     assert.equal(await win.locator('[data-waypoint-index]').count(), 2)
-    await reviewCard.locator('summary').click()
-    const reviewLink = reviewCard.getByRole('link', { name: '高德自行车' })
-    const reviewUrl = new URL(await reviewLink.getAttribute('href'))
-    assert.strictEqual(reviewUrl.origin + reviewUrl.pathname, 'https://www.amap.com/ssr/embed/dir')
-    assert.strictEqual(reviewUrl.searchParams.get('type'), 'ride')
-    assert.strictEqual(reviewUrl.searchParams.get('ride_type'), 'bike')
-    assert.strictEqual((await app.evaluate(() => globalThis.reviewTestOpenedUrls)).length, 0, 'Review opens only on click')
-    await reviewLink.click()
-    const openedReview = await app.evaluate(() => globalThis.reviewTestOpenedUrls[0])
-    assert.strictEqual(openedReview, reviewUrl.href)
+    await verifyAmapReviewLink(reviewCard)
     await win.getByTitle('清空路线').click()
     await reviewCard.waitFor({ state: 'detached' })
     assert.equal(await visibilityToggle.count(), 0)
@@ -1180,21 +1231,14 @@ async function main() {
     await win.getByTestId('route-quality-bar').getByText('待算 1 段').waitFor({ state: 'hidden', timeout: 5000 })
     await win.getByTestId('leg-progress-1').waitFor({ state: 'detached', timeout: 5000 })
 
-    // 9. Open Privacy & BRouter modals from the Footprint workspace.
+    // 9. Open Privacy & local routing modals from the Footprint workspace.
     await win.locator('button:has-text("历史足迹台账")').click()
     await win.waitForSelector('text=待核草线队列', { timeout: 5000 })
     await win.locator('button:has-text("隐私裁切区")').click()
     await win.waitForSelector('text=隐私区配置与整段几何裁切', { timeout: 5000 })
     await win.locator('div.fixed button:has(svg.lucide-x)').first().click()
 
-    await win.locator('button:has-text("离线算路")').click()
-    await win.getByText('BRouter 算路服务', { exact: true }).waitFor({ timeout: 5000 })
-    const backupInput = win.getByLabel('备用 BRouter 地址', { exact: true })
-    await backupInput.waitFor()
-    assert(await backupInput.isEditable())
-    const publicStatus = win.getByTestId('brouter-public-status')
-    await publicStatus.waitFor()
-    assert.match(await publicStatus.innerText(), /^公共 BRouter · .+/)
+    await verifyLocalStatusModal()
 
     await assertIsolated()
     assert.strictEqual(runtimeErrors.length, 0, `Runtime errors observed:\n${runtimeErrors.join('\n')}`)
@@ -1211,7 +1255,10 @@ async function main() {
     if (mockBrouterServer) {
       await new Promise((resolve) => mockBrouterServer.close(resolve))
     }
-    fs.rmSync(tmpUserData, { recursive: true, force: true })
+    const actualProfile = fs.realpathSync(tmpUserData)
+    assert.equal(path.dirname(actualProfile), fs.realpathSync(os.tmpdir()))
+    assert.match(path.basename(actualProfile), /^roadplan-e2e-ud-[\w-]+$/)
+    fs.rmSync(actualProfile, { recursive: true, force: true })
   }
 }
 

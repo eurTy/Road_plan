@@ -11,12 +11,13 @@ assign uphillcost = 65
 assign uphillcutoff = 1.5
 assign elevationpenaltybuffer = 5
 assign elevationmaxbuffer = 10
-assign elevationbufferreduce = 0.0
+assign elevationbufferreduce = 0.333
 
 ---context:way
 assign is_multi_lane = lanes=3|4|5|6|7|8
-assign is_fast_road = maxspeed=60|70|80|90|100|110|120
+assign is_fast_road = maxspeed=60|70|80|90|100|110|120|130
 assign is_high_exposure = or is_multi_lane is_fast_road
+assign is_motor_oneway = oneway=yes|true|1|-1
 assign turncost = if junction=roundabout then 10 else 60
 
 assign is_non_road = and highway= not route=ferry
@@ -31,38 +32,47 @@ assign direction_denies_bicycle =
 assign bicycle_allowed =
   or direction_allows_bicycle
   and not direction_denies_bicycle bicycle=yes|designated|permissive
+# Mandatory parallel bikeway. A direction-specific permission can override the general tag.
+assign requires_sidepath = bicycle=use_sidepath
 assign is_private =
   if direction_denies_bicycle then true
   else if bicycle_allowed then false
   else if and route=ferry bicycle=dismount then false
-  else if bicycle=no|private|use_sidepath|dismount|permit then true
+  else if or requires_sidepath bicycle=no|private|dismount|permit then true
   else if vehicle= then access=private|no|permit|customers|delivery|agricultural|military|psv|hov
   else vehicle=private|no|permit|agricultural|military|psv|hov|emergency
 assign is_motorway = or highway=motorway|motorway_link motorroad=yes
 
-assign has_track =
-  or cycleway=track|opposite_track|segregated
+assign has_protected_track =
+  or cycleway=track|opposite_track
   or cycleway:left=track|opposite_track
   or cycleway:right=track|opposite_track
   cycleway:both=track
 
-assign has_lane =
-  or cycleway=lane|opposite_lane|unmarked_lane
-  or cycleway:left=lane|opposite_lane
-  or cycleway:right=lane|opposite_lane
-  cycleway:both=lane
+# Only facilities on this way count. `separate`, `no`, `none` and unknowns provide no evidence.
+assign hascycleway =
+  or has_protected_track
+  or cycleway=lane|opposite_lane|share_busway|shared_lane
+  or cycleway:left=lane|opposite_lane|share_busway|shared_lane
+  or cycleway:right=lane|opposite_lane|share_busway|shared_lane
+  cycleway:both=lane|share_busway|shared_lane
 
-assign is_cycleway =
-  or highway=cycleway
-  or bicycle_road=yes
-  has_track
-
-assign has_bike_access_evidence = or bicycle_allowed or is_cycleway has_lane
-
+assign is_standalone_cycleway = or highway=cycleway bicycle_road=yes
+assign has_bike_access_evidence = or bicycle_allowed or is_standalone_cycleway hascycleway
+assign is_classified_road = highway=trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link
 assign is_motor_trunk =
   and highway=trunk|trunk_link
   and ( not has_bike_access_evidence )
-  ( or is_high_exposure oneway=yes|true|1|-1 )
+  ( or is_high_exposure is_motor_oneway )
+assign is_motor_tunnel =
+  and tunnel=yes
+  and ( not has_bike_access_evidence )
+  ( or is_motor_oneway or is_high_exposure lanes=2 )
+assign is_motor_bridge =
+  and bridge=yes|movable
+  and ( not has_bike_access_evidence )
+  and is_classified_road
+  ( or is_motor_oneway is_high_exposure )
 
 assign has_opposite_cycleway =
   or cycleway=opposite|opposite_lane|opposite_track
@@ -82,22 +92,25 @@ assign badoneway =
 # Local streets can still be linked on foot when walking is allowed.
 assign oneway_extra =
   if not badoneway then 0.0
-  else if or junction=roundabout|circular
+  else if or junction=roundabout|circular or is_motor_tunnel
           or highway=motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link
           or is_high_exposure
           foot=no|private then 10000
   else 3.8
 
-# Apply surface independently. Untagged paved-looking roads get no flat penalty.
+# `concrete:plates` and `concrete:lanes` are aliases of `concrete` in lookup 11.2.
+assign is_paved_surface = surface=paved|asphalt|concrete|paving_stones
 assign is_rough_surface = surface=unpaved|gravel|ground|dirt|grass|cobblestone|sand|pebblestone|earth|sett|mud|clay|rock|stone
+assign is_mild_rough_surface = surface=compacted|fine_gravel
+assign is_unpaved_way = or is_rough_surface or is_mild_rough_surface and highway=track not is_paved_surface
 assign surface_penalty =
-  if or highway=track|road route=ferry then 0
-  else if is_rough_surface then 0.30
-  else if surface=compacted|fine_gravel then 0.10
+  if route=ferry then 0
+  else if is_rough_surface then 0.60
+  else if is_mild_rough_surface then 0.15
   else 0
 
 assign traffic_penalty =
-  if or is_cycleway or has_lane is_motor_trunk then 0
+  if or is_standalone_cycleway is_motor_trunk then 0
   else if highway=trunk|trunk_link|primary|primary_link|secondary|secondary_link then
     ( if is_fast_road then 0.35
       else if is_multi_lane then 0.18
@@ -126,36 +139,39 @@ assign initialcost =
   else if equal initialclassifier classifier_village then 150
   else 0
 
-assign base_cost =
-  if is_non_road then 10000
-  else if is_unbuilt then 10000
-  else if is_private then 10000
-  else if is_motorway then 10000
-  else if route=ferry then 2.2
+assign road_cost =
+  if route=ferry then 2.2
   else if highway=steps then 8.0
-  else if is_cycleway then 1.0
-  else if has_lane then ( if is_fast_road then 1.30 else 1.10 )
+  else if is_standalone_cycleway then 1.0
   else if highway=secondary|secondary_link then 1.05
   else if highway=tertiary|tertiary_link then 1.14
   else if highway=unclassified|residential then 1.32
-  else if is_motor_trunk then 1.55
-  else if highway=primary|primary_link then 1.12
-  else if highway=trunk|trunk_link then 1.22
+  else if is_motor_trunk then 1.85
+  else if highway=primary|primary_link then 1.26
+  else if highway=trunk|trunk_link then 1.34
   else if highway=living_street then 2.0
   else if highway=service then
     ( if service=parking_aisle|driveway|alley then 3.2 else 2.2 )
   else if highway=footway|path|pedestrian then
     ( if bicycle_allowed then 1.10 else 3.6 )
   else if highway=track|road then
-    ( if surface=paved|asphalt|concrete then 1.4 else 2.8 )
+    ( if is_paved_surface then 1.4 else 2.8 )
   else 10000
 
-assign costfactor =
-  if equal base_cost 10000 then 10000
-  else if equal oneway_extra 10000 then 10000
-  else min 9999 ( add base_cost add oneway_extra add surface_penalty traffic_penalty )
+assign cycleway_discount =
+  if and is_classified_road hascycleway then
+    ( if has_protected_track then -0.10 else -0.05 )
+  else 0
+assign structure_penalty =
+  if is_motor_tunnel then 4.0
+  else if is_motor_bridge then 0.70
+  else 0
 
-assign is_unpaved_way = or highway=track is_rough_surface
+assign costfactor =
+  if or is_non_road or is_unbuilt or is_private is_motorway then 10000
+  else if or equal road_cost 10000 equal oneway_extra 10000 then 10000
+  else min 9999 ( add ( max 1 ( add road_cost cycleway_discount ) )
+    add oneway_extra add surface_penalty add traffic_penalty structure_penalty )
 
 assign uphillcostfactor =
   if equal costfactor 10000 then 10000

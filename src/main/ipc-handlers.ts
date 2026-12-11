@@ -4,18 +4,20 @@
  * 桥接渲染进程调用与本地能力，涵盖：
  * - GeoPackage 足迹台账的打开、新建、保存与快照回滚
  * - FIT / GPX / TCX / ZIP 轨迹批量导入与待核草线生成
- * - 本地 Go 算路、防抖预览中止、Overpass 辅路检索与多源地名搜索
+ * - 本地 BRouter 算路、瓦片下载进度、Overpass 辅路检索与多源地名搜索
  * - 路书导出（FIT / GPX / GeoJSON）与隐私裁切脱敏交付包导出
  */
 import crypto from 'crypto'
 import path from 'path'
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
-import { computeGeodesicLengthMeters, navigationExportIssue } from '../shared/geo'
+import { computeGeodesicLengthMeters, navigationExportIssue, navigationExportReviewCrossings } from '../shared/geo'
 import { IPC } from '../shared/ipc'
+import { requiresEmergencyNavigationReview } from '../shared/route-choices'
 import type {
   ClimbPreference,
   Coord,
   FootprintSegment,
+  LocalRoutingStatus,
   NogoPoint,
   ParsedTrack,
   PrivacyZone,
@@ -28,7 +30,7 @@ import { GeoPackageStore } from './db/geopackage'
 import { exportSanitizedFootprints } from './io/footprint-exporter'
 import { exportRouteToFile } from './io/route-exporter'
 import { ingestTracksIntoStore, parseTrackFileEntries } from './io/track-importer'
-import type { LocalRoutingService } from './routing/local-routing-service'
+import type { BRouterService } from './routing/brouter-service'
 import { generateDraftCandidates } from './routing/draft-generator'
 import { searchPlaces } from './routing/geocoder-service'
 import { fetchParallelRoadCandidates } from './routing/overpass-service'
@@ -42,11 +44,19 @@ export function closeCompanionWindows(): void {
   }
 }
 
-export function registerIpcHandlers(store: GeoPackageStore, routing: LocalRoutingService, hiddenFixture = false): void {
+export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterService, hiddenFixture = false): void {
   const getDefaultGpkgPath = () => path.join(app.getPath('userData'), 'workspace', 'footprints.gpkg')
   const cancelRouting = () => {
     routing.cancelPreview()
     routing.cancelRoute()
+  }
+  const routingPrivacyZones = (): PrivacyZone[] | null => {
+    try {
+      return store.listPrivacyZones().filter((zone) => zone.enabled)
+    } catch {
+      // Suppress provider requests until the privacy configuration can be read.
+      return null
+    }
   }
 
   ipcMain.handle(IPC.PROJECT_OPEN_DEFAULT, async () => {
@@ -103,9 +113,10 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: LocalRoutin
   ipcMain.handle(
     IPC.TRACK_GENERATE_DRAFTS,
     async (_ev, track: ParsedTrack, preferMode: 'cycle-frontage' | 'cycle-main') => {
+      const privacyZones = routingPrivacyZones()
       const { createdDrafts, skippedWithdrawnCount } = await generateDraftCandidates(
         store,
-        routing,
+        { route: (points, mode) => routing.route(points, mode, undefined, undefined, privacyZones) },
         track,
         preferMode
       )
@@ -234,9 +245,33 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: LocalRoutin
     return exportSanitizedFootprints(store, res.filePaths[0])
   })
 
-  ipcMain.handle(IPC.EXPORT_ROUTE, async (_ev, plan: RoutePlan, format: 'gpx' | 'fit' | 'geojson') => {
+  ipcMain.handle(IPC.EXPORT_ROUTE, async (event, plan: RoutePlan, format: 'gpx' | 'fit' | 'geojson') => {
     const issue = format === 'geojson' ? undefined : navigationExportIssue(plan.legs)
     if (issue) throw new Error(issue)
+    let navigationReviewed = false
+    const crossings = format === 'geojson' ? [] : navigationExportReviewCrossings(plan.legs)
+    if (format !== 'geojson' && (crossings.length > 0 || requiresEmergencyNavigationReview(plan.legs))) {
+      const crossingList = crossings.map(({ legIndex, risk }) => {
+        const start = risk.coordinates[0]
+        const location = start ? `，入口 ${start[1].toFixed(5)}, ${start[0].toFixed(5)}` : ''
+        return `第 ${legIndex + 1} 段 · ${risk.label}（约 ${Math.round(risk.distanceM)} 米${location}）`
+      }).join('\n')
+      const prompt = {
+        type: 'warning' as const,
+        title: crossings.length ? '核验路线桥隧通行' : '核验在线应急路线',
+        message: crossings.length ? '导出导航前，请逐项确认待核桥隧允许骑行。' : '导出导航前，请核验这条应急路线的骑行通行条件。',
+        detail: [crossingList, '请核对实际路线经过的跨水桥梁、隧道和禁非路段。确认可骑行后再继续本次导出。'].filter(Boolean).join('\n\n'),
+        buttons: ['返回路线复核', '已核验，继续导出'],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true
+      }
+      const parent = BrowserWindow.fromWebContents(event.sender)
+      const { response } = await (parent ? dialog.showMessageBox(parent, prompt) : dialog.showMessageBox(prompt))
+      if (response !== 1) return null
+      // IPC owns this plan snapshot. Review only applies to this export attempt.
+      navigationReviewed = true
+    }
     const extMap = { gpx: 'gpx', fit: 'fit', geojson: 'geojson' }
     const res = await dialog.showSaveDialog({
       title: `导出路书 (${format.toUpperCase()})`,
@@ -244,7 +279,7 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: LocalRoutin
       filters: [{ name: format.toUpperCase(), extensions: [extMap[format]] }]
     })
     if (res.canceled || !res.filePath) return null
-    exportRouteToFile(plan, format, res.filePath)
+    exportRouteToFile(plan, format, res.filePath, { navigationReviewed })
     return { savedPath: res.filePath }
   })
 
@@ -264,19 +299,20 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: LocalRoutin
           throw new Error('算路输入包含非法坐标')
         }
       }
-      let privacyZones: PrivacyZone[] | null = null
-      try {
-        privacyZones = store.listPrivacyZones().filter((z) => z.enabled)
-      } catch {
-        // Only local routing is available until the privacy configuration can be read.
-      }
-      return routing.route(waypoints, mode, requestKeyOrOpts, privacyZones)
+      const privacyZones = routingPrivacyZones()
+      const requestKey = typeof requestKeyOrOpts === 'string' ? requestKeyOrOpts : requestKeyOrOpts?.requestKey
+      return routing.route(waypoints, mode, requestKeyOrOpts, undefined, privacyZones, requestKey ? (stage, tile) => {
+        if (!_ev.sender.isDestroyed()) _ev.sender.send(IPC.ROUTE_PROGRESS, { requestKey, stage, tile })
+      } : undefined)
     }
   )
 
   ipcMain.handle(IPC.ROUTE_CANCEL, (_ev, requestKey?: string) => {
     routing.cancelRoute(typeof requestKey === 'string' ? requestKey : undefined)
   })
+
+  ipcMain.handle(IPC.ROUTE_USE_ONLINE, (_ev, requestKey: unknown) =>
+    typeof requestKey === 'string' && routing.useOnlineRouting(requestKey))
 
   ipcMain.handle(
     IPC.ROUTE_PREVIEW,
@@ -286,7 +322,7 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: LocalRoutin
       options?: { climbPreference?: ClimbPreference; nogos?: NogoPoint[] }
     ) => {
       if (!Array.isArray(legs)) return { aborted: true, coordinatesList: [] }
-      return routing.previewLegs(legs, options)
+      return routing.previewLegs(legs, { ...options, privacyZones: routingPrivacyZones() })
     }
   )
 
@@ -360,23 +396,17 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: LocalRoutin
     }
   )
 
-  ipcMain.handle(IPC.LOCAL_ROUTING_STATUS, () => routing.status())
-  ipcMain.handle(IPC.LOCAL_ROUTING_PREPARE_COVERAGE, (_ev, routes: [number, number][][]) => {
-    if (!Array.isArray(routes) || !routes.length || routes.length > 512 ||
-        routes.some((route) => !Array.isArray(route) || route.length < 2 || route.length > 512 ||
-          route.some((point) => !Array.isArray(point) || point.length !== 2 ||
-            !Number.isFinite(point[0]) || Math.abs(point[0]) > 180 ||
-            !Number.isFinite(point[1]) || Math.abs(point[1]) > 90))) {
-      throw new Error('无法读取路线点位，请检查起终点后重试')
+  ipcMain.handle(IPC.LOCAL_ROUTING_STATUS, async (): Promise<LocalRoutingStatus> => {
+    const status = await routing.getStatus()
+    const bundled = [...new Set(status.bundledSegments)].sort()
+    const cached = [...new Set(status.installedSegments)].filter((segment) => !bundled.includes(segment)).sort()
+    const state = !status.javaAvailable ? 'unavailable' : !status.jarInstalled ? 'invalid' :
+      bundled.length || cached.length ? 'ready' : 'missing'
+    return {
+      state,
+      running: status.localRunning,
+      segments: { bundled, cached },
+      revision: [...bundled, ...cached].join(',')
     }
-    return routing.prepareCoverage(routes)
-  })
-  ipcMain.handle(IPC.LOCAL_ROUTING_IMPORT, async () => {
-    const result = await dialog.showOpenDialog({
-      title: '选择要启用的本地 OSM 路网',
-      filters: [{ name: 'OpenStreetMap 路网', extensions: ['pbf', 'osm'] }],
-      properties: ['openFile', 'multiSelections']
-    })
-    return result.canceled || !result.filePaths.length ? null : routing.importMap(result.filePaths)
   })
 }

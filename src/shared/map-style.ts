@@ -516,14 +516,12 @@ function buildWorkbenchOverlayLayers(): maplibregl.LayerSpecification[] {
       paint: {
         'line-color': [
           'match',
-          ['get', 'kind'],
-          'contraflow',
-          '#ef4444',
-          'steep',
-          '#d946ef',
-          '#f59e0b'
+          ['get', 'access'],
+          'prohibited', '#ef4444',
+          'unverified', '#f97316',
+          ['match', ['get', 'kind'], 'contraflow', '#ef4444', 'steep', '#d946ef', '#f59e0b']
         ],
-        'line-width': 5.5,
+        'line-width': ['match', ['get', 'access'], ['prohibited', 'unverified'], 7, 5.5],
         'line-dasharray': [1.8, 1.4],
         'line-opacity': 0.96
       }

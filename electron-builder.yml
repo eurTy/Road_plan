@@ -10,12 +10,17 @@ files:
 asarUnpack:
   - "node_modules/sql.js/dist/**"
 extraResources:
-  - from: "dist/engine"
+  - from: "dist/brouter-core"
     to: "routing-core"
     filter:
-      - "roadplan-router*"
-      - "road-network.rpg"
-      - "road-network-*.rpg"
+      - "brouter.jar"
+      - "launcher/**"
+      - "profiles2/**"
+      - "segments4/*.rd5"
+      - "jre/**"
+      - "licenses/**"
+      - "THIRD-PARTY-NOTICES.txt"
+      - "asset-manifest.json"
 win:
   target:
     - target: portable

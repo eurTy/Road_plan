@@ -7,11 +7,13 @@ import {
   pointToSegmentMeters
 } from '../../shared/geo'
 import type { Coord, NogoPoint, RouteRiskSegment } from '../../shared/types'
+import { usesReviewedCrossing } from '../../shared/route-alignment'
 import { structureClosures, type StructureClosure } from './structure-restrictions'
 
 export interface StructureAuditRow {
   distM: number
   tags: string
+  nodeTags?: string
   slice: Coord[]
 }
 
@@ -262,6 +264,90 @@ export function auditStructureAccess(rows: readonly (StructureAuditRow | null)[]
     }
     previous = risk
   }
+  return risks
+}
+
+const explicitCycleAccess = /^(yes|designated|permissive|official|public)$/
+const cycleFacility = /^(lane|track|shared_lane|share_busway|shoulder)$/
+const dividedDirection = /^(yes|1|true|-1)$/
+
+function hasCrossingCycleEvidence(tags: Map<string, string>, rawTags: string): boolean {
+  if (taggedAccess(tags) || isTrueContraflowTags(rawTags)) return false
+  const reversed = tags.get('reversedirection') === 'yes'
+  const direction = reversed ? 'backward' : 'forward'
+  if (explicitCycleAccess.test(tags.get('bicycle:' + direction) ?? tags.get('bicycle') ?? '') ||
+      tags.get('highway') === 'cycleway' || tags.get('bicycle_road') === 'yes' || tags.get('cyclestreet') === 'yes') return true
+  const side = reversed ? 'left' : 'right'
+  const directionTag = (value: string | undefined) => value === undefined || value === 'no' ||
+    (reversed ? value === '-1' : dividedDirection.test(value) && value !== '-1')
+  const signedFacility = (side: 'left' | 'right') =>
+    cycleFacility.test(tags.get(`cycleway:${side}`) ?? '') && directionTag(tags.get(`cycleway:${side}:oneway`))
+  if (signedFacility(side)) return true
+  const oppositeSide = reversed ? 'right' : 'left'
+  if (tags.has(`cycleway:${oppositeSide}:oneway`) && signedFacility(oppositeSide)) return true
+  if (tags.has(`cycleway:${side}`)) return false
+  const facility = tags.get('cycleway:both') ?? tags.get('cycleway') ?? ''
+  return cycleFacility.test(facility) || reversed && /^(opposite_lane|opposite_track)$/.test(facility)
+}
+
+interface UnmarkedCrossing {
+  kind: 'bridge' | 'tunnel'
+  coordinates: Coord[]
+  waterEvidence: boolean
+  metresNearRiver: number
+  exposed: boolean
+  viaduct: boolean
+}
+
+/** Small overpasses and ordinary short two-way bridges have no useful water
+ * evidence in RD5. BRouter river class describes proximity, so it is used
+ * together with structural span, never as proof that the bridge crosses water.
+ * Signed restrictions are handled separately and never get this review option. */
+export function auditUnmarkedCrossings(rows: readonly (StructureAuditRow | null)[], reviewed: readonly RouteRiskSegment[] = []): RouteRiskSegment[] {
+  const risks: RouteRiskSegment[] = []
+  let run: UnmarkedCrossing | undefined
+  const flush = () => {
+    if (run) {
+      const { kind, coordinates, waterEvidence, metresNearRiver, exposed, viaduct } = run
+      const distanceM = computeGeodesicLengthMeters(coordinates)
+      const sensitive = waterEvidence || (kind === 'bridge'
+        ? !viaduct && metresNearRiver >= distanceM * 0.5 && distanceM >= (exposed ? 180 : 250)
+        : distanceM >= (exposed ? 80 : 150))
+      if (sensitive && !reviewed.some((risk) => risk.kind === kind && risk.access &&
+          (usesReviewedCrossing(coordinates, risk.coordinates, 4) || usesReviewedCrossing(risk.coordinates, coordinates, 4)))) {
+        const evidence = waterEvidence ? '有跨水设施标记' : kind === 'bridge' ? '长跨且有近水系线索' :
+          exposed ? '机动车道暴露较高' : '隧道较长'
+        risks.push({ kind, access: 'unverified', requiresExportReview: true, distanceM: Math.round(distanceM), coordinates,
+          label: `${kind === 'bridge' ? '桥梁' : '隧道'}未标明骑行通道（${evidence}）` })
+      }
+    }
+    run = undefined
+  }
+  for (const row of rows) {
+    if (!row || row.slice.length < 2) { flush(); continue }
+    const tags = parseTags(row.tags), kind = structureKind(tags)
+    if (!kind || tags.get('route') === 'ferry' || taggedAccess(tags) || hasCrossingCycleEvidence(tags, row.tags) ||
+        kind === 'tunnel' && /^(building_passage|passage|avalanche_protector|covered)$/.test(tags.get('tunnel') ?? '')) {
+      flush()
+      continue
+    }
+    const end = run?.coordinates.at(-1), start = row.slice[0]
+    if (run && (run.kind !== kind || !end || end[0] !== start[0] || end[1] !== start[1])) flush()
+    const waterEvidence = tags.get('bridge') === 'movable' || /^(river|canal|riverbank)$/.test(tags.get('waterway') ?? '')
+    const metresNearRiver = kind === 'bridge' && tags.get('estimated_river_class') === '6'
+      ? computeGeodesicLengthMeters(row.slice) : 0
+    const viaduct = tags.get('bridge') === 'viaduct' || tags.get('bridge:structure') === 'viaduct' || tags.get('man_made') === 'viaduct'
+    const exposed = mainRoad.test(tags.get('highway') ?? '') &&
+      (dividedDirection.test(tags.get('oneway') ?? '') && Number(tags.get('lanes')) >= 2 || Number(tags.get('lanes')) >= 4)
+    if (run) {
+      for (let i = 1; i < row.slice.length; i++) run.coordinates.push(row.slice[i])
+      run.waterEvidence ||= waterEvidence
+      run.metresNearRiver += metresNearRiver
+      run.exposed ||= exposed
+      run.viaduct &&= viaduct
+    } else run = { kind, waterEvidence, metresNearRiver, exposed, viaduct, coordinates: [...row.slice] }
+  }
+  flush()
   return risks
 }
 

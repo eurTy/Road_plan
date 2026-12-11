@@ -2,6 +2,8 @@
 
 Windows 桌面端 **二合一骑行路线规划与个人历史足迹重建工作台**，基于 Electron 35 + React 19 + TypeScript + Tailwind CSS v4 + MapLibre GL 构建。
 
+Windows x64 提供安装包和单文件便携版。 [下载 RoadPlan Studio 1.0.3](https://github.com/eurTy/Road_plan/releases/tag/v1.0.3)
+
 ---
 
 ## 核心功能
@@ -13,13 +15,13 @@ Windows 桌面端 **二合一骑行路线规划与个人历史足迹重建工作
   - 右键可显式插入途经点或添加路点提示。指南针复位为北向上（`N`），俯视按钮重置倾斜角（`U`）。
   - **途经点管理与合并**：支持点位互换排序、插入中间控制点、合并两段及以上连续路线、返程反转及 `Ctrl+Z` / `Ctrl+Y` 多步撤销重做。
 - **多策略骑行算路**
-  - **本地 Go 算路**。导入对应地区的 OpenStreetMap 路网后即可离线规划。途经点、路网和路线在本机处理。
+  - **本地 BRouter 算路**。Windows 版带精简 Java 运行环境和默认核心区算路瓦片，使用已缓存路网时可离线规划。
   - **最近距离**。以可骑道路的实际长度为代价，生成三档共享的距离基准。
   - **大路优先**。对可骑普通干线、一级道路和二级道路应用距离折算。候选的实际绕行上限为基准的 8% 与 8 公里中的较小值。
   - **最小爬坡**。使用同源高程比较少爬与多骑的收益。候选的实际绕行上限为基准的 5% 与 5 公里中的较小值。缺少可比高程时使用最短基准。
   - **轮渡 / 手绘折线**：两岸实际道路接通时，骑行路线可自动选中轮渡并显示携车条件。`水上（手绘）` 和无路网区域的手绘折线可用来记录草稿。
   - **路线备选**：在地图点击浅色路线或编号，比较完整分段里程。`隐藏备选` 可只显示当前路线，侧栏支持独立重算一段。
-  - **高德复核**。配置高德 Web 服务 Key 后，可核对中国大陆通行存疑的桥隧。高德支持绕行时，由本地 Go 路网复算并验证接道。隐私区内的复核点会跳过查询。 [高德普通自行车接口](https://lbs.amap.com/api/webservice/guide/api/newroute)
+  - **高德复核**。配置高德 Web 服务 Key 后，可核对中国大陆通行存疑的桥隧。隐私区内的复核点会跳过查询。 [高德普通自行车接口](https://lbs.amap.com/api/webservice/guide/api/newroute)
 - **码表路点提示 & 海拔坡度剖面图**
   - 支持 `住宿`、`补水`、`补给`、`垭口`、`提示` 5 类彩色分类徽标；支持右键点位/路线新增或二次编辑，留空备注时仅显示纯分类标签，点击列表项可自动飞往对应位置。
   - 底部海拔与坡度剖面图（Chart.js）支持鼠标悬停实时联动地图标记点位置。
@@ -41,18 +43,19 @@ Windows 桌面端 **二合一骑行路线规划与个人历史足迹重建工作
   - **自定义 XYZ 瓦片源**：支持用户填写任意 `{z}/{x}/{y}` 瓦片地址。
 - **名称语言策略**：境内统一中文优先，境外统一显示中文或英文（不回退当地非拉丁小语种）。
 
-### 4. 导入本地路网
+### 4. 按需下载离线路网
 
-- 本地数据覆盖不足时，可在「离线算路」下载本次路线所需的公开区域数据。应用在本机按整段路线选择区域，只向 Geofabrik 请求公开目录和区域文件，下载后用 Go 合并相邻地区并重算原点位。 [全球 OSM 地区数据](https://download.geofabrik.de/) · [OpenStreetMap 数据许可](https://www.openstreetmap.org/copyright)
-- 也可手动选择一个或多个地区的 `.osm.pbf` 或 `.osm`。覆盖不足、250 米内没有可骑接点、接点间不连通会分别提示。跨区规划可一起导入相邻地区，按共享的 OSM 节点连接。
-- 可将 `.hgt` 或 `.hgt.gz` 高程放在路网文件所在目录，或同级的 `elevation` 子目录。导入时采样高程，供坡度和爬坡比较使用。 [公开地形数据](https://registry.opendata.aws/terrain-tiles/)
-- 手动导入会重建手动路网，并与内置及已下载的路网一同参与算路。已下载的区域数据会缓存，可用于以后合并新的跨区路线。在线底图的加载需要网络。
+- Windows 版默认带 `E115_N20.rd5` 和 `E115_N25.rd5` 两块瓦片，覆盖福建常用路线。首次规划超出已缓存覆盖的路段时，应用从 BRouter 公共目录下载所需的 5° × 5° `.rd5`，校验后继续用原点位算路。请求地址只含瓦片名。 [BRouter 公共路网目录](https://brouter.de/brouter/segments4/) · [OpenStreetMap 数据许可](https://www.openstreetmap.org/copyright)
+- 算路侧栏显示下载进度，支持取消和重试。瓦片校验通过后保存在用户数据目录，重启后可继续离线使用。「离线算路」面板显示内置和缓存的瓦片。
+- OpenFreeMap 提供底图显示瓦片。BRouter 的 `.rd5` 储存用于搜索的道路拓扑、方向、骑行属性和高程数据。
+- 缺图下载失败、超时，或规划时选择「改用在线应急」，会将本段途经点提交给 FOSSGIS Valhalla。Valhalla 超时或服务繁忙时切换到 FOSSGIS OSRM 骑行图。路线标出实际服务，恢复下载后可用「重算为本地离线」切回。启用的隐私区内有途经点、隐私配置无法读取或设置了避让点时，途经点留在本机。应急路线使用公共自行车规则，跨水桥隧和国内禁非路段需人工复核。 [FOSSGIS 使用政策](https://routing.openstreetmap.de/about.html#usage-policy)
+- 桥隧明确禁骑时先尝试绕行，未找到可骑绕行的路段会阻止 FIT 和 GPX 导出。地图和侧栏会高亮通行待核实的敏感桥隧，可先导出 GeoJSON 草稿。对这些桥隧和公共应急路线，每次导出 FIT 或 GPX 前都需确认当次的核验提示。
 
 ### 算路架构
 
-Go 将 OSM 道路构建成有向路网，用空间索引吸附途经点，以 A* 搜索路径。搜索沿实际道路边推进，保留经过转向限制所需的状态。单行、通行权限和避让先于策略代价。路面、道路等级和高程在相应的骑行策略中参与比较。实现参考了 Valhalla 的道路吸附和 A* 设计，以及 GraphHopper 的道路属性和骑行代价模型。 [Valhalla 算法](https://github.com/valhalla/valhalla/blob/master/docs/docs/contributing/architecture/thor/path-algorithm.md) · [GraphHopper 代价模型](https://github.com/graphhopper/graphhopper/blob/master/docs/core/custom-models.md)
+桌面端用随包 Java 启动 BRouter，仅通过本机回环地址提交途经点。现有 `.brf` 策略负责骑行代价，BRouter 读取 `.rd5` 搜索道路。拖线预览使用已有瓦片，正式算路可触发下载。 [BRouter](https://github.com/abrensch/brouter)
 
-桌面端通过标准输入输出调用同一个 Go 进程完成规划、拖线预览及足迹草线吸附。正式算路优先于预览，取消请求会结束相应搜索。桌面路网按地区导入，内存用量随导入范围增长。
+「更偏平缓」「均衡标准」「接受爬坡」适用于顺畅主路和辅路优先。顺畅主路仍用纯距离最短路线约束候选绕行，在可比较的同源高程上评估爬坡代价。不同档位可能选中同一条满足条件的路线。
 
 ---
 
@@ -66,10 +69,11 @@ Road_plan/
 │   ├── renderer/           # React 19 + Zustand + MapLibre GL + Chart.js 前端界面
 │   ├── shared/             # 共享类型、坐标纠偏、测地线几何、OpenFreeMap 样式与分级配色
 │   └── tests/              # Vitest 单元测试与高强度压力测试
-├── engine/                 # Go OSM 路网导入、A* 搜索、请求调度和几何匹配
 ├── e2e/                    # Playwright Electron 真实界面端到端测试
 └── docs/                   # 架构设计方案、产品方向分析与功能测试规划
 ```
+
+上一版的 Go 算路源码可在 `v1.0.2` 中查看。 [Go 算路源码](https://github.com/eurTy/Road_plan/tree/v1.0.2/engine)
 
 ---
 
@@ -77,12 +81,12 @@ Road_plan/
 
 ### 环境要求
 - **Node.js** 20+（自带 `npm`）
-- **Go** 1.24+（编译新版时需要，桌面运行使用随包提供的可执行文件）
+- **Windows x64 JDK 17**（构建时通过 `jlink` 生成随包运行环境）
 
 ### 安装依赖与启动开发模式
 ```powershell
 npm ci
-npm run build:engine
+npm run build:brouter
 npm run dev
 ```
 
@@ -95,18 +99,13 @@ npm run typecheck
 npm test
 npx vitest run --config e2e/route-audit.config.ts
 
-# Go 算路核心测试
-Push-Location engine
-go test ./...
-Pop-Location
-
-# 构建 Go 核心和桌面应用
+# 准备 BRouter 资源并构建桌面应用
 npm run build
 
-# 运行 Playwright Electron 真实界面端到端测试（需先 npm run build）
+# 运行 Playwright Electron 本地算路端到端测试（需先 npm run build）
 npm run test:e2e
 
-# 打包 Windows 单文件便携版 / Portable 版（免安装直接双击运行：dist/RoadPlan Studio-1.0.0-Portable.exe）
+# 打包 Windows 单文件便携版（dist/RoadPlan Studio-1.0.3-Portable.exe）
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win:portable
 
@@ -114,7 +113,7 @@ npm run build:win:portable
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win:dir
 
-# 打包 Windows NSIS 安装程序（dist/RoadPlan Studio-Setup-1.0.0.exe）
+# 打包 Windows NSIS 安装程序（dist/RoadPlan Studio-Setup-1.0.3.exe）
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win
 ```
@@ -123,14 +122,20 @@ npm run build:win
 
 ### 真实路网复测
 
-构建后可从地区文件生成需随应用分发的路网，或用同一个路网运行桌面复测。放在 `dist/engine/road-network.rpg` 的路网将随 Windows 包提供。以下复测参数使用已合并福建、广岛和开普敦的验收路网。
+默认复测使用内置瓦片，在独立的临时配置中启动应用，清除构建机的 Java 环境变量并在断网条件下算路。传入 Windows 目录版程序可测打包后的运行环境，`--download` 增测台州瓦片首次下载和重启后的离线复用。
 
 ```powershell
-dist/engine/roadplan-router.exe --import-osm dist/engine/road-network.rpg fujian.osm.pbf hiroshima.osm.pbf capetown.osm.pbf
-npm run test:e2e -- dist/engine/road-network.rpg
+npm run test:e2e -- --exe "dist/win-unpacked/RoadPlan Studio.exe" --download
 ```
 
-桌面测试还在隔离路网中验证导入、预览、覆盖外提示，以及模拟高德绕行结果时的本地复算。发布包可在「离线算路」查看数据来源。 [OpenStreetMap 贡献者](https://www.openstreetmap.org/copyright)
+### 在线应急与进程清理复测
+
+```powershell
+node e2e/brouter-online-emergency.e2e.mjs "dist/win-unpacked/RoadPlan Studio.exe"
+node e2e/brouter-process-lifecycle.e2e.mjs "dist/win-unpacked/RoadPlan Studio.exe"
+```
+
+应急测试默认模拟公网响应。手动加 `--live` 时只发两次实际线路请求，各验证一次 Valhalla 和 OSRM 骑行端点。 [FOSSGIS 使用政策](https://routing.openstreetmap.de/about.html#usage-policy) · [Valhalla 公共节点说明](https://github.com/valhalla/valhalla#demo-server)
 
 ---
 

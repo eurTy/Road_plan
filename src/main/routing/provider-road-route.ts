@@ -1,8 +1,10 @@
 import { lineIntersect, lineString } from '@turf/turf'
+import { version as appVersion } from '../../../package.json'
 import { computeDistanceAlongRouteMeters, computeElevationStats, computeGeodesicLengthMeters, fastHaversineMeters, interpolateRouteCoordinate } from '../../shared/geo'
 import { alignment, usesReviewedCrossing } from '../../shared/route-alignment'
-import type { Coord, RoutePart, RouteResult, RouteReviewOption, RouteRiskSegment } from '../../shared/types'
+import type { ClimbPreference, Coord, CyclingMode, RoutePart, RouteResult, RouteReviewOption, RouteRiskSegment } from '../../shared/types'
 import { clipByDistance, distanceSamples, reviewEndpoints, sharedReviewSection } from './local-route-review'
+import { fetchWithProxy, untilCancelled } from './net-fetch'
 import { auditStructureAccess, carriagewayReviewCrossings, isTrueContraflowTags, parseTags, taggedAccess, type StructureAuditRow } from './structure-access'
 
 type Point = [number, number]
@@ -293,4 +295,161 @@ export async function connectProviderRoad(road: Road, stops: Point[], span: numb
   return { source: 'amap-cycling', coordinates, parts, distanceM: Math.round(length(coordinates)),
     ascentM, descentM, risks: [...(start.risks ?? []), ...(end.risks ?? [])],
     auditIncomplete: true, warning: '高德普通自行车原报 ' + (road.distanceM / 1000).toFixed(2) + ' km，已按路书途经点接驳' }
+}
+
+const valhallaUrl = 'https://valhalla1.openstreetmap.de/route'
+// OSRM profiles are chosen at graph extraction. The /routed-bike prefix selects the bicycle graph.
+const osrmBikeUrl = 'https://routing.openstreetmap.de/routed-bike/route/v1/driving/'
+const publicRoutingHeaders = {
+  'User-Agent': `RoadPlanStudio/${appVersion} (+https://github.com/eurTy/Road_plan)`,
+  'X-Client-Id': 'roadplan-studio',
+  Accept: 'application/json'
+}
+const publicRouteTimeoutMs = 7000
+const requestIntervalMs = 1050
+const snapRadiusM = 250
+let lastPublicRequestMs = -Infinity
+
+async function waitForPublicRouteSlot(signal: AbortSignal): Promise<void> {
+  for (;;) {
+    signal.throwIfAborted()
+    const now = performance.now()
+    const wait = lastPublicRequestMs + requestIntervalMs - now
+    if (wait <= 0) {
+      lastPublicRequestMs = now
+      return
+    }
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', cancel)
+        resolve()
+      }, Math.ceil(wait))
+      const cancel = () => {
+        clearTimeout(timer)
+        reject(signal.reason)
+      }
+      signal.addEventListener('abort', cancel, { once: true })
+    })
+  }
+}
+
+async function requestPublicRoute(url: string, options: RequestInit, signal: AbortSignal): Promise<{ body?: unknown; fallback?: true }> {
+  await waitForPublicRouteSlot(signal)
+  signal.throwIfAborted()
+  const timeout = new AbortController()
+  const timer = setTimeout(() => timeout.abort(new DOMException('Public routing request timed out', 'TimeoutError')), publicRouteTimeoutMs)
+  const deadline = AbortSignal.any([signal, timeout.signal])
+  try {
+    const response = await untilCancelled(fetchWithProxy(url, { ...options, signal: deadline,
+      credentials: 'omit', redirect: 'error' }), deadline)
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined)
+      return { fallback: response.status === 408 || response.status === 429 || response.status >= 500 ? true : undefined }
+    }
+    return { body: await untilCancelled(response.json(), deadline) }
+  } catch (error) {
+    signal.throwIfAborted()
+    return { fallback: timeout.signal.aborted || error instanceof TypeError ? true : undefined }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function validPosition(point: unknown): point is Point {
+  return Array.isArray(point) && point.length >= 2 && Number.isFinite(point[0]) && Number.isFinite(point[1]) &&
+    Math.abs(point[0]) <= 180 && Math.abs(point[1]) <= 90
+}
+
+function decodePolyline6(shape: unknown): Point[] | undefined {
+  if (typeof shape !== 'string') return
+  let index = 0
+  const delta = (): number | undefined => {
+    let value = 0
+    for (let shift = 0; index < shape.length && shift < 35; shift += 5) {
+      const digit = shape.charCodeAt(index++) - 63
+      if (digit < 0 || digit > 63) return
+      value += (digit & 31) * 2 ** shift
+      if (digit < 32) return value % 2 ? -(value + 1) / 2 : value / 2
+    }
+  }
+  const line: Point[] = []
+  let lat = 0, lon = 0
+  while (index < shape.length) {
+    const deltaLat = delta(), deltaLon = delta()
+    if (deltaLat === undefined || deltaLon === undefined) return
+    lat += deltaLat
+    lon += deltaLon
+    const point: Point = [lon / 1e6, lat / 1e6]
+    if (!validPosition(point)) return
+    line.push(point)
+  }
+  if (line.length >= 2) return line
+}
+
+function valhallaLine(body: unknown, points: readonly Point[]): Point[] | undefined {
+  const trip = (body as { trip?: { status?: number; legs?: Array<{ shape?: unknown }> } } | undefined)?.trip
+  if (trip?.status !== 0 || !Array.isArray(trip.legs) || trip.legs.length !== points.length - 1) return
+  const line: Point[] = []
+  for (const [index, leg] of trip.legs.entries()) {
+    const section = decodePolyline6(leg?.shape)
+    if (!section || gap(points[index], section[0]) > snapRadiusM || gap(points[index + 1], section.at(-1)!) > snapRadiusM) return
+    if (line.length && gap(line.at(-1)!, section[0]) > 1.5) return
+    for (const [pointIndex, point] of section.entries()) {
+      if (!index || pointIndex) line.push(point)
+    }
+  }
+  return line
+}
+
+function osrmLine(body: unknown, points: readonly Point[]): Point[] | undefined {
+  const reply = body as { code?: string; waypoints?: Array<{ location?: unknown }>; routes?: Array<{
+    geometry?: { type?: string; coordinates?: unknown }
+  }> } | undefined
+  if (reply?.code !== 'Ok' || !Array.isArray(reply.waypoints) || reply.waypoints.length !== points.length) return
+  if (reply.waypoints.some((waypoint, index) => {
+    const location = waypoint?.location
+    return !validPosition(location) || gap(points[index], location) > snapRadiusM
+  })) return
+  const geometry = reply.routes?.[0]?.geometry
+  if (geometry?.type !== 'LineString' || !Array.isArray(geometry.coordinates) ||
+      geometry.coordinates.length < 2 || !geometry.coordinates.every(validPosition)) return
+  const line = geometry.coordinates.map(xy)
+  if (gap(points[0], line[0]) <= snapRadiusM && gap(points.at(-1)!, line.at(-1)!) <= snapRadiusM) return line
+}
+
+function emergencyGeometry(coordinates: Point[] | undefined, source: 'online-valhalla' | 'online-osrm'): RouteResult | undefined {
+  if (!coordinates?.length) return
+  const distanceM = Math.round(length(coordinates))
+  if (distanceM <= 0) return
+  return { coordinates, distanceM, ascentM: 0, descentM: 0, source, auditIncomplete: true,
+    parts: [{ startIndex: 0, endIndex: coordinates.length - 1, source }] }
+}
+
+/** A committed route may make at most one request to each bicycle service. */
+export async function resolveEmergencyCyclingRoute(points: readonly Point[], mode: CyclingMode,
+  climbPreference: ClimbPreference | undefined, signal: AbortSignal): Promise<RouteResult | undefined> {
+  if (points.length < 2 || !points.every(validPosition)) return
+  const mainRoad = mode === 'cycle-main'
+  const hills = { flat: 0.15, balanced: 0.5, climber: 0.85 }
+  const valhalla = await requestPublicRoute(valhallaUrl, { method: 'POST',
+    headers: { ...publicRoutingHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify({
+      locations: points.map(([lon, lat]) => ({ lon, lat, type: 'break', radius: snapRadiusM })),
+      costing: 'bicycle',
+      costing_options: { bicycle: {
+        bicycle_type: mainRoad ? 'Road' : 'Hybrid',
+        use_roads: mainRoad ? 0.8 : mode === 'cycle-frontage' ? 0.25 : 0.5,
+        use_hills: hills[climbPreference ?? 'balanced'] ?? hills.balanced,
+        avoid_bad_surfaces: mainRoad ? 0.85 : 0.6,
+        use_ferry: 0.15
+      } },
+      shape_format: 'polyline6',
+      directions_type: 'none'
+    }) }, signal)
+  if (!valhalla.fallback) return emergencyGeometry(valhallaLine(valhalla.body, points), 'online-valhalla')
+
+  const parameters = new URLSearchParams({ overview: 'full', geometries: 'geojson', steps: 'false',
+    generate_hints: 'false', radiuses: points.map(() => snapRadiusM).join(';') })
+  const path = points.map(([lon, lat]) => `${lon},${lat}`).join(';')
+  const osrm = await requestPublicRoute(`${osrmBikeUrl}${path}?${parameters}`, { headers: publicRoutingHeaders }, signal)
+  return emergencyGeometry(osrmLine(osrm.body, points), 'online-osrm')
 }

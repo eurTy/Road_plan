@@ -1,7 +1,7 @@
 /**
  * @file src/main/index.ts
  * @description Electron 主进程入口模块。
- * 负责应用程序生命周期管理、单实例锁校验、本地 Go 路网初始化、
+ * 负责应用程序生命周期管理、单实例锁校验、本地 BRouter 初始化、
  * 后台 IPC 处理器注册以及主窗口（BrowserWindow）的创建与外链拦截。
  */
 import path from 'path'
@@ -9,13 +9,14 @@ import os from 'os'
 import { app, BrowserWindow, shell } from 'electron'
 import { GeoPackageStore } from './db/geopackage'
 import { closeCompanionWindows, registerIpcHandlers } from './ipc-handlers'
-import { LocalRoutingService } from './routing/local-routing-service'
-import { NativeRouting } from './routing/native-routing'
+import { BRouterService } from './routing/brouter-service'
+import { NationalRoadTiles } from './routing/national-roads'
 
 let mainWindow: BrowserWindow | null = null
 const store = new GeoPackageStore()
-let nativeRouting: NativeRouting | undefined
-let routing: LocalRoutingService | undefined
+let routing: BRouterService | undefined
+let quitCleanupStarted = false
+let quitCleanupFinished = false
 const fixtureFlag = app.commandLine.hasSwitch('roadplan-hidden-fixture') || process.argv.includes('--roadplan-hidden-fixture')
 const fixtureRequested = fixtureFlag || process.env.ROADPLAN_HIDDEN_FIXTURE === '1'
 const fixtureProfile = path.resolve(app.commandLine.getSwitchValue('user-data-dir') ||
@@ -70,10 +71,10 @@ if (fixtureRequested && !hiddenFixture) {
   })
 
   app.whenReady().then(() => {
-    const workerDir = app.isPackaged ? path.join(process.resourcesPath, 'routing-core') : path.resolve(__dirname, '../../dist/engine')
-    const filename = process.platform === 'win32' ? 'roadplan-router.exe' : 'roadplan-router'
-    nativeRouting = new NativeRouting(path.join(workerDir, filename))
-    routing = new LocalRoutingService(app.getPath('userData'), path.join(workerDir, 'road-network.rpg'), nativeRouting)
+    const runtimeDir = app.isPackaged ? path.join(process.resourcesPath, 'routing-core') : path.resolve(__dirname, '../../dist/brouter-core')
+    const loopbackFixture = hiddenFixture && /^http:\/\/127\.0\.0\.1:\d{1,5}\/brouter$/.test(process.env.ROADPLAN_BROUTER_URL ?? '')
+    routing = new BRouterService(app.getPath('userData'), path.join(runtimeDir, 'profiles2'),
+      loopbackFixture ? undefined : new NationalRoadTiles(), undefined, loopbackFixture ? undefined : runtimeDir)
     if (hiddenFixture) app.on('browser-window-created', (_event, window) => {
       const unexpectedVisibility = () => { console.error('Fixture window became visible or focused'); app.exit(3) }
       window.on('show', unexpectedVisibility)
@@ -81,8 +82,7 @@ if (fixtureRequested && !hiddenFixture) {
     })
     registerIpcHandlers(store, routing, hiddenFixture)
     createWindow()
-    nativeRouting.warm()
-    void routing.status()
+    if (!loopbackFixture) void routing.startLocalServer().catch(() => undefined)
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
@@ -92,11 +92,16 @@ if (fixtureRequested && !hiddenFixture) {
   })
 }
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
+  if (quitCleanupFinished || !routing) return
+  event.preventDefault()
+  if (quitCleanupStarted) return
+  quitCleanupStarted = true
   closeCompanionWindows()
-  routing?.cancelPreview()
-  routing?.cancelRoute()
-  nativeRouting?.close()
+  void routing.close().catch(() => undefined).finally(() => {
+    quitCleanupFinished = true
+    app.quit()
+  })
 })
 
 app.on('window-all-closed', () => {

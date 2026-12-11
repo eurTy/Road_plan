@@ -16,7 +16,9 @@ import type {
   RoadCandidate,
   RouteComputeOptions,
   RoutePlan,
+  RouteProgressStage,
   RouteResult,
+  RoutingTileProgress,
   RoutingMode,
   SearchPlaceOptions,
   SearchPlaceResult,
@@ -49,16 +51,16 @@ export const IPC = {
   EXPORT_ROUTE: 'export:route',
 
   ROUTE_COMPUTE: 'route:compute',
+  ROUTE_PROGRESS: 'route:progress',
   ROUTE_CANCEL: 'route:cancel',
+  ROUTE_USE_ONLINE: 'route:use-online',
   ROUTE_PREVIEW: 'route:preview',
   ROUTE_CANCEL_PREVIEW: 'route:cancel-preview',
   ROUTE_ROAD_CANDIDATES: 'route:road-candidates',
   PLACE_SEARCH: 'place:search',
   STRAVA_OPEN_HEATMAP: 'strava:open-heatmap',
 
-  LOCAL_ROUTING_STATUS: 'routing:local-status',
-  LOCAL_ROUTING_IMPORT: 'routing:import-osm',
-  LOCAL_ROUTING_PREPARE_COVERAGE: 'routing:prepare-local-coverage'
+  LOCAL_ROUTING_STATUS: 'routing:local-status'
 } as const
 
 export interface RoadPlanAPI {
@@ -103,7 +105,9 @@ export interface RoadPlanAPI {
     mode: RoutingMode,
     requestKeyOrOpts?: string | RouteComputeOptions
   ) => Promise<RouteResult>
+  onRouteProgress: (requestKey: string, listener: (stage: RouteProgressStage, tile?: RoutingTileProgress) => void) => () => void
   cancelRoute: (requestKey?: string) => Promise<void>
+  useOnlineRouting: (requestKey: string) => Promise<boolean>
   previewRoute: (
     legs: { waypoints: [number, number][]; mode: RoutingMode }[],
     options?: { climbPreference?: ClimbPreference; nogos?: NogoPoint[] }
@@ -117,6 +121,4 @@ export interface RoadPlanAPI {
   openStravaHeatmapWindow: (view: { lon: number; lat: number; zoom: number }) => Promise<void>
 
   getLocalRoutingStatus: () => Promise<LocalRoutingStatus>
-  importLocalRoadMap: () => Promise<LocalRoutingStatus | null>
-  prepareLocalRoutingCoverage: (routes: [number, number][][]) => Promise<LocalRoutingStatus>
 }

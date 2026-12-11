@@ -11,22 +11,29 @@ import gcoord from 'gcoord'
 // A disposable profile and an independent Java port keep a running roadbook intact.
 const [exe, sourceProfile, output, onlyCase, capture, previousRoutes, replayFile] = process.argv.slice(2)
 assert(exe && sourceProfile && output, 'Expected the executable, installed user-data directory and output directory')
+const electronDevelopment = /^electron(?:\.exe)?$/i.test(path.basename(exe))
+const bundledRoutingDir = electronDevelopment ? path.resolve('dist/brouter-core') :
+  path.join(path.dirname(path.resolve(exe)), 'resources', 'routing-core')
+const bundledRouter = fs.existsSync(path.join(bundledRoutingDir, 'brouter.jar'))
 const ferryTest = capture === '--ferry-crossings'
 const rapidTest = capture === '--rapid-routing'
 const randomTest = capture === '--random-domestic' || rapidTest
+const statusOnly = capture === '--routing-status-only'
 const responsivenessTest = process.env.ROADPLAN_QA_RESPONSIVENESS === '1'
 const verifyAmapMap = process.env.ROADPLAN_QA_VERIFY_AMAP_MAP
 const routeDiagnostics = process.env.ROADPLAN_QA_ROUTE_DIAGNOSTICS === '1'
 const onlineTest = process.env.ROADPLAN_QA_ONLINE_ONLY === '1'
-const localGraphOnly = !onlineTest && process.env.ROADPLAN_QA_LOCAL_GRAPH_ONLY === '1'
+const localGraphOnly = !onlineTest && (statusOnly || process.env.ROADPLAN_QA_LOCAL_GRAPH_ONLY === '1')
 const onlineWithAmap = onlineTest && process.env.ROADPLAN_QA_EXISTING_AMAP_KEY === '1'
 const measureNative = process.env.ROADPLAN_ENGINE === 'go'
 const nativeVerification = onlineTest && measureNative
+assert(!bundledRouter || !onlineTest && !measureNative,
+  'Use brouter-online-emergency.e2e.mjs for the bundled online fallback; Go worker measurements require the archived build')
 assert(!onlineTest || randomTest, 'Run a clean online-only profile with a route manifest')
 const randomManifest = randomTest ? JSON.parse(fs.readFileSync(previousRoutes, 'utf8')) : undefined
 assert(!capture || (['--waypoint-bends', '--badge-layout'].includes(capture) && onlyCase === 'shantou') ||
   (['--register-map', '--street-paths'].includes(capture) && onlyCase === 'beijing') ||
-  randomTest || (ferryTest && ['ferries', 'shantou', 'shantou-reverse', 'shantou-nearby', 'shantou-nearby-reverse',
+  statusOnly || randomTest || (ferryTest && ['ferries', 'shantou', 'shantou-reverse', 'shantou-nearby', 'shantou-nearby-reverse',
     'shantou-bridge','shantou-bridge-reverse','shanghai', 'shanghai-reverse', 'shanghai-dongjin'].includes(onlyCase)), 'Unknown map capture')
 if (ferryTest) assert(previousRoutes && fs.existsSync(previousRoutes), 'Provide the independently downloaded OSM facilities')
 if (capture === '--badge-layout') assert(previousRoutes && fs.existsSync(previousRoutes), 'Provide the previous real Shantou routes for comparison')
@@ -67,7 +74,6 @@ const cases = randomTest ? randomManifest.cases : [
 ].filter((c) => onlyCase === 'ferries' ? ['shantou','shanghai','shanghai-dongjin'].includes(c.name) : onlyCase ? c.name === onlyCase : c.name !== 'beijing')
 assert(cases.length)
 fs.mkdirSync(output, { recursive: true })
-const electronDevelopment = /^electron(?:\.exe)?$/i.test(path.basename(exe))
 const hiddenFerryDev = (ferryTest || randomTest) && electronDevelopment && !process.env.ROADPLAN_QA_PRIVATE_DESKTOP
 const tempPrefix = hiddenFerryDev ? 'roadplan-e2e-ud-ferry-ui-' : 'roadplan-real-review-'
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), tempPrefix))
@@ -76,6 +82,13 @@ const metres = (line) => Math.round(length(line, { units: 'meters' }))
 const gap = (a, b) => distance(a, b, { units: 'meters' })
 const xy = (p) => p.slice(0, 2)
 let usesCyclingStrategies = false
+
+async function legacyRoutingStatus(win) {
+  return win.evaluate(() => {
+    if (!window.roadplan.getBRouterStatus) throw new Error('The archived routing status API is only available in legacy builds')
+    return window.roadplan.getBRouterStatus()
+  })
+}
 
 async function captureMap(app, win, file) {
   const target = path.join(output, file)
@@ -190,9 +203,11 @@ function prepareProfile() {
     fs.mkdirSync(path.dirname(destination), { recursive: true })
     fs.copyFileSync(path.join(sourceProfile, relative), destination)
   }
-  if (!onlineTest) {
-    copy('brouter/brouter.jar')
-    copy('brouter/profiles2/lookups.dat')
+  if (!onlineTest && !(statusOnly && bundledRouter)) {
+    if (!bundledRouter) {
+      copy('brouter/brouter.jar')
+      copy('brouter/profiles2/lookups.dat')
+    }
     const segments = path.join(temp, 'brouter', 'segments4')
     fs.mkdirSync(segments, { recursive: true })
     const tiles = randomTest ? randomManifest.tiles : ferryTest ? ['E115_N20.rd5', 'E120_N30.rd5'] : onlyCase === 'beijing' ? ['E115_N35.rd5'] : ['E115_N20.rd5', 'E115_N25.rd5']
@@ -201,6 +216,8 @@ function prepareProfile() {
       const installed = path.join(sourceProfile, 'brouter', 'segments4', tile)
       const cacheFolder = process.env.ROADPLAN_QA_RD5_DIR || path.join(os.tmpdir(), 'roadplan-real-rd5')
       const cached = path.join(cacheFolder, tile)
+      if (bundledRouter && !fs.existsSync(installed) && !fs.existsSync(cached) &&
+        fs.existsSync(path.join(bundledRoutingDir, 'segments4', tile))) continue
       fs.copyFileSync(fs.existsSync(installed) ? installed : cached, path.join(segments, tile))
     }
   }
@@ -208,7 +225,7 @@ function prepareProfile() {
     // Chromium reads its own settings in the private throwaway profile. The credential
     // stays off command lines and out of the runner, measurements and screenshots.
     const local = 'Local Storage/leveldb'
-    for (const name of fs.readdirSync(path.join(sourceProfile, local))) {
+    for (const name of fs.readdirSync(path.join(sourceProfile, local), { throwIfNoEntry: false }) ?? []) {
       if (/^(CURRENT|MANIFEST-\d+|\d+\.(?:log|ldb))$/.test(name)) copy(path.join(local, name))
     }
   }
@@ -558,7 +575,7 @@ async function testRandomRoutes(app, win, test) {
   await app.evaluate(() => { globalThis.sampledRoadResponses = []; globalThis.sampledPoints = []; globalThis.routeReviewMeasures = [];
     globalThis.amapStepResponses = [];
     globalThis.roadResponses = []; globalThis.graphRequests = 0 })
-  const baseline = measureNative ? (await win.evaluate(() => window.roadplan.getBRouterStatus())).workerStats : undefined
+  const baseline = measureNative ? (await legacyRoutingStatus(win)).workerStats : undefined
   const overviewClicks = rapidTest && !test.preciseClicks
   if (overviewClicks) await placeMap(win, points)
   if (responsivenessTest) await win.evaluate(() => {
@@ -630,7 +647,7 @@ async function testRandomRoutes(app, win, test) {
   }, points.length - 1, { timeout: 180000 })
   const { calls, apiQueries, graphRequests } = await app.evaluate(() => ({ calls: globalThis.sampledRoadResponses,
     apiQueries: globalThis.routeReviewMeasures, graphRequests: globalThis.graphRequests }))
-  const stats = measureNative ? (await win.evaluate(() => window.roadplan.getBRouterStatus())).workerStats : undefined
+  const stats = measureNative ? (await legacyRoutingStatus(win)).workerStats : undefined
   const workerDelta = stats && Object.fromEntries(Object.entries(stats).map(([key, value]) =>
     [key, key === 'peakGraph' ? value : value - (baseline?.[key] ?? 0)]))
   const expectedFallback = test.expectedSource === 'amap-cycling'
@@ -751,7 +768,7 @@ async function testRandomRoutes(app, win, test) {
       for (const requested of test.switchModes) {
         const before = await app.evaluate(() => ({ count: globalThis.sampledRoadResponses.length,
           graph: globalThis.graphRequests, amap: globalThis.routeReviewMeasures.length }))
-        const priorStats = measureNative && (await win.evaluate(() => window.roadplan.getBRouterStatus())).workerStats
+        const priorStats = measureNative && (await legacyRoutingStatus(win)).workerStats
         const legSelect = win.locator('select[data-leg-mode]').first()
         if (await legSelect.count()) await legSelect.selectOption(requested)
         else await selectStrategy(win, requested)
@@ -768,7 +785,7 @@ async function testRandomRoutes(app, win, test) {
           return Boolean(current)
         }, 70000, 'No completed IPC result following a strategy change')
         await win.waitForFunction(() => document.querySelector('[data-testid="retry-leg-0"]')?.getAttribute('aria-busy') !== 'true')
-        const stats = measureNative && (await win.evaluate(() => window.roadplan.getBRouterStatus())).workerStats
+        const stats = measureNative && (await legacyRoutingStatus(win)).workerStats
         const map = await win.evaluate(() => window.__roadplanMap.getSource('planner-route').getData())
         const rendered = map.features.filter((f) => f.properties.legIndex === 0 && !f.properties.isDirectFallback && !f.properties.isPending)
         const applied = await win.locator('[data-leg-mode]').first().getAttribute('data-leg-mode')
@@ -796,7 +813,7 @@ async function testRandomRoutes(app, win, test) {
     if (test.switchAllTo) {
       const requested = test.switchAllTo
       const before = await app.evaluate(() => globalThis.sampledRoadResponses.length)
-      const baseline = measureNative && (await win.evaluate(() => window.roadplan.getBRouterStatus())).workerStats
+      const baseline = measureNative && (await legacyRoutingStatus(win)).workerStats
       await win.locator('[data-strategy-scope="all"]').click()
       const start = performance.now()
       await selectStrategy(win, requested)
@@ -832,7 +849,7 @@ async function testRandomRoutes(app, win, test) {
           limitExceededM, from: leg.from, to: leg.to, mapM: Math.round(lines.reduce((sum, f) => sum + metres(f.geometry), 0)),
           drawnFeatures: lines.length, reply: r })
       }
-      const stats = measureNative && (await win.evaluate(() => window.roadplan.getBRouterStatus())).workerStats
+      const stats = measureNative && (await legacyRoutingStatus(win)).workerStats
       const report = { requested, elapsedMs, rows, replies, shown: await win.getByTestId('plan-distance').innerText(),
         amapRequests: (stats?.amapRequests ?? 0) - (baseline?.amapRequests ?? 0) }
       save(name + '-global-strategy.json', report)
@@ -1339,8 +1356,9 @@ async function testCase(app, win, test) {
 let app
 try {
   prepareProfile()
-  const port = onlineTest ? undefined : await freePort()
+  const port = onlineTest || bundledRouter ? undefined : await freePort()
   const onlineEnv = { ...process.env }
+  if (localGraphOnly) onlineEnv.AMAP_WEB_SERVICE_KEY = ''
   if (onlineTest) {
     if (!onlineWithAmap) onlineEnv.AMAP_WEB_SERVICE_KEY = ''
     onlineEnv.ROADPLAN_BROUTER_URL = ''
@@ -1352,7 +1370,8 @@ try {
   const entry = electronDevelopment ? [path.resolve('out/main/index.js'), ...(hiddenFerryDev ? ['--roadplan-hidden-fixture'] : [])] : []
   app = await electron.launch({
     executablePath: exe,
-    args: [...entry, ...(onlineTest ? [] : [localGraphOnly ? '--offline-routing' : '--local-routing']), '--user-data-dir=' + temp],
+    args: [...entry, ...(onlineTest ? [] : [localGraphOnly ? '--offline-routing' : '--local-routing']), '--user-data-dir=' + temp,
+      ...(statusOnly ? ['--proxy-server=http://127.0.0.1:1'] : [])],
     env: { ...onlineEnv, ...(hiddenFerryDev ? { ROADPLAN_HIDDEN_FIXTURE: '1' } : {}),
       ROADPLAN_ALLOW_MULTI_INSTANCE: '1', ...(port ? { ROADPLAN_LOCAL_PORT: String(port) } : {}) }
   })
@@ -1363,22 +1382,33 @@ try {
     return { width, height }
   }) : { width: 1640, height: 1040 }
   await win.setViewportSize(viewport)
-  await win.locator('.maplibregl-canvas').waitFor()
-  await win.waitForFunction(() => Boolean(window.__roadplanMap?.getSource('planner-route')))
+  if (!statusOnly) {
+    await win.locator('.maplibregl-canvas').waitFor()
+    await win.waitForFunction(() => Boolean(window.__roadplanMap?.getSource('planner-route')))
+  }
   if (onlineTest) {
-    const status = await win.evaluate(() => window.roadplan.getBRouterStatus())
+    const status = await legacyRoutingStatus(win)
     if (nativeVerification) assert.equal(status.routingBackend, 'go', 'Go is required for this replay')
     if (process.platform === 'win32') assert.equal(status.javaAvailable, false, 'First-run fixture cannot find Java')
     assert(!status.jarInstalled && !status.localRunning && status.installedSegments.length === 0,
       'First-run profile has no local engine or graph')
     save('initial-routing-status.json', status)
+  } else if (await win.evaluate(() => typeof window.roadplan.getLocalRoutingStatus === 'function')) {
+    await waitForData(async () => {
+      const status = await win.evaluate(() => window.roadplan.getLocalRoutingStatus())
+      return status.state === 'ready' && status.running
+    }, 18000, 'Bundled local BRouter and tiles must be ready')
   } else {
-    await waitForData(() => win.evaluate(async (port) => {
-      const s = await window.roadplan.getBRouterStatus()
-      return s.localRunning && new URL(s.localUrl).port === String(port)
-    }, port), 18000, 'Independent Java engine must be listening')
+    await waitForData(async () => {
+      const status = await legacyRoutingStatus(win)
+      return status.localRunning && new URL(status.localUrl).port === String(port)
+    }, 18000, 'Archived Java engine must be listening on the independent test port')
   }
-  await app.evaluate(({ net, ipcMain }, modes) => {
+  if (statusOnly) {
+    const status = await win.evaluate(() => window.roadplan.getLocalRoutingStatus())
+    save('local-routing-status.json', status)
+    console.log(JSON.stringify(status))
+  } else await app.evaluate(({ net, ipcMain }, modes) => {
     const fetch = net.fetch.bind(net)
     globalThis.routeReviewMeasures = []
     globalThis.roadResponses = []
@@ -1395,32 +1425,57 @@ try {
         alternatives: r.review?.alternatives?.map((c) => ({ id: c.id, metres: c.path.distanceM, vertices: c.path.coordinates.length })) })
       return r
     })
+    const recordGraph = (url, data) => {
+      const feature = data.features?.[0]
+      if (!feature) return
+      const rows = feature.properties.messages ?? []
+      const names = rows[0] ?? []
+      const wayTags = names.indexOf('WayTags'), nodeTags = names.indexOf('NodeTags')
+      const controlRows = modes.routeDiagnostics ? rows.slice(1).flatMap((row, i) => {
+        const tags = String(row[wayTags] ?? ''), node = String(row[nodeTags] ?? '')
+        if (!/(?:^|\s)(?:(?:bridge|tunnel|motorroad|access|bicycle|vehicle|cycleway)(?::[\w:]+)?=|highway=motorway)/.test(tags + ' ' + node)) return []
+        return [{ row: i + 1, end: [+row[0] / 1e6, +row[1] / 1e6], metres: +row[3], tags, node }]
+      }) : undefined
+      globalThis.roadResponses.push({ submitted: url.searchParams.get('lonlats'), profile: url.searchParams.get('profile'),
+        alternative: url.searchParams.get('alternativeidx'), nogos: url.searchParams.get('nogos'), m: feature.properties['track-length'],
+        controlRows, ferryEdges: rows.filter((row) => typeof row[9] === 'string' && /(?:^| )route=ferry(?: |$)/.test(row[9]))
+          .map((row) => ({to:[+row[0]/1e6, +row[1]/1e6], metres:+row[3], tags:row[9]})),
+        coords: feature.geometry.coordinates.map((p) => p.slice(0, 2)) })
+    }
+    const isLoopbackGraph = (url) => url?.hostname === '127.0.0.1' && url.pathname === '/brouter'
+    const countGraph = () => { globalThis.graphRequests = (globalThis.graphRequests ?? 0) + 1 }
+    if (modes.bundledRouter) {
+      // The current worker uses Node HTTP directly. The net.fetch hook below
+      // only sees graph responses from the archived local or public engine.
+      const http = process.getBuiltinModule('node:http')
+      const get = http.get.bind(http)
+      http.get = (...args) => {
+        const url = URL.canParse(args[0]) ? new URL(args[0]) : undefined
+        const receive = args.at(-1)
+        if (!isLoopbackGraph(url) || typeof receive !== 'function') return get(...args)
+        countGraph()
+        args[args.length - 1] = (response) => {
+          if (response.statusCode === 200) {
+            const data = []
+            response.on('data', (chunk) => data.push(chunk))
+            response.once('end', () => {
+              try { recordGraph(url, JSON.parse(Buffer.concat(data).toString('utf8'))) } catch { /* The caller reports invalid graph responses. */ }
+            })
+          }
+          receive(response)
+        }
+        return get(...args)
+      }
+    }
     net.fetch = async (input, options) => {
       const url = new URL(String(input))
       if (modes.onlineTest && url.hostname === 'brouter.de' && url.pathname.startsWith('/brouter/profile/')) {
         throw Error('Online routing must not require profile uploads')
       }
-      if ((url.hostname === '127.0.0.1' || (modes.onlineTest && url.hostname === 'brouter.de')) && url.pathname === '/brouter') {
-        globalThis.graphRequests = (globalThis.graphRequests ?? 0) + 1
+      if (isLoopbackGraph(url) || modes.onlineTest && url.hostname === 'brouter.de' && url.pathname === '/brouter') {
+        countGraph()
         const response = await fetch(input, options)
-        if (response.ok) {
-          const feature = (await response.clone().json()).features?.[0]
-          if (feature) {
-            const rows = feature.properties.messages ?? []
-            const names = rows[0] ?? []
-            const wayTags = names.indexOf('WayTags'), nodeTags = names.indexOf('NodeTags')
-            const controlRows = modes.routeDiagnostics ? rows.slice(1).flatMap((row, i) => {
-              const tags = String(row[wayTags] ?? ''), node = String(row[nodeTags] ?? '')
-              if (!/(?:^|\s)(?:(?:bridge|tunnel|motorroad|access|bicycle|vehicle|cycleway)(?::[\w:]+)?=|highway=motorway)/.test(tags + ' ' + node)) return []
-              return [{ row: i + 1, end: [+row[0] / 1e6, +row[1] / 1e6], metres: +row[3], tags, node }]
-            }) : undefined
-            globalThis.roadResponses.push({ submitted: url.searchParams.get('lonlats'), profile: url.searchParams.get('profile'),
-            alternative: url.searchParams.get('alternativeidx'), nogos: url.searchParams.get('nogos'), m: feature.properties['track-length'],
-            controlRows, ferryEdges: rows.filter((row) => typeof row[9] === 'string' && /(?:^| )route=ferry(?: |$)/.test(row[9]))
-              .map((row) => ({to:[+row[0]/1e6, +row[1]/1e6], metres:+row[3], tags:row[9]})),
-            coords: feature.geometry.coordinates.map((p) => p.slice(0, 2)) })
-          }
-        }
+        if (response.ok) recordGraph(url, await response.clone().json())
         return response
       }
       if (url.hostname !== 'restapi.amap.com' || url.pathname !== '/v5/direction/bicycling') return fetch(input, options)
@@ -1442,18 +1497,20 @@ try {
       }
       return response
     }
-  }, {ferryTest, randomTest, onlineTest, routeDiagnostics: routeDiagnostics && randomTest})
-  await win.locator('[data-cycling-strategy="cycle-main"], select#planner-routing-mode').first().waitFor()
-  usesCyclingStrategies = await win.locator('[data-cycling-strategy="cycle-main"]').count() === 1
-  await selectStrategy(win, 'cycle-main')
-  await win.locator('select').filter({ has: win.locator('option[value="cyclosm"]') }).first().selectOption(onlyCase === 'beijing' ? 'osm' : 'cyclosm')
-  const runs = cases.flatMap((test) => usesCyclingStrategies && test.mode === 'cycle-frontage'
-    ? ['cycle-low-climb', 'cycle-shortest'].map((mode) => ({
-        ...test, mode, sourceCase: test.name, name: test.name + '-' + mode.slice('cycle-'.length)
-      })) : [test])
-    .filter((test) => !randomTest || !onlyCase || [test.name, test.region, test.sourceCase].includes(onlyCase))
-  assert(runs.length, 'No matching route in the selected manifest')
-  for (const test of runs) await testCase(app, win, test)
+  }, {ferryTest, randomTest, onlineTest, bundledRouter, routeDiagnostics: routeDiagnostics && randomTest})
+  if (!statusOnly) {
+    await win.locator('[data-cycling-strategy="cycle-main"], select#planner-routing-mode').first().waitFor()
+    usesCyclingStrategies = await win.locator('[data-cycling-strategy="cycle-main"]').count() === 1
+    await selectStrategy(win, 'cycle-main')
+    await win.locator('select').filter({ has: win.locator('option[value="cyclosm"]') }).first().selectOption(onlyCase === 'beijing' ? 'osm' : 'cyclosm')
+    const runs = cases.flatMap((test) => usesCyclingStrategies && test.mode === 'cycle-frontage'
+      ? ['cycle-low-climb', 'cycle-shortest'].map((mode) => ({
+          ...test, mode, sourceCase: test.name, name: test.name + '-' + mode.slice('cycle-'.length)
+        })) : [test])
+      .filter((test) => !randomTest || !onlyCase || [test.name, test.region, test.sourceCase].includes(onlyCase))
+    assert(runs.length, 'No matching route in the selected manifest')
+    for (const test of runs) await testCase(app, win, test)
+  }
 } finally {
   try {
     if (app) await app.close()

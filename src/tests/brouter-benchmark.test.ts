@@ -7,7 +7,7 @@ import type { Coord, FootprintSegment } from '../shared/types'
 
 /**
  * Minimal deterministic evaluator for BRouter .brf way-context expressions
- * supporting `assign`, `if/then/else`, `and/or/not`, `equal`, `min`, `add`, `multiply`,
+ * supporting `assign`, `if/then/else`, `and/or/not`, `equal`, `min`, `max`, `add`, `multiply`,
  * and `key=val1|val2` tag matching against synthetic OSM tag maps.
  */
 function evaluateBrfWayVars(
@@ -26,19 +26,23 @@ function evaluateBrfWayVars(
   const vars: Record<string, number> = {}
 
   let pos = 0
+  const expectToken = (expected: string) => {
+    const actual = tokens[pos++]
+    if (actual !== expected) throw new Error(`Expected ${expected} in .brf expression, found ${actual ?? 'EOF'}`)
+  }
   const parseExpr = (): number => {
     const tok = tokens[pos++]
     if (tok === undefined) throw new Error('Unexpected EOF in .brf expression')
     if (tok === '(') {
       const val = parseExpr()
-      if (tokens[pos] === ')') pos++
+      expectToken(')')
       return val
     }
     if (tok === 'if') {
       const cond = parseExpr()
-      if (tokens[pos] === 'then') pos++
+      expectToken('then')
       const tVal = parseExpr()
-      if (tokens[pos] === 'else') pos++
+      expectToken('else')
       const fVal = parseExpr()
       return cond !== 0 ? tVal : fVal
     }
@@ -61,6 +65,9 @@ function evaluateBrfWayVars(
     if (tok === 'min') {
       return Math.min(parseExpr(), parseExpr())
     }
+    if (tok === 'max') {
+      return Math.max(parseExpr(), parseExpr())
+    }
     if (tok === 'add') {
       return parseExpr() + parseExpr()
     }
@@ -81,18 +88,15 @@ function evaluateBrfWayVars(
       }
       return valList.split('|').includes(actual) ? 1 : 0
     }
-    return 0
+    throw new Error(`Unsupported .brf expression token ${tok}`)
   }
 
   while (pos < tokens.length) {
-    if (tokens[pos] === 'assign') {
-      pos++
-      const name = tokens[pos++]
-      if (tokens[pos] === '=') pos++
-      vars[name] = parseExpr()
-    } else {
-      pos++
-    }
+    expectToken('assign')
+    const name = tokens[pos++]
+    if (!name) throw new Error('Missing .brf assignment name')
+    expectToken('=')
+    vars[name] = parseExpr()
   }
   return vars
 }
@@ -125,8 +129,8 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
 
     expect(bridgeVars.initialcost).toBe(0)
     expect(bridgeVars.costfactor).toBeGreaterThan(haidiVars.costfactor)
-    expect(bridgeVars.costfactor).toBe(evaluateBrfWayVars(frontageBrf, { ...xiamenBridgeTags, bridge: 'no' }).costfactor)
-    expect(cycleVars.is_cycleway).toBe(1)
+    expect(bridgeVars.costfactor).toBeCloseTo(evaluateBrfWayVars(frontageBrf, { ...xiamenBridgeTags, bridge: 'no' }).costfactor + 0.70)
+    expect(cycleVars.is_standalone_cycleway).toBe(1)
     expect(cycleVars.costfactor).toBe(1)
 
     // A saved ride does not establish current permission on a motor bridge.
@@ -300,14 +304,18 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
   it('distinguishes legal access, pedestrian facilities, protected tracks, painted lanes, and rough surfaces', () => {
     const evalWay = (tags: Record<string, string>) => evaluateBrfWayVars(frontageBrf, tags)
     const viaduct = { highway: 'trunk', bridge: 'yes', maxspeed: '80' }
-    expect(evalWay({ ...viaduct, foot: 'yes', sidewalk: 'both' }).costfactor).toBe(evalWay({ ...viaduct, bridge: 'no' }).costfactor)
-    expect(evalWay({ ...viaduct, 'cycleway:right': 'track' }).costfactor).toBe(1)
-    expect(evalWay({ ...viaduct, 'cycleway:right': 'lane' }).costfactor).toBeGreaterThan(1)
+    const viaductRoadCost = evalWay({ ...viaduct, bridge: 'no' }).costfactor
+    const viaductBikeCost = evalWay({ ...viaduct, bicycle: 'yes' }).costfactor
+    expect(evalWay({ ...viaduct, foot: 'yes', sidewalk: 'both' }).costfactor).toBeCloseTo(viaductRoadCost + 0.70)
+    expect(viaductBikeCost).toBeCloseTo(1.34 + 0.35)
+    expect(viaductBikeCost).toBeLessThan(viaductRoadCost)
+    expect(evalWay({ ...viaduct, 'cycleway:right': 'track' }).costfactor).toBeCloseTo(viaductBikeCost - 0.10)
+    expect(evalWay({ ...viaduct, 'cycleway:right': 'lane' }).costfactor).toBeCloseTo(viaductBikeCost - 0.05)
     expect(evalWay({ ...viaduct, bicycle: 'no', 'cycleway:right': 'track' }).costfactor).toBe(10000)
     expect(evalWay({ highway: 'service', access: 'no', bicycle: 'permissive' }).costfactor).toBeLessThan(10000)
     expect(evalWay({ highway: 'service', vehicle: 'no' }).costfactor).toBe(10000)
-    expect(evalWay({ highway: 'secondary', tunnel: 'yes', lanes: '3' }).costfactor).toBe(
-      evalWay({ highway: 'secondary', lanes: '3' }).costfactor
+    expect(evalWay({ highway: 'secondary', tunnel: 'yes', lanes: '3' }).costfactor).toBeCloseTo(
+      evalWay({ highway: 'secondary', lanes: '3' }).costfactor + 4.0
     )
     expect(evalWay({ highway: 'secondary', oneway: 'yes', reversedirection: 'yes' }).costfactor).toBe(10000)
     const way = { highway: 'primary', lanes: '2', surface: 'asphalt' }
@@ -350,24 +358,24 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
     expect(balanced.uphillcutoff).toBeLessThan(climber.uphillcutoff)
   })
 
-  it('measures main-road bridge, tunnel and ground edges at physical distance while preserving access rules', () => {
+  it('weighs main-road bridge, tunnel and ground edges while preserving access rules', () => {
     const trunk = { highway: 'trunk', lanes: '3', maxspeed: '80', oneway: 'yes' }
     const cost = (tags: Record<string, string>) => evaluateBrfWayVars(mainRoadBrf, tags).costfactor
-    const accessibleWays: Record<string, string>[] = [
-      trunk, { ...trunk, bridge: 'yes' }, { ...trunk, tunnel: 'yes' },
-      { highway: 'primary', surface: 'gravel' }, { highway: 'tertiary' }
+    const accessibleWays: [Record<string, string>, number][] = [
+      [trunk, 1.85], [{ ...trunk, bridge: 'yes' }, 2.55], [{ ...trunk, tunnel: 'yes' }, 5.85],
+      [{ highway: 'primary', surface: 'gravel' }, 2.16], [{ highway: 'tertiary' }, 1.40]
     ]
-    for (const tags of accessibleWays) {
+    for (const [tags, expected] of accessibleWays) {
       const vars = evaluateBrfWayVars(mainRoadBrf, tags)
-      expect(vars.costfactor).toBe(1)
+      expect(vars.costfactor).toBeCloseTo(expected)
       expect(vars.initialcost).toBe(0)
       expect(vars.turncost).toBe(0)
     }
     expect(cost({ ...trunk, tunnel: 'yes', bicycle: 'no' })).toBe(10000)
     expect(cost({ ...trunk, bridge: 'yes', motorroad: 'yes' })).toBe(10000)
     expect(cost({ ...trunk, bridge: 'yes', reversedirection: 'yes' })).toBe(10000)
-    expect(cost({ ...trunk, bridge: 'yes', reversedirection: 'yes', 'oneway:bicycle': 'no' })).toBe(1)
-    expect(cost({ ...trunk, tunnel: 'yes', access: 'no', bicycle: 'designated' })).toBe(1)
+    expect(cost({ ...trunk, bridge: 'yes', reversedirection: 'yes', 'oneway:bicycle': 'no' })).toBeCloseTo(2.55)
+    expect(cost({ ...trunk, tunnel: 'yes', access: 'no', bicycle: 'designated' })).toBeCloseTo(1.26)
     for (const profile of [mainRoadBrf, frontageBrf]) {
       const way = (tags: Record<string, string>) => evaluateBrfWayVars(profile, { highway: 'primary', bridge: 'yes', ...tags })
       expect(way({ bicycle: 'yes', 'bicycle:forward': 'no' }).costfactor).toBe(10000)

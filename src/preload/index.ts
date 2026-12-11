@@ -6,6 +6,12 @@
  */
 import { contextBridge, ipcRenderer } from 'electron'
 import { IPC, type RoadPlanAPI } from '../shared/ipc'
+import type { RouteProgressStage, RoutingTileProgress } from '../shared/types'
+
+const progressListeners = new Map<string, (stage: RouteProgressStage, tile?: RoutingTileProgress) => void>()
+ipcRenderer.on(IPC.ROUTE_PROGRESS, (_event, payload: { requestKey: string; stage: RouteProgressStage; tile?: RoutingTileProgress }) => {
+  progressListeners.get(payload.requestKey)?.(payload.stage, payload.tile)
+})
 
 const api: RoadPlanAPI = {
   openDefaultProject: () => ipcRenderer.invoke(IPC.PROJECT_OPEN_DEFAULT),
@@ -36,16 +42,21 @@ const api: RoadPlanAPI = {
 
   computeRoute: (waypoints, mode, requestKeyOrOpts) =>
     ipcRenderer.invoke(IPC.ROUTE_COMPUTE, waypoints, mode, requestKeyOrOpts),
+  onRouteProgress: (requestKey, listener) => {
+    progressListeners.set(requestKey, listener)
+    return () => {
+      if (progressListeners.get(requestKey) === listener) progressListeners.delete(requestKey)
+    }
+  },
   cancelRoute: (requestKey) => ipcRenderer.invoke(IPC.ROUTE_CANCEL, requestKey),
+  useOnlineRouting: (requestKey) => ipcRenderer.invoke(IPC.ROUTE_USE_ONLINE, requestKey),
   previewRoute: (legs, options) => ipcRenderer.invoke(IPC.ROUTE_PREVIEW, legs, options),
   cancelPreviewRoute: () => ipcRenderer.invoke(IPC.ROUTE_CANCEL_PREVIEW),
   fetchRoadCandidates: (bbox) => ipcRenderer.invoke(IPC.ROUTE_ROAD_CANDIDATES, bbox),
   searchPlace: (query, options) => ipcRenderer.invoke(IPC.PLACE_SEARCH, query, options),
   openStravaHeatmapWindow: (view) => ipcRenderer.invoke(IPC.STRAVA_OPEN_HEATMAP, view),
 
-  getLocalRoutingStatus: () => ipcRenderer.invoke(IPC.LOCAL_ROUTING_STATUS),
-  importLocalRoadMap: () => ipcRenderer.invoke(IPC.LOCAL_ROUTING_IMPORT),
-  prepareLocalRoutingCoverage: (routes) => ipcRenderer.invoke(IPC.LOCAL_ROUTING_PREPARE_COVERAGE, routes)
+  getLocalRoutingStatus: () => ipcRenderer.invoke(IPC.LOCAL_ROUTING_STATUS)
 }
 
 contextBridge.exposeInMainWorld('roadplan', api)

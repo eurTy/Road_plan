@@ -31,14 +31,14 @@ import {
   X
 } from 'lucide-react'
 import { wgs84ToGcj02Coord } from '@shared/coords'
-import { navigationExportIssue, resolveRiskDistanceSpan, ROUTE_LEG_LIMIT_M, ROUTE_LEG_LIMIT_MESSAGE } from '@shared/geo'
+import { crossingRequiresExportReview, navigationExportIssue, navigationExportReviewCrossings, resolveRiskDistanceSpan, routeAccessHold, ROUTE_LEG_LIMIT_M, ROUTE_LEG_LIMIT_MESSAGE } from '@shared/geo'
 import { footprintDraftRuns, measureCompletedRoutes, measuredRiskSpan } from '@shared/route-measurements'
 import { ferryStatus } from '@shared/route-ferry'
 import { AMAP_BICYCLING_PROFILE, canPrepareRoutingCoverage, isCyclingMode, lacksRoutingCoverage } from '@shared/route-choices'
 import { LegFerry } from './LegFerry'
 import { CUE_TYPE_META, CYCLING_ROUTE_PALETTE, inferCueTypeFromText } from '@shared/opacity'
-import type { CuePoint, CyclingStrategy, RouteLeg, RouteRiskSegment, RoutingIssue, RoutingMode } from '@shared/types'
-import { useAppStore } from '../store/useAppStore'
+import type { ClimbPreference, CuePoint, CyclingMode, RouteLeg, RouteRiskSegment, RoutingIssue, RoutingMode } from '@shared/types'
+import { emergencyRouteProviders, useAppStore } from '../store/useAppStore'
 import { RouteReviewCard } from './RouteReviewCard'
 
 const STRATEGIES = [
@@ -49,7 +49,7 @@ const STRATEGIES = [
 
 const LEG_LABELS: Record<RoutingMode, string> = {
   'cycle-frontage': '骑行 · 辅路优先',
-  'cycle-main': '骑行 · 大路优先',
+  'cycle-main': '骑行 · 顺畅主路',
   'cycle-low-climb': '骑行 · 最小爬坡',
   'cycle-shortest': '骑行 · 最近距离',
   ferry: '水上段（手绘）',
@@ -73,6 +73,7 @@ function failureLabel(leg: RouteLeg): string {
   const warning = leg.warning ?? ''
   if (leg.risks?.some((risk) => risk.access)) return '桥隧通行受限'
   if (warning.includes('轮渡未允许普通自行车登船')) return '轮渡通行受限'
+  if (warning.includes('瓦片下载已取消')) return '下载已取消'
   if (warning.includes('超时')) return '算路超时'
   if (/连接失败|暂时繁忙|暂未响应|服务不可用/.test(warning)) return '服务暂不可用'
   if (/未覆盖.*途经点/.test(warning)) return '途经点未接通'
@@ -106,10 +107,10 @@ function LegStrategy({ leg, index }: { leg: RouteLeg; index: number }) {
     <div className="relative min-w-0">
       <select aria-label={`第 ${index + 1} 段骑行策略`} data-leg-mode={leg.mode} value={intended}
         title={changeStatus} aria-description={changeStatus}
-        onChange={(event) => void changeMode(index, event.target.value as CyclingStrategy)}
+        onChange={(event) => void changeMode(index, event.target.value as CyclingMode)}
         style={{ color: color.pale, borderColor: color.outline + '80' }}
         className="max-w-full appearance-none cursor-pointer rounded border bg-neutral-900 py-0.5 pl-1.5 pr-5 text-[11px] focus-visible:outline">
-        {intended === 'cycle-frontage' && <option value="cycle-frontage" disabled hidden>{LEG_LABELS[intended]}</option>}
+        <option value="cycle-frontage">{LEG_LABELS['cycle-frontage']}</option>
         {STRATEGIES.map(({ mode }) => <option key={mode} value={mode}>{LEG_LABELS[mode]}</option>)}
       </select>
       <ChevronDown aria-hidden="true" style={{ color: color.pale }} className="pointer-events-none absolute right-1 top-1/2 h-3 w-3 -translate-y-1/2" />
@@ -128,7 +129,9 @@ function LegStrategy({ leg, index }: { leg: RouteLeg; index: number }) {
 
 function LegRetry({ legId, index }: { legId: string; index: number }) {
   const busy = useAppStore((s) => s.isLegRouting(legId))
+  const stage = useAppStore((s) => s.routeProgress[legId])
   const retry = useAppStore((s) => s.retryLeg)
+  const cancel = useAppStore((s) => s.cancelLegDownload)
   const [seconds, setSeconds] = useState(0)
   useEffect(() => {
     if (!busy) return
@@ -136,14 +139,77 @@ function LegRetry({ legId, index }: { legId: string; index: number }) {
     setSeconds(0)
     const timer = window.setInterval(() => setSeconds(Math.floor((Date.now() - start) / 1000)), 1000)
     return () => window.clearInterval(timer)
-  }, [busy, legId])
-  return <>{busy && <span data-testid={`leg-progress-${index}`} className="text-[11px] text-emerald-400 tabular-nums">
-    {seconds >= 3 ? `算路中 ${seconds} 秒` : '算路中…'}
-  </span>}<button type="button" data-testid={`retry-leg-${index}`} title="重算本段"
+  }, [busy, legId, stage])
+  const downloading = busy && stage === 'preparing-coverage'
+  const text = downloading ? '下载路网' : stage === 'routing-online' ? '在线应急算路' : stage === 'routing' ? '接通路线' : '算路中'
+  return <>{busy && <span role="status" data-testid={`leg-progress-${index}`}
+    data-stage={stage} className="text-[11px] text-emerald-400 tabular-nums">
+    {text}{seconds >= 3 ? <span aria-hidden="true"> {seconds} 秒</span> : '…'}
+  </span>}{downloading ? <button type="button" data-testid={`cancel-leg-download-${index}`} title="取消瓦片下载"
+    aria-label={`取消第 ${index + 1} 段瓦片下载`} onClick={() => cancel(legId)}
+    className="grid h-6 w-6 shrink-0 place-items-center rounded text-neutral-400 hover:bg-neutral-700 hover:text-white focus-visible:outline">
+    <X aria-hidden="true" className="h-3.5 w-3.5" />
+  </button> : <button type="button" data-testid={`retry-leg-${index}`} title="重算本段"
     aria-label={`重算第 ${index + 1} 段`} aria-busy={busy} disabled={busy} onClick={() => void retry(legId)}
     className="grid h-6 w-6 shrink-0 place-items-center rounded text-neutral-400 hover:bg-neutral-700 hover:text-white focus-visible:outline disabled:opacity-50">
     <RotateCcw aria-hidden="true" className={'h-3.5 w-3.5' + (busy ? ' motion-safe:animate-spin' : '')} />
-  </button></>
+  </button>}</>
+}
+
+function LegTileProgress({ legId, index }: { legId: string; index: number }) {
+  const progress = useAppStore((s) => s.routeTileProgress[legId])
+  const useOnline = useAppStore((s) => s.useOnlineLegRouting)
+  const [switching, setSwitching] = useState(false)
+  if (!progress) return null
+  const downloaded = (progress.downloadedBytes / (1024 * 1024)).toFixed(1)
+  const total = progress.totalBytes === undefined ? null : (progress.totalBytes / (1024 * 1024)).toFixed(1)
+  return <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
+    <span data-testid={`leg-tile-progress-${index}`} className="tabular-nums text-neutral-300">
+      {progress.tile} · {total === null ? downloaded : `${downloaded} / ${total}`} MiB
+    </span>
+    {progress.canUseOnline && <button type="button" data-testid={`use-online-leg-${index}`}
+      title="途经点会发送给公共算路服务" disabled={switching}
+      onClick={() => {
+        setSwitching(true)
+        void useOnline(legId).finally(() => setSwitching(false))
+      }}
+      className="rounded px-1 text-sky-300 underline underline-offset-2 hover:text-sky-100 focus-visible:outline disabled:opacity-50">
+      改用在线应急
+    </button>}
+  </div>
+}
+
+export function LegRouteSource({ leg, index }: { leg: RouteLeg; index: number }) {
+  const retry = useAppStore((s) => s.retryLeg)
+  const busy = useAppStore((s) => s.isLegRouting(leg.id))
+  if (leg.isPending) return null
+  const providers = emergencyRouteProviders(leg)
+  if (providers.length) return <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
+    <span data-testid={`leg-online-source-${index}`} className="text-amber-300">
+      全球在线应急（{providers.join(' / ')}）
+    </span>
+    <button type="button" data-testid={`retry-offline-leg-${index}`} disabled={busy}
+      onClick={() => void retry(leg.id, 'never')}
+      className="rounded text-sky-300 underline underline-offset-2 hover:text-sky-100 focus-visible:outline disabled:opacity-50">
+      补离线瓦片并重算
+    </button>
+  </div>
+  if (!leg.isDirectFallback && leg.parts?.length && leg.parts.every((part) => part.source === 'local-brouter')) {
+    return <span className="text-[10px] text-neutral-400" data-testid={`leg-local-brouter-${index}`}>本地 BRouter 离线</span>
+  }
+  return null
+}
+
+export function LegNavigationHold({ leg, index }: { leg: RouteLeg; index: number }) {
+  const hold = routeAccessHold(leg)
+  if (!hold && !leg.risks?.some(crossingRequiresExportReview)) return null
+  return <p data-testid={`leg-bridge-tunnel-hold-${index}`} role="status"
+    className="flex items-start gap-1 rounded border border-orange-600/60 bg-orange-950/55 px-1.5 py-1 text-[11px] text-orange-200">
+    <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+    {hold === 'prohibited' ? '桥隧禁骑，请绕行。当前路径仅可保存草稿。' : hold === 'unverified'
+      ? '桥隧骑行通行待核实，当前路径仅可保存草稿。'
+      : '桥隧缺少骑行通行标签，导出导航时需逐项核验。'}
+  </p>
 }
 
 export const PlannerSidebar: React.FC = () => {
@@ -152,6 +218,8 @@ export const PlannerSidebar: React.FC = () => {
   const defaultRoutingMode = useAppStore((s) => s.defaultRoutingMode)
   const setDefaultRoutingMode = useAppStore((s) => s.setDefaultRoutingMode)
   const setCyclingStrategy = useAppStore((s) => s.setCyclingStrategy)
+  const climbPreference = useAppStore((s) => s.climbPreference)
+  const setClimbPreference = useAppStore((s) => s.setClimbPreference)
   const [strategyScope, setStrategyScope] = useState<'all' | 'next'>('all')
   const nogoPoints = useAppStore((s) => s.nogoPoints)
   const addNogoPoint = useAppStore((s) => s.addNogoPoint)
@@ -161,6 +229,7 @@ export const PlannerSidebar: React.FC = () => {
   const restoreDismissedRisks = useAppStore((s) => s.restoreDismissedRisks)
   const waypoints = useAppStore((s) => s.waypoints)
   const legs = useAppStore((s) => s.legs)
+  const routeProgress = useAppStore((s) => s.routeProgress)
   const intendedModes = new Set(legs.filter((leg) => isCyclingMode(leg.mode)).map((leg) => leg.requestedMode ?? leg.mode))
   const allManual = strategyScope === 'all' && legs.length > 0 && !intendedModes.size
   const selectedStrategy = strategyScope === 'next' || !legs.length
@@ -225,6 +294,10 @@ export const PlannerSidebar: React.FC = () => {
     const status = ferryStatus(leg)
     return status === 'manual' || status === 'unknown'
   })
+  const hasEmergencyRoute = legs.some((leg) => !leg.isPending && emergencyRouteProviders(leg).length > 0)
+  const hasAccessHold = legs.some((leg) => routeAccessHold(leg))
+  const hasCrossingReview = navigationExportReviewCrossings(legs).length > 0
+  const exportRiskNote = hasAccessHold || hasCrossingReview ? 'navigation-export-hold-note' : undefined
   const partialElevation = incomplete || measurements.partialElevation
   const displayedRisks = React.useMemo(() => legs.map((leg, i) => {
     if (measurements.legs[i].complete) return leg.risks ?? []
@@ -518,6 +591,15 @@ export const PlannerSidebar: React.FC = () => {
               </button>
             })}
           </div>
+          <label className="flex items-center justify-between gap-2 text-[11px] text-neutral-300">
+            骑行坡度偏好
+            <select value={climbPreference} onChange={(event) => void setClimbPreference(event.target.value as ClimbPreference)}
+              className="rounded border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-neutral-200 focus-visible:outline">
+              <option value="flat">更偏平缓</option>
+              <option value="balanced">均衡标准</option>
+              <option value="climber">接受爬坡</option>
+            </select>
+          </label>
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -811,10 +893,13 @@ export const PlannerSidebar: React.FC = () => {
                           <LegRetry legId={legs[idx].id} index={idx} />
                         </div>
                       </div>
-                      {canPrepareRoutingCoverage(legs[idx]) && (
+                      <LegTileProgress legId={legs[idx].id} index={idx} />
+                      <LegRouteSource leg={legs[idx]} index={idx} />
+                      <LegNavigationHold leg={legs[idx]} index={idx} />
+                      {!routeProgress[legs[idx].id] && canPrepareRoutingCoverage(legs[idx]) && (
                         <button type="button" onClick={() => setActiveModal('local-routing', legs[idx].id)}
                           className="self-start rounded text-[11px] text-sky-300 underline underline-offset-2 focus-visible:outline">
-                          补齐路网
+                          查看离线瓦片
                         </button>
                       )}
                       {(exceedsSegmentLimit(legs[idx]) || legs[idx].strategyIssue === ROUTE_LEG_LIMIT_MESSAGE) && <div data-testid={`leg-limit-${idx}`}
@@ -1364,16 +1449,32 @@ export const PlannerSidebar: React.FC = () => {
 
       {/* Export Footer */}
       <div className="p-3 border-t border-neutral-700/80 space-y-2 bg-neutral-900/55">
+        {hasEmergencyRoute && <div data-testid="online-route-notice"
+          className="space-y-1 rounded border border-amber-600/40 bg-amber-950/35 px-2 py-1.5 text-[11px] text-amber-200">
+          <p>应急算路会向公共服务发送途经点。导出 FIT 或 GPX 前需人工核验跨水桥隧和禁非路段的骑行通行条件。</p>
+          <div className="flex flex-wrap gap-x-2 gap-y-1 text-neutral-300">
+            <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer" className="underline">© OpenStreetMap 贡献者</a>
+            <a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noopener noreferrer" className="underline">修正地图</a>
+            <a href="https://routing.openstreetmap.de/about.html#usage-policy" target="_blank" rel="noopener noreferrer" className="underline">公共服务说明</a>
+          </div>
+        </div>}
+        {exportRiskNote && <p id={exportRiskNote} data-testid="navigation-export-access-hold"
+          className="text-[11px] text-orange-200">{hasAccessHold ? '请处理桥隧通行风险后再导出 FIT 或 GPX。可用 GeoJSON 保存草稿。'
+            : '导出 FIT 或 GPX 时会列出待核桥隧，确认实际可骑后才继续本次导出。'}</p>}
         <div className="grid grid-cols-3 gap-1.5">
           <button
             onClick={() => void handleExport('fit')}
-            className="flex items-center justify-center gap-1 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium"
+            disabled={hasAccessHold}
+            aria-describedby={exportRiskNote}
+            className="flex items-center justify-center gap-1 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Download className="w-3.5 h-3.5" /> FIT 路书
           </button>
           <button
             onClick={() => void handleExport('gpx')}
-            className="flex items-center justify-center gap-1 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200 font-medium"
+            disabled={hasAccessHold}
+            aria-describedby={exportRiskNote}
+            className="flex items-center justify-center gap-1 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200 font-medium disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Download className="w-3.5 h-3.5" /> GPX
           </button>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { chooseCyclingStrategy, cyclingRouteMetrics } from '../main/routing/cycling-strategy'
+import { chooseCyclingStrategy, cyclingRouteMetrics, mainRoadSelection, weightedRoadDistance } from '../main/routing/cycling-strategy'
 import { destinationPointMeters } from '../shared/geo'
 import type { Coord } from '../shared/types'
 
@@ -11,6 +11,17 @@ function road(distanceM: number, override: Partial<Metrics> = {}): Metrics {
 }
 
 describe('Cycling strategy decisions relative to the shortest legal road', () => {
+  it('keeps the final main-road score consistent with the exposed trunk exception and flat surface penalties', () => {
+    const vertices: Coord[] = [[36, 0, 20], [...destinationPointMeters(36, 0, Math.PI / 2, 1000), 20]]
+    const adjustment = (tags: string) => cyclingRouteMetrics({ source: 'local-brouter', coordinates: vertices,
+      ascentM: 0, auditRows: [{ tags, slice: vertices, distM: 1000 }] }).roadAdjustmentM
+    expect(adjustment('highway=trunk lanes=3 cycleway:both=separate')).toBeCloseTo(450, 0)
+    expect(adjustment('highway=trunk lanes=3 bicycle=yes')).toBe(0)
+    expect(adjustment('highway=trunk lanes=3 cycleway=track')).toBeCloseTo(-100, 0)
+    expect(adjustment('highway=residential surface=dirt')).toBeCloseTo(1000, 0)
+    expect(adjustment('highway=tertiary surface=fine_gravel')).toBeCloseTo(300, 0)
+  })
+
   it('uses mapped physical road lengths for class shares, including plain roads in the denominator', () => {
     const vertices: Coord[] = [0, 2000, 5500, 8000, 10_000].map((offset) =>
       [...destinationPointMeters(36, 0, Math.PI / 2, offset), 25])
@@ -59,6 +70,33 @@ describe('Cycling strategy decisions relative to the shortest legal road', () =>
     expect(chooseCyclingStrategy('cycle-main', d0, [road(105_000, { secondaryRoadM: 105_000 })])).toBe(0)
     // A 104 km route with only 25 km of primary road costs 101.5 km.
     expect(chooseCyclingStrategy('cycle-main', d0, [road(104_000, { mainRoadM: 25_000 })])).toBe(0)
+  })
+
+  it('ranks three bounded main-road candidates differently for the three climb preferences', () => {
+    const shortest = road(10_000, { ascentM: 70 })
+    const steeperMain = road(10_300, { mainRoadM: 7000, ascentM: 140 })
+    const flatter = road(10_700, { mainRoadM: 4000, ascentM: 45 })
+    const beyondCap = road(10_801, { mainRoadM: 10_801, ascentM: 0 })
+    const alternatives = [steeperMain, flatter, beyondCap]
+    const preferences = ['flat', 'balanced', 'climber'] as const
+    expect(preferences.map((pref) => mainRoadSelection(shortest, alternatives, pref))).toEqual([
+      { index: 2, elevationComparable: true }, { index: 0, elevationComparable: true }, { index: 1, elevationComparable: true }
+    ])
+    expect(mainRoadSelection(shortest, [steeperMain, { ...flatter, elevationSource: 'online' }], 'flat'))
+      .toEqual({ index: 1, elevationComparable: false })
+  })
+
+  it('keeps earlier physical-road bonuses from overriding the updated on-road quality and signal weights', () => {
+    const first: Coord = [36, 0, 10], last: Coord = [...destinationPointMeters(36, 0, Math.PI / 2, 1000), 10]
+    const measured = (tags: string, nodeTags?: string) => cyclingRouteMetrics({ coordinates: [first, last], ascentM: 0,
+      source: 'local-brouter', auditRows: [{ tags, nodeTags, distM: 1000, slice: [first, last] }] })
+    const cost = (tags: string, nodeTags?: string) => weightedRoadDistance(measured(tags, nodeTags))
+    expect(cost('highway=trunk lanes=3')).toBeGreaterThan(cost('highway=tertiary'))
+    expect(cost('highway=primary cycleway=separate')).toBeCloseTo(cost('highway=primary'), 6)
+    expect(cost('highway=primary cycleway=lane')).toBeGreaterThan(cost('highway=cycleway'))
+    expect(cost('highway=tertiary surface=gravel') - cost('highway=tertiary surface=asphalt')).toBeCloseTo(1000, 3)
+    expect(cost('highway=track surface=concrete:plates')).toBeLessThan(cost('highway=track surface=ground'))
+    expect(cost('highway=primary', 'highway=traffic_signals') - cost('highway=primary')).toBeCloseTo(55)
   })
 
   it('breaks equal main-road cost by actual length, then by continuous national-road mileage', () => {
