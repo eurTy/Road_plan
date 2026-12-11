@@ -17,12 +17,9 @@ import {
 } from 'chart.js'
 import { Line } from 'react-chartjs-2'
 import { AlertTriangle, Check, ChevronDown, ChevronUp, Mountain, X } from 'lucide-react'
-import {
-  computeElevationStats,
-  detectSteepGradeRisks,
-  resolveRiskDistanceSpan
-} from '@shared/geo'
-import type { Coord, ElevationSample, FocusedRiskHighlight, RouteLeg, RouteRiskSegment } from '@shared/types'
+import { detectSteepGradeRisks, resolveRiskDistanceSpan } from '@shared/geo'
+import { measureCompletedRoutes, measuredRiskSpan } from '@shared/route-measurements'
+import type { ElevationSample, FocusedRiskHighlight, RouteLeg, RouteRiskSegment } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Filler, Tooltip)
@@ -40,12 +37,15 @@ export interface SteepBandItem {
 
 export function collectSteepBands(legs: RouteLeg[]): SteepBandItem[] {
   const items: SteepBandItem[] = []
+  const measurements = measureCompletedRoutes(legs)
   legs.forEach((leg, legIndex) => {
+    if (!measurements.legs[legIndex].hasPath) return
     const legRisks =
       leg.risks !== undefined ? leg.risks : detectSteepGradeRisks(leg.coordinates)
     for (const r of legRisks) {
       if (r.kind !== 'steep') continue
-      const span = resolveRiskDistanceSpan(legs, legIndex, r)
+      const span = measuredRiskSpan({ ...resolveRiskDistanceSpan(legs, legIndex, r), legIndex }, measurements)
+      if (!span) continue
       const isClimb = !r.label.includes('下坡')
       const pct = typeof r.maxGradePct === 'number' ? `${r.maxGradePct.toFixed(1)}%` : ''
       items.push({
@@ -84,13 +84,14 @@ function interpolateEleAtDist(samples: ElevationSample[], distM: number): number
 interface OverlayPluginData {
   steepBands: SteepBandItem[]
   focusedRisk: FocusedRiskHighlight | null
-  sampled: ElevationSample[]
+  profiles: ElevationSample[][]
   theme: 'dark' | 'light'
 }
 
 export const ElevationHeaderBadges: React.FC = () => {
   const legs = useAppStore((s) => s.legs)
-  const focusedRisk = useAppStore((s) => s.focusedRisk)
+  const focus = useAppStore((s) => s.focusedRisk)
+  const focusedRisk = focus ? measuredRiskSpan(focus, measureCompletedRoutes(legs)) : undefined
   const focusRiskSegment = useAppStore((s) => s.focusRiskSegment)
   const clearFocusedRisk = useAppStore((s) => s.clearFocusedRisk)
   const dismissLegRisk = useAppStore((s) => s.dismissLegRisk)
@@ -247,45 +248,31 @@ export const ElevationHeaderBadges: React.FC = () => {
 export const ElevationChart: React.FC = () => {
   const legs = useAppStore((s) => s.legs)
   const theme = useAppStore((s) => s.theme)
-  const focusedRisk = useAppStore((s) => s.focusedRisk)
+  const focus = useAppStore((s) => s.focusedRisk)
+  const measurements = measureCompletedRoutes(legs)
+  const focusedRisk = focus && measuredRiskSpan(focus, measurements) || null
   const setHoverCoord = useAppStore((s) => s.setHoverCoord)
   const focusRiskSegment = useAppStore((s) => s.focusRiskSegment)
 
-  const stats = useMemo(() => {
-    let totalLen = 0
-    for (const l of legs) totalLen += l.coordinates.length
-    const stride = totalLen > 3600 ? Math.ceil(totalLen / 3600) : 1
-    const allCoords: Coord[] = []
-    for (const l of legs) {
-      const coords = l.coordinates
-      for (let i = 0; i < coords.length; i += stride) {
-        allCoords.push(coords[i])
-      }
-      if (stride > 1 && coords.length > 0) {
-        allCoords.push(coords[coords.length - 1])
-      }
-    }
-    return computeElevationStats(allCoords)
-  }, [legs])
-
   const steepBands = useMemo(() => collectSteepBands(legs), [legs])
 
-  // Downsample to <= 180 points for smooth chart interaction
+  // Downsample elevation after measuring the full road. Preserve both ends and
+  // an explicit break between disjoint or missing-elevation stretches.
   const sampled = useMemo(() => {
-    if (stats.samples.length === 0) return []
-    const step = Math.max(1, Math.floor(stats.samples.length / 180))
-    return stats.samples.filter(
-      (_, idx) => idx % step === 0 || idx === stats.samples.length - 1
-    )
-  }, [stats.samples])
+    const count = measurements.profiles.reduce((sum, profile) => sum + profile.length, 0)
+    const stride = Math.max(1, Math.ceil(count / 180))
+    return measurements.profiles.flatMap((profile, i): (ElevationSample | null)[] => [
+      ...(i ? [null] : []), ...profile.filter((_, j) => j % stride === 0 || j === profile.length - 1)
+    ])
+  }, [measurements])
 
   const overlayRef = useRef<OverlayPluginData>({
     steepBands,
     focusedRisk,
-    sampled,
+    profiles: measurements.profiles,
     theme
   })
-  overlayRef.current = { steepBands, focusedRisk, sampled, theme }
+  overlayRef.current = { steepBands, focusedRisk, profiles: measurements.profiles, theme }
 
   const overlayPlugin = useMemo<Plugin<'line'>>(
     () => ({
@@ -327,7 +314,7 @@ export const ElevationChart: React.FC = () => {
         const {
           steepBands: bands,
           focusedRisk: focused,
-          sampled: pts
+          profiles
         } = overlayRef.current
         const { ctx, chartArea, scales } = chart
         const xScale = scales.x
@@ -363,10 +350,12 @@ export const ElevationChart: React.FC = () => {
           }
         }
 
-        if (focused && pts.length > 0) {
+        if (focused) {
+          const midDistM = (focused.startDistM + focused.endDistM) / 2
+          const pts = profiles.find((p) => p[0].distanceM <= midDistM && p[p.length - 1].distanceM >= midDistM)
+          if (!pts) { ctx.restore(); return }
           const fx1 = xScale.getPixelForValue(focused.startDistM / 1000)
           const fx2 = xScale.getPixelForValue(focused.endDistM / 1000)
-          const midDistM = (focused.startDistM + focused.endDistM) / 2
           const midX = Math.max(
             chartArea.left + 4,
             Math.min(chartArea.right - 4, (fx1 + fx2) / 2)
@@ -430,23 +419,23 @@ export const ElevationChart: React.FC = () => {
     []
   )
 
-  if (stats.samples.length < 2) {
+  if (!sampled.length) {
     return (
-      <div className="h-full flex items-center justify-center text-xs text-slate-400">
-        添加两个以上途经点生成路线后，此处将显示海拔与坡度剖面图
+      <div data-testid="elevation-empty" className="h-full flex items-center justify-center text-xs text-slate-400">
+        {legs.some((leg) => leg.isPending) ? '等待算路' : legs.length ? '暂无可用海拔' : '添加途经点后显示海拔'}
       </div>
     )
   }
 
-  const maxDistKm = Number(((sampled[sampled.length - 1]?.distanceM ?? 0) / 1000).toFixed(3))
+  const maxDistKm = measurements.distanceM / 1000
 
   const data = {
     datasets: [
       {
         label: '海拔 (m)',
-        data: sampled.map((s) => ({
-          x: Number((s.distanceM / 1000).toFixed(3)),
-          y: Math.round(s.ele)
+        data: sampled.map((s, i) => ({
+          x: (s?.distanceM ?? sampled[i - 1]?.distanceM ?? 0) / 1000,
+          y: s ? Math.round(s.ele) : Number.NaN
         })),
         fill: true,
         borderColor: '#10b981',
@@ -454,7 +443,8 @@ export const ElevationChart: React.FC = () => {
         borderWidth: 2,
         pointRadius: 0,
         pointHoverRadius: 4,
-        tension: 0.25,
+        tension: 0,
+        spanGaps: false,
         segment: {
           borderColor: (ctx: { p0DataIndex: number; p1DataIndex: number }) => {
             const a = sampled[ctx.p0DataIndex]

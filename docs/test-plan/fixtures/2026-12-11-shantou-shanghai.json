@@ -1,0 +1,480 @@
+{
+  "seed": 2026121103,
+  "algorithm": "Python Random MT19937; sorted distinct node ids; uniform randrange without replacement; preceding point at least 200m away (choose among all initially eligible); no route consulted.",
+  "inputs": {
+    "shantou-plaza": "df17386c04825e600a301a4f93d14d2880c9592888c9dc9a572a873b30555f5f",
+    "shantou-queshi": "8464d5358e0af527a85eaccfc8a0cba7d8b8106ca27d2becc7d9f1de6e9f4b1b",
+    "tunnel-n": "2882d04b51021166de27b7f3151c55757050d3de10592274e097a8ff2105a304",
+    "tunnel-s": "3b9e2c8fe1489c364405dd002094ac94e1fbecea6c57163ab06784eab17458db",
+    "bridge-n": "80587bfa98e9e8ac9c26e35a6b8df6860fbcca3c0246f2b3913c39029a736117",
+    "pier-n": "0bf7c6fce6473c19bb4b243f649c1f2f6d552e8ed8a45c3e0968c360273ff8db",
+    "pier-s": "e1c11e0296b230a3bb50464dee8d34e9febc96b15f7b219edbbf080ba3417a57",
+    "shanghai-piers": "62c90f359de9c05a8d0cabb76cc87ba6e023d7eb419805f402d86c9be0e263a9"
+  },
+  "tiles": [
+    "E115_N20.rd5",
+    "E120_N30.rd5"
+  ],
+  "cases": [
+    {
+      "name": "shantou-same-n",
+      "region": "shantou",
+      "kind": "同岸",
+      "mode": "cycle-main",
+      "banks": "NN",
+      "points": [
+        [
+          116.7167407,
+          23.3591162
+        ],
+        [
+          116.7197052,
+          23.3598075
+        ]
+      ],
+      "nodes": [
+        {
+          "node": 5565781522,
+          "way": 572096229,
+          "name": "",
+          "highway": "residential",
+          "coord": [
+            116.7167407,
+            23.3591162
+          ]
+        },
+        {
+          "node": 13423790843,
+          "way": 1099667777,
+          "name": "",
+          "highway": "secondary",
+          "coord": [
+            116.7197052,
+            23.3598075
+          ]
+        }
+      ]
+    },
+    {
+      "name": "shantou-same-s",
+      "region": "shantou",
+      "kind": "同岸",
+      "mode": "cycle-frontage",
+      "banks": "SS",
+      "points": [
+        [
+          116.6925345,
+          23.3264347
+        ],
+        [
+          116.6778538,
+          23.3339158
+        ]
+      ],
+      "nodes": [
+        {
+          "node": 12385664109,
+          "way": 1338984360,
+          "name": "",
+          "highway": "unclassified",
+          "coord": [
+            116.6925345,
+            23.3264347
+          ]
+        },
+        {
+          "node": 5519880212,
+          "way": 519262166,
+          "name": "",
+          "highway": "unclassified",
+          "coord": [
+            116.6778538,
+            23.3339158
+          ]
+        }
+      ]
+    },
+    {
+      "name": "shantou-cross-ns",
+      "region": "shantou",
+      "kind": "跨江",
+      "mode": "cycle-main",
+      "banks": "NS",
+      "points": [
+        [
+          116.6825192,
+          23.3539059
+        ],
+        [
+          116.6852072,
+          23.3335505
+        ]
+      ],
+      "nodes": [
+        {
+          "node": 5565781286,
+          "way": 581594156,
+          "name": "海滨路自行车道",
+          "highway": "cycleway",
+          "coord": [
+            116.6825192,
+            23.3539059
+          ]
+        },
+        {
+          "node": 5518736905,
+          "way": 519262166,
+          "name": "",
+          "highway": "unclassified",
+          "coord": [
+            116.6852072,
+            23.3335505
+          ]
+        }
+      ]
+    },
+    {
+      "name": "shantou-cross-sn",
+      "region": "shantou",
+      "kind": "跨江",
+      "mode": "cycle-frontage",
+      "banks": "SN",
+      "points": [
+        [
+          116.6781882,
+          23.3314351
+        ],
+        [
+          116.7215561,
+          23.3628258
+        ]
+      ],
+      "nodes": [
+        {
+          "node": 5587640482,
+          "way": 519262166,
+          "name": "",
+          "highway": "unclassified",
+          "coord": [
+            116.6781882,
+            23.3314351
+          ]
+        },
+        {
+          "node": 5124534612,
+          "way": 180305102,
+          "name": "天山南路",
+          "highway": "secondary",
+          "coord": [
+            116.7215561,
+            23.3628258
+          ]
+        }
+      ]
+    },
+    {
+      "name": "shantou-multi",
+      "region": "shantou",
+      "kind": "多点",
+      "mode": "cycle-main",
+      "banks": "SNS",
+      "points": [
+        [
+          116.6906007,
+          23.3322835
+        ],
+        [
+          116.7033214,
+          23.3547599
+        ],
+        [
+          116.6683167,
+          23.3400717
+        ]
+      ],
+      "nodes": [
+        {
+          "node": 5063663939,
+          "way": 519262030,
+          "name": "",
+          "highway": "residential",
+          "coord": [
+            116.6906007,
+            23.3322835
+          ]
+        },
+        {
+          "node": 5564389542,
+          "way": 581594161,
+          "name": "海滨路自行车道",
+          "highway": "cycleway",
+          "coord": [
+            116.7033214,
+            23.3547599
+          ]
+        },
+        {
+          "node": 736886410,
+          "way": 579812875,
+          "name": "南滨路",
+          "highway": "primary",
+          "coord": [
+            116.6683167,
+            23.3400717
+          ]
+        }
+      ]
+    },
+    {
+      "name": "shanghai-same-n",
+      "region": "shanghai",
+      "kind": "同岸",
+      "mode": "cycle-main",
+      "banks": "NN",
+      "points": [
+        [
+          121.4962584,
+          31.2153779
+        ],
+        [
+          121.4949014,
+          31.2101626
+        ]
+      ],
+      "nodes": [
+        {
+          "node": 481500517,
+          "way": 40040188,
+          "name": "南仓街",
+          "highway": "residential",
+          "coord": [
+            121.4962584,
+            31.2153779
+          ]
+        },
+        {
+          "node": 482734342,
+          "way": 442528700,
+          "name": "中山南路",
+          "highway": "primary",
+          "coord": [
+            121.4949014,
+            31.2101626
+          ]
+        }
+      ]
+    },
+    {
+      "name": "shanghai-same-s",
+      "region": "shanghai",
+      "kind": "同岸",
+      "mode": "cycle-frontage",
+      "banks": "SS",
+      "points": [
+        [
+          121.5028546,
+          31.2039594
+        ],
+        [
+          121.50064,
+          31.2024941
+        ]
+      ],
+      "nodes": [
+        {
+          "node": 1893030288,
+          "way": 178947335,
+          "name": "塘南路",
+          "highway": "residential",
+          "coord": [
+            121.5028546,
+            31.2039594
+          ]
+        },
+        {
+          "node": 4438824286,
+          "way": 446640437,
+          "name": "世博大道",
+          "highway": "primary",
+          "coord": [
+            121.50064,
+            31.2024941
+          ]
+        }
+      ]
+    },
+    {
+      "name": "shanghai-cross-ns",
+      "region": "shanghai",
+      "kind": "跨江",
+      "mode": "cycle-main",
+      "banks": "NS",
+      "points": [
+        [
+          121.4945573,
+          31.2157506
+        ],
+        [
+          121.5079264,
+          31.2023974
+        ]
+      ],
+      "nodes": [
+        {
+          "node": 1324294654,
+          "way": 117575189,
+          "name": "",
+          "highway": "residential",
+          "coord": [
+            121.4945573,
+            31.2157506
+          ]
+        },
+        {
+          "node": 4370661455,
+          "way": 439447789,
+          "name": "浦东南路",
+          "highway": "primary",
+          "coord": [
+            121.5079264,
+            31.2023974
+          ]
+        }
+      ]
+    },
+    {
+      "name": "shanghai-cross-sn",
+      "region": "shanghai",
+      "kind": "跨江",
+      "mode": "cycle-frontage",
+      "banks": "SN",
+      "points": [
+        [
+          121.5017429,
+          31.2037239
+        ],
+        [
+          121.4943647,
+          31.2142847
+        ]
+      ],
+      "nodes": [
+        {
+          "node": 4438824390,
+          "way": 446640437,
+          "name": "世博大道",
+          "highway": "primary",
+          "coord": [
+            121.5017429,
+            31.2037239
+          ]
+        },
+        {
+          "node": 1328999608,
+          "way": 117575189,
+          "name": "",
+          "highway": "residential",
+          "coord": [
+            121.4943647,
+            31.2142847
+          ]
+        }
+      ]
+    },
+    {
+      "name": "shanghai-multi",
+      "region": "shanghai",
+      "kind": "多点",
+      "mode": "cycle-main",
+      "banks": "SNS",
+      "points": [
+        [
+          121.4998173,
+          31.2017477
+        ],
+        [
+          121.5028677,
+          31.2144494
+        ],
+        [
+          121.5083599,
+          31.2032895
+        ]
+      ],
+      "nodes": [
+        {
+          "node": 5924372998,
+          "way": 914661636,
+          "name": "东岸绿道",
+          "highway": "cycleway",
+          "coord": [
+            121.4998173,
+            31.2017477
+          ]
+        },
+        {
+          "node": 5735331414,
+          "way": 1298040473,
+          "name": "外马路",
+          "highway": "residential",
+          "coord": [
+            121.5028677,
+            31.2144494
+          ]
+        },
+        {
+          "node": 4370661452,
+          "way": 439447789,
+          "name": "浦东南路",
+          "highway": "primary",
+          "coord": [
+            121.5083599,
+            31.2032895
+          ]
+        }
+      ]
+    }
+  ],
+  "regions": {
+    "shantou": {
+      "rectangles": {
+        "N": [
+          116.65,
+          23.35365,
+          116.723,
+          23.363
+        ],
+        "S": [
+          116.665,
+          23.325,
+          116.703,
+          23.3422
+        ]
+      },
+      "eligibleNodeCounts": {
+        "N": 317,
+        "S": 399
+      }
+    },
+    "shanghai": {
+      "rectangles": {
+        "N": [
+          121.491,
+          31.2098,
+          121.505,
+          31.216
+        ],
+        "S": [
+          121.499,
+          31.198,
+          121.516,
+          31.20425
+        ]
+      },
+      "eligibleNodeCounts": {
+        "N": 179,
+        "S": 158
+      }
+    }
+  }
+}

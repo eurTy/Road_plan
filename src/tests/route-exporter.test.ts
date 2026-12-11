@@ -2,11 +2,13 @@ import { Decoder, Stream } from '@garmin/fitsdk'
 import { describe, expect, it } from 'vitest'
 import {
   buildRouteFitBytes,
+  buildRouteGeoJson,
   buildRouteGpxXml,
+  exportRouteToFile,
   generateAutoNavigationCuePoints,
   truncateUtf8Bytes
 } from '../main/io/route-exporter'
-import { computeDistanceAlongRouteMeters } from '../shared/geo'
+import { computeDistanceAlongRouteMeters, computeGeodesicLengthMeters, navigationExportIssue } from '../shared/geo'
 import { inferCueTypeFromText, formatCueDisplayText } from '../shared/opacity'
 import type { RoutePlan } from '../shared/types'
 
@@ -55,6 +57,63 @@ const SAMPLE_PLAN: RoutePlan = {
   totalAscentM: 3,
   totalDescentM: 2
 }
+
+it('blocks navigation export for pending or partly connected cycling legs and preserves draft metadata', () => {
+  const leg = SAMPLE_PLAN.legs[0]
+  const pending = { ...SAMPLE_PLAN, legs: [{ ...leg, isPending: true }] }
+  expect(() => exportRouteToFile(pending, 'gpx', '')).toThrow('未完成')
+  expect(() => buildRouteGpxXml(pending)).toThrow('未完成')
+  expect(buildRouteGeoJson(pending).features[0].properties).toMatchObject({ distanceM: 0, ascentM: 0, descentM: 0, pending: true })
+
+  const partial: RoutePlan = {
+    ...SAMPLE_PLAN,
+    legs: [{
+      ...leg,
+      parts: [
+        { startIndex: 0, endIndex: 1, source: 'online-brouter', profile: 'test' },
+        { startIndex: 1, endIndex: 2, source: 'direct' }
+      ]
+    }]
+  }
+  expect(() => exportRouteToFile(partial, 'fit', '')).toThrow('骑行直连')
+  expect(() => buildRouteFitBytes(partial)).toThrow('骑行直连')
+  expect(generateAutoNavigationCuePoints(partial)).toEqual([])
+  const geo = buildRouteGeoJson(partial)
+  const firstEdgeM = Math.round(computeGeodesicLengthMeters(leg.coordinates.slice(0, 2)))
+  expect(geo.features[0].properties).toMatchObject({ distanceM: firstEdgeM, ascentM: 3, descentM: 0, parts: partial.legs[0].parts })
+  expect(geo.features[0].geometry).toMatchObject({ type: 'LineString', coordinates: leg.coordinates })
+  expect(geo.features.at(-1)?.properties?.distanceM).toBe(firstEdgeM)
+  expect(navigationExportIssue([{ ...leg, mode: 'ferry', parts: partial.legs[0].parts }])).toContain('手绘水上')
+})
+
+it('keeps crossing geometry in a draft and checks bicycle carriage on every ferry before navigation', () => {
+  const leg = SAMPLE_PLAN.legs[0]
+  const plan: RoutePlan = { ...SAMPLE_PLAN, legs: [{ ...leg, parts: [
+    { startIndex: 0, endIndex: 1, source: 'amap-cycling', ferry: { bicycle: 'allowed' } },
+    { startIndex: 1, endIndex: 2, source: 'online-brouter', ferry: { bicycle: 'unknown' } }
+  ] }] }
+  expect(() => buildRouteFitBytes(plan)).toThrow('轮渡携车条件待核')
+  expect(() => buildRouteGpxXml(plan)).toThrow('轮渡携车条件待核')
+  expect(buildRouteGeoJson(plan).features[0].properties).toMatchObject({ parts: plan.legs[0].parts, ferryStatus: 'unknown' })
+  expect(buildRouteGeoJson({ ...plan, legs: [{ ...leg, mode: 'ferry' }] }).features[0].properties?.ferryStatus).toBe('manual')
+  plan.legs[0].parts![1].ferry!.bicycle = 'dismount'
+  expect(navigationExportIssue(plan.legs)).toBeUndefined()
+  expect(buildRouteGpxXml(plan)).toContain('trkpt')
+  expect(navigationExportIssue([{ ...leg, warning: '路线含轮渡，请核对班次和自行车登船条件' }])).toContain('携车条件待核')
+  expect(navigationExportIssue([{ ...leg, mode: 'ferry' }])).toContain('手绘水上')
+  expect(navigationExportIssue([{ ...leg, mode: 'freehand' }])).toBeUndefined()
+})
+
+it('refuses to invent a cycling connection at independently snapped via points', () => {
+  const first = SAMPLE_PLAN.legs[0]
+  const second = { ...first, fromIndex: 1, toIndex: 2 }
+  const plan: RoutePlan = { ...SAMPLE_PLAN, legs: [first, second] }
+  expect(navigationExportIssue(plan.legs)).toContain('第 2 个途经点')
+  expect(() => buildRouteGpxXml(plan)).toThrow('两侧道路未接通')
+  expect(generateAutoNavigationCuePoints(plan)).toEqual([])
+  second.coordinates = [[116.41, 39.908005], [116.42, 39.908]]
+  expect(navigationExportIssue(plan.legs)).toBeUndefined()
+})
 
 describe('Route Exporter (GPX & Garmin FIT Course Round-Trip)', () => {
   it('generates valid GPX 1.1 XML with trkpt and wpt', () => {

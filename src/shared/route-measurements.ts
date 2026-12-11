@@ -1,0 +1,147 @@
+import { completedRouteParts, computeDistanceAlongRouteMeters, computeElevationStats, fastHaversineMeters } from './geo'
+import { ferryStatus, FERRY_LABELS } from './route-ferry'
+import type { Coord, ElevationSample, RouteLeg, RoadRole, SegmentKind } from './types'
+
+interface MeasuredRange {
+  legIndex: number
+  startIndex: number
+  endIndex: number
+  originalStartM: number
+  originalEndM: number
+  startM: number
+}
+
+interface LegMeasurement {
+  distanceM: number
+  ascentM: number
+  descentM: number
+  hasPath: boolean
+  complete: boolean
+}
+
+interface RouteMeasurements {
+  legs: LegMeasurement[]
+  ranges: MeasuredRange[]
+  profiles: ElevationSample[][]
+  distanceM: number
+  ascentM: number
+  descentM: number
+  partialElevation: boolean
+}
+
+// The sidebar, chart and chart header consume the same immutable planner snapshot.
+const measured = new WeakMap<RouteLeg[], RouteMeasurements>()
+
+/** Keep water crossings out of cycling footprints, including when a leg contains both. */
+export function footprintDraftRuns(leg: RouteLeg) {
+  const runs: { startIndex: number; endIndex: number; kind: SegmentKind; roadRole: RoadRole; note?: string }[] = []
+  const status = ferryStatus(leg)
+  const legacyFerry = status === 'unknown' && !leg.parts?.some((p) => p.ferry)
+  for (const part of completedRouteParts(leg)) {
+    const water = part.source !== 'direct' ? part.ferry : undefined
+    const survey = leg.mode === 'freehand' || leg.mode === 'ferry' || legacyFerry
+    const kind = survey ? 'survey' : water ? 'ferry' : 'cycling'
+    const roadRole = survey ? 'unknown' : water ? 'ferry' : leg.mode === 'cycle-main' ? 'main' : 'frontage'
+    const note = leg.mode === 'ferry' ? FERRY_LABELS.manual : legacyFerry ? '旧路书渡线位置待核' : water ? FERRY_LABELS[water.bicycle] : undefined
+    const previous = runs.at(-1)
+    if (previous?.endIndex === part.startIndex && previous.kind === kind && previous.roadRole === roadRole && previous.note === note) {
+      previous.endIndex = part.endIndex
+    } else {
+      runs.push({ startIndex: part.startIndex, endIndex: part.endIndex, kind, roadRole, note })
+    }
+  }
+  return runs
+}
+
+export function measureCompletedRoutes(legs: RouteLeg[]): RouteMeasurements {
+  const cached = measured.get(legs)
+  if (cached) return cached
+  const result: RouteMeasurements = {
+    legs: [], ranges: [], profiles: [], distanceM: 0, ascentM: 0, descentM: 0, partialElevation: false
+  }
+  let originalM = 0, chartM = 0
+  for (const [legIndex, leg] of legs.entries()) {
+    const parts = completedRouteParts(leg)
+    const startM = chartM
+    const startAscent = result.ascentM, startDescent = result.descentM
+    let partIndex = 0, edges = 0, runStartM = 0
+    let range: MeasuredRange | undefined
+    let elevations: Coord[] = []
+    const finishProfile = () => {
+      if (elevations.length < 2) return
+      const { samples, ascentM, descentM } = computeElevationStats(elevations)
+      for (const sample of samples) sample.distanceM += runStartM
+      result.profiles.push(samples)
+      result.ascentM += ascentM
+      result.descentM += descentM
+      elevations = []
+    }
+    for (let i = 1; i < leg.coordinates.length; i++) {
+      while (partIndex < parts.length && parts[partIndex].endIndex < i) partIndex++
+      const part = parts[partIndex]
+      const a = leg.coordinates[i - 1], b = leg.coordinates[i]
+      const edgeM = fastHaversineMeters(a[0], a[1], b[0], b[1])
+      if (part && part.startIndex < i) {
+        if (!range) {
+          range = { legIndex, startIndex: i - 1, endIndex: i, originalStartM: originalM, originalEndM: originalM, startM: chartM }
+          result.ranges.push(range)
+        }
+        range.originalEndM = originalM + edgeM
+        range.endIndex = i
+        if (Number.isFinite(a[2]) && Number.isFinite(b[2])) {
+          if (!elevations.length) { runStartM = chartM; elevations.push(a) }
+          elevations.push(b)
+        } else {
+          result.partialElevation ||= edgeM > 0
+          finishProfile()
+        }
+        edges++
+        chartM += edgeM
+      } else {
+        range = undefined
+        finishProfile()
+      }
+      originalM += edgeM
+    }
+    finishProfile()
+    const complete = edges > 0 && edges === leg.coordinates.length - 1
+    const distanceM = complete ? leg.distanceM : Math.round(chartM - startM)
+    result.legs.push({ distanceM, ascentM: complete ? leg.ascentM : result.ascentM - startAscent,
+      descentM: complete ? leg.descentM : result.descentM - startDescent, hasPath: edges > 0, complete })
+    result.distanceM += distanceM
+  }
+  measured.set(legs, result)
+  return result
+}
+
+/** Project onto an actual measured run. Gaps between runs never acquire a road location or mileage. */
+export function projectOnCompletedRoute(legs: RouteLeg[], lon: number, lat: number, legIndex?: number):
+  { distanceM: number; snappedLon: number; snappedLat: number; legIndex: number } | undefined {
+  let best: { distanceM: number; snappedLon: number; snappedLat: number; legIndex: number } | undefined
+  let nearestM = Infinity
+  for (const range of measureCompletedRoutes(legs).ranges) {
+    if (legIndex !== undefined && range.legIndex !== legIndex) continue
+    const line = legs[range.legIndex].coordinates
+    const coordinates = range.startIndex === 0 && range.endIndex === line.length - 1 ? line : line.slice(range.startIndex, range.endIndex + 1)
+    const hit = computeDistanceAlongRouteMeters([{ coordinates }], lon, lat)
+    const offset = fastHaversineMeters(lon, lat, hit.snappedLon, hit.snappedLat)
+    if (offset < nearestM) {
+      nearestM = offset
+      best = { legIndex: range.legIndex, distanceM: Math.round(range.startM + hit.distanceM), snappedLon: hit.snappedLon, snappedLat: hit.snappedLat }
+    }
+  }
+  return best
+}
+
+/** Convert the audit's original distance axis to the axis of calculated roads.
+ * A risk overlapping a gap cannot be positioned on the displayed profile. */
+export function measuredRiskSpan<T extends { legIndex: number; startDistM: number; endDistM: number }>(
+  risk: T, { ranges }: RouteMeasurements
+): T | undefined {
+  const range = ranges.find((part) => part.legIndex === risk.legIndex &&
+    risk.startDistM >= part.originalStartM - 2 && risk.endDistM <= part.originalEndM + 2)
+  if (!range) return
+  const offset = range.startM - range.originalStartM
+  return { ...risk, startDistM: Math.max(range.startM, risk.startDistM + offset),
+    endDistM: Math.min(range.originalEndM + offset, risk.endDistM + offset) }
+}

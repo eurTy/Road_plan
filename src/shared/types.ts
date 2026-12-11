@@ -168,6 +168,8 @@ export interface RouteWaypoint {
   lon: number
   lat: number
   label?: string
+  /** A one-use override for a new leg leaving the current final waypoint. */
+  nextMode?: RoutingMode
 }
 
 export type ClimbPreference = 'flat' | 'balanced' | 'climber'
@@ -184,6 +186,8 @@ export interface RouteRiskSegment {
   kind: 'contraflow' | 'tunnel' | 'bridge' | 'steep'
   label: string
   distanceM: number
+  access?: 'prohibited' | 'unverified'
+  sourceUrl?: string
   maxGradePct?: number
   coordinates: Coord[]
 }
@@ -204,6 +208,78 @@ export interface RouteComputeOptions {
   requestKey?: string
   climbPreference?: ClimbPreference
   nogos?: NogoPoint[]
+  amapReviewKey?: string
+}
+
+export type RouteSource = 'local-brouter' | 'online-brouter' | 'amap-cycling' | 'direct'
+
+/** Inclusive coordinate indices in the containing route geometry. */
+export interface RoutePart {
+  startIndex: number
+  endIndex: number
+  source: RouteSource
+  profile?: string
+  roadRef?: string
+  warning?: string
+  /** Mapped boarding-to-landing interval. Bicycle carriage and current sailing times are independent. */
+  ferry?: { bicycle: 'allowed' | 'dismount' | 'unknown'; name?: string }
+}
+
+export interface RouteReviewOption {
+  id: 'current' | 'unverified' | 'alternate' | 'other-mode' | 'bypass' | 'adopted' | 'amap-1' | 'amap-2' | 'amap-3'
+  mode: 'cycle-main' | 'cycle-frontage'
+  coordinates: Coord[]
+  distanceM: number
+  ascentM?: number
+  roadRef?: string
+  hasFerry?: boolean
+  parts?: RoutePart[]
+  passesReviewCrossing?: boolean
+  amapMatched?: boolean
+  requiresWalking?: boolean
+  durationSeconds?: number
+}
+
+export interface RouteReviewSection {
+  reason: 'structure' | 'carriageway' | 'national-road-detour' | 'ferry'
+  label: string
+  amapUrl: string
+  options: RouteReviewOption[]
+  amapCheck?: { status: 'corroborated' | 'detour' | 'national-road' | 'uncertain' | 'unavailable' | 'missing-key'; detail: string }
+}
+
+export type RouteGeometry = Pick<RouteLeg, 'coordinates' | 'distanceM' | 'ascentM' | 'descentM' |
+  'parts' | 'risks' | 'warning' | 'auditIncomplete' | 'needsManualVerify'>
+
+export interface RouteAlternative {
+  id: string
+  section: number
+  source: 'brouter' | 'amap'
+  bypass?: boolean
+  roadRef?: string
+  anchor: [number, number]
+  path: RouteGeometry
+}
+
+export interface RouteReview extends RouteReviewSection {
+  otherSections?: RouteReviewSection[]
+  alternatives?: RouteAlternative[]
+}
+
+export interface RouteResult {
+  coordinates: Coord[]
+  distanceM: number
+  ascentM: number
+  descentM: number
+  source: RouteSource
+  aborted?: boolean
+  warning?: string
+  needsManualVerify?: boolean
+  privacySanitized?: boolean
+  auditIncomplete?: boolean
+  parts?: RoutePart[]
+  risks?: RouteRiskSegment[]
+  review?: RouteReview
 }
 
 export interface RouteLeg {
@@ -222,8 +298,13 @@ export interface RouteLeg {
   isPending?: boolean
   isDirectFallback?: boolean
   needsManualVerify?: boolean
+  auditIncomplete?: boolean
+  parts?: RoutePart[]
   warning?: string
   risks?: RouteRiskSegment[]
+  review?: RouteReview
+  originalPath?: RouteGeometry
+  selectedAlternativeId?: string
 }
 
 export interface CuePoint {

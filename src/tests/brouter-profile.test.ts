@@ -11,9 +11,19 @@ import {
   sanitizeWaypointsForOnlineRouting
 } from '../main/routing/brouter-service'
 import * as netFetch from '../main/routing/net-fetch'
+import { followedNationalRoad } from '../main/routing/national-roads'
+import { auditStructureAccess, structureRetryNogos } from '../main/routing/structure-access'
+import { structureClosures } from '../main/routing/structure-restrictions'
 import { detectSteepGradeRisks, resolveRiskDistanceSpan } from '../shared/geo'
 import { useAppStore } from '../renderer/src/store/useAppStore'
 import type { Coord, FootprintSegment, RouteLeg } from '../shared/types'
+
+function roadMessages(lon: number, lat: number) {
+  return [
+    ['Longitude', 'Latitude', 'Elevation', 'Distance', 'CostPerKm', 'ElevCost', 'TurnCost', 'NodeCost', 'InitialCost', 'WayTags'],
+    [Math.round(lon * 1e6), Math.round(lat * 1e6), 12, 1000, 1100, 0, 0, 0, 0, 'highway=tertiary']
+  ]
+}
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -23,37 +33,35 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
   const profilesDir = path.resolve(process.cwd(), 'resources', 'profiles')
 
   it('validates cycling-frontage-first.brf and cycling-main-road.brf rules and lookup vocabulary', () => {
-    for (const file of ['cycling-frontage-first.brf', 'cycling-main-road.brf']) {
-      const content = fs.readFileSync(path.join(profilesDir, file), 'utf8')
-      expect(content).toContain('assign badoneway =')
-      expect(content).toContain('assign oneway_extra =')
-      expect(content).toContain('assign is_motor_tunnel =')
-      expect(content).toContain('assign is_motor_bridge =')
-      expect(content).toContain('assign is_motor_trunk =')
-      expect(content).toContain('classifier_motor_bridge')
-      expect(content).toContain('assign elevationpenaltybuffer = 5')
-      expect(content).toContain('assign uphillcostfactor =')
-      expect(content).toContain('assign downhillcostfactor =')
-      expect(content).toContain('highway=trunk|trunk_link')
-      expect(content).toContain('highway=motorway|motorway_link')
-      expect(content).toContain('considerTurnRestrictions = false')
-      const executableLines = content
-        .split('\n')
-        .filter((l) => !l.trim().startsWith('#'))
-        .join('\n')
-      // Must NOT contain unsupported BRouter lookups.dat tokens
-      expect(executableLines).not.toMatch(/service=frontage|junction=circular|access=customers/)
-      expect(executableLines).toContain('and highway= not route=ferry')
-      expect(executableLines).toContain('highway=proposed|abandoned|construction')
-      expect(executableLines).toContain('else 10000')
-      expect(executableLines).toContain('else 3.8')
-      expect(executableLines).not.toContain('else 4.0')
-    }
+    const content = fs.readFileSync(path.join(profilesDir, 'cycling-frontage-first.brf'), 'utf8')
+    expect(content).toContain('assign badoneway =')
+    expect(content).toContain('assign oneway_extra =')
+    expect(content).toContain('assign direction_denies_bicycle =')
+    expect(content).toContain('assign is_motor_trunk =')
+    expect(content).toContain('assign elevationpenaltybuffer = 5')
+    expect(content).toContain('assign uphillcostfactor =')
+    expect(content).toContain('assign downhillcostfactor =')
+    expect(content).toContain('highway=trunk|trunk_link')
+    expect(content).toContain('highway=motorway|motorway_link')
+    expect(content).toContain('considerTurnRestrictions = true')
+    const executableLines = content
+      .split('\n')
+      .filter((l) => !l.trim().startsWith('#'))
+      .join('\n')
+    // Must NOT contain unsupported BRouter lookups.dat tokens
+    expect(executableLines).not.toMatch(/service=frontage|junction=circular|access=customers/)
+    expect(executableLines).not.toMatch(/bridge=yes|tunnel=yes/)
+    expect(executableLines).toContain('and highway= not route=ferry')
+    expect(executableLines).toContain('highway=proposed|abandoned|construction')
+    expect(executableLines).toContain('else 10000')
+    expect(executableLines).toContain('else 3.8')
+    expect(executableLines).not.toContain('else 4.0')
 
     const mainRoadContent = fs.readFileSync(path.join(profilesDir, 'cycling-main-road.brf'), 'utf8')
-    expect(mainRoadContent).toContain('lanes=3|4|5|6|7|8')
-    expect(mainRoadContent).toContain('highway=traffic_signals')
-    expect(mainRoadContent).not.toMatch(/maxspeed=.*(?:65|75|85|95)/)
+    expect(mainRoadContent).toContain('considerTurnRestrictions = true')
+    expect(mainRoadContent).toContain('processUnusedTags = true')
+    expect(mainRoadContent).toContain('assign uphillcost = 0')
+    expect(mainRoadContent).toContain('assign downhillcost = 0')
   })
 
   it('dynamically rewrites uphill/downhill costs for flat, balanced, and climber tiers', () => {
@@ -85,7 +93,98 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
     expect(param).toBe('121.495000,31.235000,120')
   })
 
-  it('audits true contraflow, unverified tunnels (with .gpkg footprint exemption), and steep grades without false positives', () => {
+  it.each(structureClosures.map((rule) => [rule.id, rule] as const))(
+    'enforces the published rule on the %s motor carriageway in both directions',
+    (_id, rule) => {
+      for (const axis of rule.axes) {
+        for (const slice of [axis, [...axis].reverse()]) {
+          const tags = `highway=${rule.roadClass} ${rule.kind}=yes bicycle=yes`
+          const risks = auditStructureAccess([{ distM: 1000, tags, slice }], slice)
+          expect(risks).toEqual([expect.objectContaining({ kind: rule.kind, access: 'prohibited', sourceUrl: rule.sourceUrl })])
+        }
+      }
+    }
+  )
+
+  it('keeps a cycleway separate when its coordinates overlap the motor carriageway', () => {
+    const { axes: [slice] } = structureClosures.find(({ id }) => id === 'XM04')!
+    const row = { distM: 1000, tags: 'highway=cycleway bridge=yes bicycle=designated', slice }
+    expect(auditStructureAccess([row], slice)).toEqual([])
+    expect(auditStructureAccess([{ ...row, tags: 'highway=cycleway bridge=yes access=no' }], slice))
+      .toEqual([expect.objectContaining({ access: 'prohibited' })])
+  })
+
+  it('does not extend the Shantou tunnel closure to the surface sailing along the same coordinates', () => {
+    const { axes: [slice] } = structureClosures.find(({ id }) => id === 'ST01')!
+    expect(auditStructureAccess([{ distM: 3000, tags: 'route=ferry bicycle=yes', slice }], slice)).toEqual([])
+  })
+
+  it('uses the applicable permission and does not treat tags about structure or physical design as a ban', () => {
+    const slice: Coord[] = [[117.9526, 24.158], [117.9681, 24.178]]
+    const check = (tags: string) => auditStructureAccess([{ distM: 2500, tags, slice }], slice)
+    expect(check('highway=trunk bridge=yes lanes=6 maxspeed=80 expressway=yes')).toEqual([])
+    expect(check('highway=primary tunnel=yes access=no bicycle:forward=designated')).toEqual([])
+    expect(check('highway=primary tunnel=yes access=no bicycle:forward=designated reversedirection=yes'))
+      .toEqual([expect.objectContaining({ access: 'prohibited' })])
+    expect(check('highway=primary bridge=yes bicycle=yes bicycle:forward=no'))
+      .toEqual([expect.objectContaining({ access: 'prohibited' })])
+    expect(check('highway=primary tunnel=yes access:conditional=no @ (Mo-Fr 06:00-18:00) bicycle=yes')).toEqual([])
+    expect(check('highway=trunk tunnel=yes bicycle=no bicycle:conditional=yes @ (Sa-Su 09:00-15:00)'))
+      .toEqual([expect.objectContaining({ access: 'unverified' })])
+    expect(check('highway=trunk tunnel=yes bicycle=dismount')).toEqual([expect.objectContaining({ access: 'prohibited' })])
+    expect(structureRetryNogos(check('highway=trunk tunnel=yes bicycle:conditional=no @ (18:00-06:00)'))).toEqual([])
+  })
+
+  it('does not infer a national-road match from a crossing at right angles', () => {
+    const road: [number, number][] = [[117.95, 24.16], [117.97, 24.16]]
+    const route: Coord[] = [[117.96, 24.15955], [117.96, 24.16045]]
+    expect(followedNationalRoad(route, new Map([['G228', [{ ref: 'G228', coordinates: road }]]]), 64, new Set()))
+      .toBeUndefined()
+  })
+
+  it('retries a confirmed motor-carriageway closure and accepts a separately tagged cycling line', async () => {
+    const { axes: [slice] } = structureClosures.find(({ id }) => id === 'GZ04')!
+    const waypoints: [number, number][] = [slice[0], slice.at(-1)!].map(([lon, lat]) => [lon, lat])
+    const urls: string[] = []
+    const service = new BRouterService(os.tmpdir(), profilesDir)
+    vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url) => {
+      if (url.includes('/profile/')) return Response.json({ profileid: 'custom_test' })
+      urls.push(url)
+      const alternate = url.includes('alternativeidx=1')
+      const messages = roadMessages(...waypoints[1])
+      messages[1][9] = alternate ? 'highway=cycleway tunnel=yes bicycle=yes' : 'highway=primary tunnel=yes'
+      return Response.json({
+        type: 'FeatureCollection',
+        features: [{ type: 'Feature', geometry: { type: 'LineString', coordinates: slice }, properties: { messages } }]
+      })
+    })
+    const result = await service.route(waypoints, 'cycle-main')
+    expect(result.source).toBe('online-brouter')
+    expect(result.risks).toEqual([])
+    expect(result.warning).toContain('已绕开禁骑路段')
+    expect(urls.some((url) => url.includes('alternativeidx=1'))).toBe(true)
+    expect(urls.some((url) => /,6(?:&|\|)/.test(url))).toBe(true)
+  })
+
+  it('keeps a route as a draft when an access row does not match its geometry', async () => {
+    const waypoints: [number, number][] = [[117.9526, 24.158], [117.9681, 24.178]]
+    const service = new BRouterService(os.tmpdir(), profilesDir)
+    vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url) => {
+      if (url.includes('/profile/')) return Response.json({ profileid: 'custom_test' })
+      const messages = roadMessages(117.91, 24.14)
+      messages[1][9] = 'highway=trunk bridge=yes bicycle=no'
+      return Response.json({
+        type: 'FeatureCollection',
+        features: [{ type: 'Feature', geometry: { type: 'LineString', coordinates: waypoints }, properties: { messages } }]
+      })
+    })
+    const result = await service.route(waypoints, 'cycle-main')
+    expect(result.source).toBe('direct')
+    expect(result.warning).toContain('道路通行资料不完整')
+    expect(result.risks).toEqual([])
+  })
+
+  it('audits true contraflow, conditional tunnels and steep grades even with a historical footprint', () => {
     // Build 5 vertices (~400m apart -> ~1.6km total), including a 10% climb on the final 400m
     const coords: Coord[] = [
       [121.48, 31.23, 10],
@@ -105,7 +204,8 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
               ['Longitude', 'Latitude', 'Elevation', 'Distance', 'CostPerKm', 'ElevCost', 'TurnCost', 'NodeCost', 'InitialCost', 'WayTags'],
               ['121484000', '31230000', '10', '380', '1100', '0', '0', '0', '0', 'highway=tertiary surface=asphalt reversedirection=yes'],
               ['121488000', '31230000', '10', '160', '4800', '0', '0', '0', '0', 'highway=secondary oneway=yes reversedirection=yes'],
-              ['121492000', '31230000', '12', '380', '6500', '0', '0', '0', '1800', 'highway=primary tunnel=yes'],
+              ['121492000', '31230000', '12', '380', '6500', '0', '0', '0', '0',
+                'highway=primary tunnel=yes bicycle:conditional=yes @ (08:00-12:00); no @ (12:00-18:00)'],
               ['121496000', '31230000', '52', '381', '1200', '4200', '0', '0', '0', 'highway=secondary']
             ]
           },
@@ -146,8 +246,8 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
     }
 
     const audit2 = auditRouteRisks(gj, coords, [acceptedTunnelFootprint])
-    expect(audit2.needsManualVerify).toBe(false)
-    expect(audit2.risks.map((r) => r.kind)).toEqual(['contraflow', 'steep'])
+    expect(audit2.needsManualVerify).toBe(true)
+    expect(audit2.risks.find((r) => r.kind === 'tunnel')?.access).toBe('unverified')
 
     // Verify shared steep-grade span resolver produces accurate cumulative distance offsets across legs
     const steep = detectSteepGradeRisks(coords)[0]
@@ -194,7 +294,7 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
       features: [
         {
           type: 'Feature',
-          properties: {},
+          properties: { messages: roadMessages(118.0955, 24.5918) },
           geometry: {
             type: 'LineString',
             coordinates: [
@@ -215,7 +315,7 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
         })
       }
       routeCalls++
-      expect(url).toContain('nogos=118.090000,24.585000,120')
+      expect(new URL(url).searchParams.get('nogos')?.split('|')).toContain('118.090000,24.585000,120')
       // Simulate first route call encountering an evicted profile (404), triggering re-upload retry
       if (routeCalls === 1) {
         return new Response('Profile not found', { status: 404 })
@@ -389,7 +489,7 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
           features: [
             {
               type: 'Feature',
-              properties: {},
+              properties: { messages: roadMessages(121.505, 31.238) },
               geometry: {
                 type: 'LineString',
                 coordinates: [
@@ -417,15 +517,17 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
     expect(queriedUrl).not.toContain('121.4805')
     expect(queriedUrl).toContain('121.486000,31.230000')
     expect(routed.privacySanitized).toBe(true)
-    expect(routed.warning).toBeUndefined()
+    expect(routed.warning).toContain('隐私区端点采用本地直连')
+    expect(routed.parts?.some((part) => part.source === 'direct')).toBe(true)
     expect(routed.coordinates[0][0]).toBeCloseTo(121.4805, 4)
     expect(routed.coordinates[0][1]).toBeCloseTo(31.2302, 4)
-    expect(routed.coordinates[0][2]).toBe(12)
+    expect(routed.coordinates[0][2]).toBeUndefined()
+    expect(routed.coordinates[1][2]).toBe(12)
 
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
 
-  it('falls back to compiled nativeProfile when custom .brf times out on a >80km span', async () => {
+  it('falls back to the native frontage profile after a timeout over 80 km', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'roadplan-timeout-fb-'))
     const svc = new BRouterService(tmpDir, profilesDir)
 
@@ -446,7 +548,7 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
           features: [
             {
               type: 'Feature',
-              properties: {},
+              properties: { messages: roadMessages(119.84672, 30.15671) },
               geometry: {
                 type: 'LineString',
                 coordinates: [
@@ -467,10 +569,10 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
         [121.46006, 31.14098],
         [119.84672, 30.15671]
       ],
-      'cycle-main'
+      'cycle-frontage'
     )
 
-    expect(seenProfiles).toEqual(['custom_rp_slow', 'fastbike-asia-pacific'])
+    expect(seenProfiles).toEqual(['custom_rp_slow', 'trekking'])
     expect(res.source).toBe('online-brouter')
     expect(res.coordinates.length).toBe(3)
 

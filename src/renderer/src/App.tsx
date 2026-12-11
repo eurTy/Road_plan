@@ -10,6 +10,8 @@ import {
   ChevronUp,
   Compass,
   Cpu,
+  Eye,
+  EyeOff,
   FolderOpen,
   Layers,
   Map as MapIcon,
@@ -26,6 +28,7 @@ import { MapCanvas } from './components/MapCanvas'
 import { PlannerSidebar } from './components/PlannerSidebar'
 import { SearchBox } from './components/SearchBox'
 import { useAppStore } from './store/useAppStore'
+import { isValidXyzUrl } from '@shared/map-style'
 
 const FootprintSidebar = lazy(() =>
   import('./components/FootprintSidebar').then((m) => ({ default: m.FootprintSidebar }))
@@ -51,9 +54,14 @@ export const App: React.FC = () => {
   const showLegend = useAppStore((s) => s.showLegend)
   const showElevationDrawer = useAppStore((s) => s.showElevationDrawer)
   const showHeatmapOverlay = useAppStore((s) => s.showHeatmapOverlay)
+  const showAlternatives = useAppStore((s) => s.showRouteAlternatives)
+  const hasAlternatives = useAppStore((s) => s.legs.some((leg) =>
+    !leg.isPending && !leg.isDirectFallback && Boolean(leg.review?.alternatives?.length)))
   const toggleLayer = useAppStore((s) => s.toggleLayer)
 
   const project = useAppStore((s) => s.project)
+  const hasFootprints = showOfficialFootprints && project?.segments.some((s) => s.status === 'accepted' && s.coordinates.length >= 2)
+  const hasDrafts = showDraftLayer && project?.segments.some((s) => s.status === 'draft' && s.coordinates.length >= 2)
   const setProject = useAppStore((s) => s.setProject)
   const setActiveModal = useAppStore((s) => s.setActiveModal)
   const undoPlanner = useAppStore((s) => s.undoPlanner)
@@ -170,9 +178,10 @@ export const App: React.FC = () => {
           <div className="flex items-center gap-1 bg-neutral-800 border border-neutral-700 rounded px-2 py-1">
             <MapIcon className="w-3.5 h-3.5 text-neutral-400" />
             <select
+              aria-label="底图"
               value={basemapId}
               onChange={(e) => setBasemapId(e.target.value as BasemapId)}
-              className="bg-transparent text-xs focus:outline-none text-neutral-200"
+              className="bg-transparent text-xs text-neutral-200 focus-visible:outline focus-visible:outline-sky-400"
             >
               {(Object.keys(BASEMAPS) as BasemapId[]).map((id) => (
                 <option key={id} value={id} className="bg-neutral-800 text-neutral-100">
@@ -184,6 +193,9 @@ export const App: React.FC = () => {
 
           {basemapId === 'custom' && (
             <input
+              aria-label="自定义底图瓦片 URL"
+              aria-invalid={Boolean(customTileUrl.trim()) && !isValidXyzUrl(customTileUrl)}
+              title="请输入包含 {z}、{x} 和 {y} 的 HTTP(S) 瓦片地址。留空恢复默认底图。"
               value={customTileUrl}
               onChange={(e) => setCustomTileUrl(e.target.value)}
               placeholder="输入 XYZ 瓦片 URL..."
@@ -232,13 +244,21 @@ export const App: React.FC = () => {
             <SearchBox />
 
             {/* Floating Layer Controls (Top-Left of Map) */}
-            <div className="absolute top-3 left-3 z-10 flex flex-col gap-1.5">
+            <div data-map-toolbar="" className="absolute top-3 left-3 z-10 flex flex-col items-start gap-1.5">
               <button
                 onClick={() => setShowLayerMenu(!showLayerMenu)}
                 className="px-2.5 py-1.5 rounded-lg bg-[#262729]/95 backdrop-blur border border-neutral-700 text-xs font-medium text-neutral-200 shadow-lg flex items-center gap-1.5"
               >
                 <Layers className="w-3.5 h-3.5 text-orange-400" /> 图层叠加控制
               </button>
+              {mode === 'planner' && hasAlternatives && (
+                <button type="button" data-testid="toggle-route-alternatives"
+                  onClick={() => toggleLayer('showRouteAlternatives')}
+                  className="flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-[#262729]/95 px-2.5 py-1.5 text-xs font-medium text-neutral-200 shadow-lg hover:bg-neutral-700 focus-visible:outline-2">
+                  {showAlternatives ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+                  {showAlternatives ? '隐藏备选' : '显示备选'}
+                </button>
+              )}
 
               {showLayerMenu && (
                 <div className="p-2.5 rounded-lg bg-[#262729]/95 backdrop-blur border border-neutral-700 text-xs space-y-2 shadow-xl w-64">
@@ -312,8 +332,10 @@ export const App: React.FC = () => {
                     >
                       联动打开 Strava 官方全球热图
                     </button>
-                    {(showHeatmapOverlay || basemapId === 'strava-heatmap') && (
+                    {showHeatmapOverlay && (
                       <input
+                        aria-label="自定义热图瓦片 URL"
+                        aria-invalid={Boolean(heatmapTileUrl.trim()) && !isValidXyzUrl(heatmapTileUrl)}
                         value={heatmapTileUrl}
                         onChange={(e) => setHeatmapTileUrl(e.target.value)}
                         placeholder="自定义热图 XYZ URL (选填)"
@@ -326,25 +348,18 @@ export const App: React.FC = () => {
             </div>
 
             {/* Section 9 Legend (Bottom-Left of Map) */}
-            {showLegend && (
+            {showLegend && (hasFootprints || hasDrafts) && (
               <div className="absolute bottom-3 left-3 z-10 p-2.5 rounded-lg bg-[#262729]/92 backdrop-blur border border-neutral-700 text-[11px] text-neutral-200 shadow-lg space-y-1 pointer-events-none">
-                <div className="font-semibold text-neutral-300 mb-1">足迹图例 (Section 9)</div>
-                <div className="flex items-center gap-2">
-                  <span className="w-5 h-1 rounded bg-orange-600 opacity-[0.625]" />
-                  <span>道路/骑行 1 次 (62.5%)</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <span className="w-5 h-1 rounded bg-orange-600 opacity-[0.75]" />
-                  <span>道路/骑行 2 次 (75%)</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <span className="w-5 h-1 rounded bg-orange-600 opacity-[0.875]" />
-                  <span>道路/骑行 3+ 次 (87.5%)</span>
-                </div>
-                <div className="flex items-center gap-2">
+                {hasFootprints && <div className="flex items-center gap-1.5">
+                  <span>足迹</span>
+                  <span className="w-3 h-1 rounded bg-orange-600 opacity-[0.625]" /> 1 次
+                  <span className="w-3 h-1 rounded bg-orange-600 opacity-[0.75]" /> 2 次
+                  <span className="w-3 h-1 rounded bg-orange-600 opacity-[0.875]" /> 3+ 次
+                </div>}
+                {hasDrafts && <div className="flex items-center gap-2">
                   <span className="w-5 h-0.5 border-t-2 border-dashed border-purple-400" />
-                  <span>待核草线 (不计入里程)</span>
-                </div>
+                  <span>待核草线</span>
+                </div>}
               </div>
             )}
 
@@ -380,7 +395,7 @@ export const App: React.FC = () => {
               <div className="h-8 px-3 flex items-center justify-between gap-2 border-b border-neutral-700/70 text-xs relative">
                 <div className="flex items-center gap-2 min-w-0 flex-1">
                   <span className="font-medium text-neutral-300 shrink-0">
-                    海拔与坡度剖面图 (悬停同步地图坐标)
+                    海拔与坡度
                   </span>
                   <ElevationHeaderBadges />
                 </div>

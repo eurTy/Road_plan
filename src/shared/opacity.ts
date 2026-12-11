@@ -35,6 +35,11 @@ export const LAYER_COLORS = {
   plannerFreehand: '#EC4899' // 手绘折线
 } as const
 
+export const CYCLING_ROUTE_PALETTE = {
+  'cycle-main': { active: LAYER_COLORS.plannerMain, pale: '#F5C299', outline: '#C99670', ink: '#65330D' },
+  'cycle-frontage': { active: LAYER_COLORS.plannerFrontage, pale: '#A5D8C5', outline: '#76AD99', ink: '#124B37' }
+} as const
+
 export const CUE_TYPE_META: Record<CuePoint['type'], { label: string; color: string }> = {
   lodging: { label: '住宿', color: '#8b5cf6' },
   water: { label: '补水', color: '#0ea5e9' },

@@ -29,15 +29,46 @@ import {
   X
 } from 'lucide-react'
 import { wgs84ToGcj02Coord } from '@shared/coords'
+import { navigationExportIssue, resolveRiskDistanceSpan } from '@shared/geo'
+import { footprintDraftRuns, measureCompletedRoutes, measuredRiskSpan } from '@shared/route-measurements'
+import { ferryStatus } from '@shared/route-ferry'
+import { LegFerry } from './LegFerry'
 import { CUE_TYPE_META, inferCueTypeFromText } from '@shared/opacity'
 import type { ClimbPreference, CuePoint, RouteRiskSegment, RoutingMode } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
+import { RouteReviewCard } from './RouteReviewCard'
 
 const MODE_LABELS: Record<RoutingMode, string> = {
   'cycle-frontage': '骑行 · 辅路优先',
   'cycle-main': '骑行 · 顺畅主路',
-  ferry: '渡轮 / 水上段',
+  ferry: '水上段（手绘）',
   freehand: '手绘折线 (Survey)'
+}
+const POINT_MODE_LABELS: Record<RoutingMode, string> = {
+  'cycle-frontage': '辅路', 'cycle-main': '大路', ferry: '水上（手绘）', freehand: '手绘'
+}
+
+function WaypointMode({ index, mode, last }: { index: number; mode?: RoutingMode; last?: boolean }) {
+  const setMode = useAppStore((s) => s.setWaypointMode)
+  const defaultMode = useAppStore((s) => s.defaultRoutingMode)
+  const labels = last ? POINT_MODE_LABELS : MODE_LABELS
+  return <select data-waypoint-mode={index} aria-label={`第 ${index + 1} 个点的出发策略`}
+    title={last ? '下一段的算路策略' : '调整从此点出发的路段'}
+    value={mode ?? ''} onChange={(e) => void setMode(index, e.target.value as RoutingMode || undefined)}
+    className="min-w-0 max-w-full rounded border border-neutral-600 bg-neutral-900 px-1 py-0.5 text-[11px] text-neutral-200 focus-visible:outline">
+    {last && <option value="">{labels[defaultMode]}（默认）</option>}
+    {(Object.keys(labels) as RoutingMode[]).map((m) => <option key={m} value={m}>{labels[m]}</option>)}
+  </select>
+}
+
+function LegRetry({ legId, index }: { legId: string; index: number }) {
+  const busy = useAppStore((s) => s.isLegRouting(legId))
+  const retry = useAppStore((s) => s.retryLeg)
+  return <button type="button" data-testid={`retry-leg-${index}`} title="重算本段"
+    aria-label={`重算第 ${index + 1} 段`} aria-busy={busy} disabled={busy} onClick={() => void retry(legId)}
+    className="grid h-6 w-6 shrink-0 place-items-center rounded text-neutral-400 hover:bg-neutral-700 hover:text-white focus-visible:outline disabled:opacity-50">
+    <RotateCcw aria-hidden="true" className={'h-3.5 w-3.5' + (busy ? ' motion-safe:animate-spin' : '')} />
+  </button>
 }
 
 const CLIMB_PREF_OPTIONS: Array<{ value: ClimbPreference; label: string; desc: string }> = [
@@ -61,13 +92,20 @@ export const PlannerSidebar: React.FC = () => {
   const restoreDismissedRisks = useAppStore((s) => s.restoreDismissedRisks)
   const waypoints = useAppStore((s) => s.waypoints)
   const legs = useAppStore((s) => s.legs)
+  const roadLabels = legs.map(({ parts }) => {
+    const refs: string[] = []
+    for (const { roadRef } of parts ?? []) {
+      if (roadRef && roadRef !== refs.at(-1)) refs.push(roadRef)
+    }
+    if (!refs.length) return
+    return parts?.every((part) => part.roadRef) ? `沿 ${refs.join(' → ')}` : `国道路段 ${refs.join(' → ')}`
+  })
   const cuePoints = useAppStore((s) => s.cuePoints)
   const isRouting = useAppStore((s) => s.isRouting)
   const undoStack = useAppStore((s) => s.undoStack)
   const redoStack = useAppStore((s) => s.redoStack)
   const isDrawingFreehand = useAppStore((s) => s.isDrawingFreehand)
 
-  const setLegMode = useAppStore((s) => s.setLegMode)
   const mergeLegs = useAppStore((s) => s.mergeLegs)
   const removeWaypoint = useAppStore((s) => s.removeWaypoint)
   const reorderWaypoints = useAppStore((s) => s.reorderWaypoints)
@@ -106,15 +144,33 @@ export const PlannerSidebar: React.FC = () => {
   const [expandedTunnelLegs, setExpandedTunnelLegs] = useState<Record<string, boolean>>({})
   const [expandedContraflowLegs, setExpandedContraflowLegs] = useState<Record<string, boolean>>({})
 
-  const plan = getRoutePlan()
+  const measurements = measureCompletedRoutes(legs)
+  const hasCompleted = measurements.legs.some((l) => l.hasPath)
+  const incomplete = measurements.legs.some((l) => !l.complete)
+  const hasUnverifiedWater = legs.some((leg) => {
+    const status = ferryStatus(leg)
+    return status === 'manual' || status === 'unknown'
+  })
+  const partialElevation = incomplete || measurements.partialElevation
+  const displayedRisks = React.useMemo(() => legs.map((leg, i) => {
+    if (measurements.legs[i].complete) return leg.risks ?? []
+    return (leg.risks ?? []).filter((risk) => risk.access || (measurements.legs[i].hasPath &&
+      measuredRiskSpan({ ...resolveRiskDistanceSpan(legs, i, risk), legIndex: i }, measurements)))
+  }), [legs, measurements])
 
   const handleExport = async (format: 'gpx' | 'fit' | 'geojson') => {
-    if (plan.legs.length === 0) {
+    const currentPlan = getRoutePlan()
+    if (currentPlan.legs.length === 0) {
       pushToast('请先在地图上规划一条路线', 'warning')
       return
     }
+    const issue = format === 'geojson' ? undefined : navigationExportIssue(currentPlan.legs)
+    if (issue) {
+      pushToast(issue, 'warning')
+      return
+    }
     try {
-      const res = await window.roadplan.exportRoute(plan, format)
+      const res = await window.roadplan.exportRoute(currentPlan, format)
       if (res) {
         pushToast(`已导出 ${format.toUpperCase()} 至 ${res.savedPath}`, 'success')
       }
@@ -124,32 +180,22 @@ export const PlannerSidebar: React.FC = () => {
   }
 
   const handleConvertToFootprintDraft = async () => {
-    if (plan.legs.length === 0) return
+    const plan = getRoutePlan()
+    const measured = measureCompletedRoutes(plan.legs)
+    if (!measured.ranges.length) return
     try {
       let latest = null
       for (const leg of plan.legs) {
-        const kind =
-          leg.mode === 'ferry'
-            ? 'ferry'
-            : leg.mode === 'freehand'
-              ? 'survey'
-              : 'cycling'
-        const roadRole =
-          leg.mode === 'cycle-frontage'
-            ? 'frontage'
-            : leg.mode === 'cycle-main'
-              ? 'main'
-              : 'unknown'
-        latest = await window.roadplan.addManualSegment({
-          coordinates: leg.coordinates,
-          kind,
-          roadRole,
-          notes: `从路书「${plan.name}」转入草线`
-        })
+        for (const { startIndex, endIndex, kind, roadRole, note } of footprintDraftRuns(leg)) {
+          latest = await window.roadplan.addManualSegment({
+            coordinates: leg.coordinates.slice(startIndex, endIndex + 1), kind, roadRole,
+            notes: [`从路书「${plan.name}」转入草线`, note].filter(Boolean).join(' · ')
+          })
+        }
       }
       if (latest) {
         setProject(latest)
-        pushToast('已将当前路书转入历史足迹“待核草线层”', 'success')
+        pushToast(measured.legs.every((leg) => leg.complete) ? '已转为待核草线' : '已将算完的路段转为待核草线', 'success')
       }
     } catch (err) {
       pushToast(`转入失败: ${(err as Error).message}`, 'error')
@@ -217,21 +263,27 @@ export const PlannerSidebar: React.FC = () => {
 
   const qualitySummary = React.useMemo(() => {
     let directFallbackCount = 0
+    let pendingCount = 0
+    let incompleteAuditCount = 0
+    let routingWarningCount = 0
     let contraflowCount = 0
     let tunnelCount = 0
     let bridgeCount = 0
     let steepCount = 0
-    for (const l of legs) {
+    for (const [i, l] of legs.entries()) {
       if (l.isDirectFallback) directFallbackCount++
-      for (const r of l.risks ?? []) {
+      if (l.isPending) pendingCount++
+      if (l.auditIncomplete && !l.isDirectFallback) incompleteAuditCount++
+      if (l.warning && !l.isDirectFallback && !l.isPending) routingWarningCount++
+      for (const r of displayedRisks[i]) {
         if (r.kind === 'contraflow') contraflowCount++
         else if (r.kind === 'tunnel') tunnelCount++
         else if (r.kind === 'bridge') bridgeCount++
         else if (r.kind === 'steep') steepCount++
       }
     }
-    return { directFallbackCount, contraflowCount, tunnelCount, bridgeCount, steepCount }
-  }, [legs])
+    return { directFallbackCount, pendingCount, incompleteAuditCount, routingWarningCount, contraflowCount, tunnelCount, bridgeCount, steepCount }
+  }, [legs, displayedRisks])
 
   const toggleLegForMerge = (idx: number) => {
     setSelectedLegIndices((prev) =>
@@ -250,7 +302,7 @@ export const PlannerSidebar: React.FC = () => {
       pushToast('只能合并连续相邻的线路段，请调整勾选', 'warning')
       return
     }
-    mergeLegs(min, max)
+    if (!mergeLegs(min, max)) return
     setSelectedLegIndices([])
     setMergeModeOpen(false)
     pushToast(`已将第 ${min + 1}~${max + 1} 段合并为 1 段`, 'success')
@@ -272,68 +324,69 @@ export const PlannerSidebar: React.FC = () => {
 
         <div className="grid grid-cols-3 gap-1.5 bg-neutral-900/65 rounded-lg p-2 border border-neutral-700/80">
           <div>
-            <div className="text-[10px] text-neutral-400">总里程</div>
-            <div className="text-sm font-semibold tabular-nums text-emerald-400">
-              {(plan.totalDistanceM / 1000).toFixed(2)} km
+            <div className="text-[10px] text-neutral-400">{incomplete ? '已算里程' : hasUnverifiedWater ? '草案里程' : '总里程'}</div>
+            <div data-testid="plan-distance" className="text-sm font-semibold tabular-nums text-emerald-400">
+              {hasCompleted ? `${(measurements.distanceM / 1000).toFixed(2)} km` : qualitySummary.pendingCount && isRouting ? '算路中…' : '—'}
             </div>
           </div>
           <div>
-            <div className="text-[10px] text-neutral-400">累计爬升</div>
-            <div className="text-sm font-semibold tabular-nums text-amber-400">
-              +{plan.totalAscentM} m
+            <div className="text-[10px] text-neutral-400">{partialElevation ? '已知爬升' : '累计爬升'}</div>
+            <div data-testid="plan-ascent" className="text-sm font-semibold tabular-nums text-amber-400">
+              {measurements.profiles.length ? '+' + measurements.ascentM + ' m' : '—'}
             </div>
           </div>
           <div>
-            <div className="text-[10px] text-neutral-400">累计下降</div>
-            <div className="text-sm font-semibold tabular-nums text-sky-400">
-              -{plan.totalDescentM} m
+            <div className="text-[10px] text-neutral-400">{partialElevation ? '已知下降' : '累计下降'}</div>
+            <div data-testid="plan-descent" className="text-sm font-semibold tabular-nums text-sky-400">
+              {measurements.profiles.length ? '−' + measurements.descentM + ' m' : '—'}
             </div>
           </div>
         </div>
 
-        {(legs.length > 0 || dismissedRiskKeys.length > 0) && (
+        {(Object.values(qualitySummary).some((count) => count > 0) || dismissedRiskKeys.length > 0) && (
           <div
             data-testid="route-quality-bar"
             className="flex flex-wrap items-center gap-1 px-2 py-1.5 rounded-lg bg-neutral-900/60 border border-neutral-700/75 text-[10px]"
           >
-            {qualitySummary.directFallbackCount === 0 &&
-            qualitySummary.contraflowCount === 0 &&
-            qualitySummary.tunnelCount === 0 &&
-            qualitySummary.bridgeCount === 0 &&
-            qualitySummary.steepCount === 0 ? (
-              legs.length > 0 && (
-                <span className="text-emerald-400 font-medium flex items-center gap-1">
-                  <Check className="w-3 h-3" /> 路线体检通过
-                </span>
-              )
-            ) : (
-              <>
-                {qualitySummary.directFallbackCount > 0 && (
-                  <span className="px-1.5 py-0.5 rounded bg-rose-950/80 border border-rose-500/60 text-rose-300 font-medium">
-                    直连 {qualitySummary.directFallbackCount} 段
-                  </span>
-                )}
-                {qualitySummary.contraflowCount > 0 && (
-                  <span className="px-1.5 py-0.5 rounded bg-rose-950/70 border border-rose-500/50 text-rose-300">
-                    逆行 {qualitySummary.contraflowCount}
-                  </span>
-                )}
-                {qualitySummary.tunnelCount > 0 && (
-                  <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-500/50 text-amber-300">
-                    隧道 {qualitySummary.tunnelCount}
-                  </span>
-                )}
-                {qualitySummary.bridgeCount > 0 && (
-                  <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-500/50 text-amber-300">
-                    桥梁 {qualitySummary.bridgeCount}
-                  </span>
-                )}
-                {qualitySummary.steepCount > 0 && (
-                  <span className="px-1.5 py-0.5 rounded bg-fuchsia-950/70 border border-fuchsia-500/50 text-fuchsia-300">
-                    陡坡 {qualitySummary.steepCount}
-                  </span>
-                )}
-              </>
+            {qualitySummary.pendingCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-sky-950/70 border border-sky-500/50 text-sky-300">
+                待算 {qualitySummary.pendingCount} 段
+              </span>
+            )}
+            {qualitySummary.incompleteAuditCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-500/50 text-amber-300">
+                审计资料不全 {qualitySummary.incompleteAuditCount} 段
+              </span>
+            )}
+            {qualitySummary.routingWarningCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-500/50 text-amber-300">
+                算路提示 {qualitySummary.routingWarningCount} 段
+              </span>
+            )}
+            {qualitySummary.directFallbackCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-rose-950/80 border border-rose-500/60 text-rose-300 font-medium">
+                直连 {qualitySummary.directFallbackCount} 段
+              </span>
+            )}
+            {qualitySummary.contraflowCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-rose-950/70 border border-rose-500/50 text-rose-300">
+                逆行 {qualitySummary.contraflowCount}
+              </span>
+            )}
+            {qualitySummary.tunnelCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-500/50 text-amber-300">
+                隧道 {qualitySummary.tunnelCount}
+              </span>
+            )}
+            {qualitySummary.bridgeCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-500/50 text-amber-300">
+                桥梁 {qualitySummary.bridgeCount}
+              </span>
+            )}
+            {qualitySummary.steepCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-fuchsia-950/70 border border-fuchsia-500/50 text-fuchsia-300">
+                陡坡 {qualitySummary.steepCount}
+              </span>
             )}
             {dismissedRiskKeys.length > 0 && (
               <button
@@ -351,8 +404,9 @@ export const PlannerSidebar: React.FC = () => {
 
         {/* Default Mode & Tools */}
         <div className="space-y-1.5">
-          <label className="text-[11px] text-neutral-400 block">默认新路段算路策略</label>
+          <label htmlFor="planner-routing-mode" className="block text-[11px] text-neutral-400">新路段策略</label>
           <select
+            id="planner-routing-mode"
             value={defaultRoutingMode}
             onChange={(e) => setDefaultRoutingMode(e.target.value as RoutingMode)}
             className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1.5 text-xs focus:outline-none focus:border-emerald-500"
@@ -367,7 +421,7 @@ export const PlannerSidebar: React.FC = () => {
 
         <div className="space-y-1">
           <label className="text-[11px] text-neutral-400 flex items-center gap-1">
-            <Mountain className="w-3 h-3 text-amber-400" /> 爬坡与地形偏好
+            <Mountain className="w-3 h-3 text-amber-400" /> 辅路爬坡偏好
           </label>
           <div className="grid grid-cols-3 gap-1 bg-neutral-900/85 p-1 rounded border border-neutral-700/80">
             {CLIMB_PREF_OPTIONS.map((opt) => (
@@ -488,7 +542,7 @@ export const PlannerSidebar: React.FC = () => {
 
           {mergeModeOpen && legs.length >= 2 && (
             <div className="mb-2 p-2 rounded-lg bg-emerald-950/60 border border-emerald-600/60 text-[11px] text-emerald-200 space-y-1.5">
-              <div>勾选下方 2 个及以上连续分段，或直接全部合并：</div>
+              <div>选择至少两个相邻路段</div>
               <div className="flex items-center gap-1.5">
                 <button
                   onClick={handleMergeSelected}
@@ -499,7 +553,7 @@ export const PlannerSidebar: React.FC = () => {
                 </button>
                 <button
                   onClick={() => {
-                    mergeLegs(0, legs.length - 1)
+                    if (!mergeLegs(0, legs.length - 1)) return
                     setSelectedLegIndices([])
                     setMergeModeOpen(false)
                     pushToast(`已将全部 ${legs.length} 段合并为 1 段`, 'success')
@@ -524,7 +578,7 @@ export const PlannerSidebar: React.FC = () => {
           {pendingInsertLegIndex !== null && (
             <div className="mb-2 p-2 rounded-lg bg-sky-950/70 border border-sky-500/70 text-[11px] text-sky-200 space-y-1.5">
               <div>
-                正在向第 <span className="font-bold text-white">{pendingInsertLegIndex + 1}</span> 段插入途经点：点击地图或搜索框选点
+                在地图选点，插入第 <span className="font-bold text-white">{pendingInsertLegIndex + 1}</span> 段
               </div>
               <div className="flex items-center gap-1.5">
                 <button
@@ -556,7 +610,7 @@ export const PlannerSidebar: React.FC = () => {
 
           {waypoints.length === 0 ? (
             <div className="p-3 rounded-lg bg-neutral-900/55 border border-dashed border-neutral-600 text-neutral-400 text-[11px] leading-relaxed">
-              在右侧地图上点击添加起点与途经点；拖拽节点可实时重算，点击已生成路线上任意位置可插入中间控制点。
+              点击地图添加起点和途经点
             </div>
           ) : (
             <div className="space-y-1.5">
@@ -616,6 +670,7 @@ export const PlannerSidebar: React.FC = () => {
                       </div>
                     </div>
                     <div className="flex items-center gap-0.5 shrink-0">
+                      {!legs[idx] && <WaypointMode index={idx} mode={wp.nextMode} last />}
                       <button
                         onClick={() => void reorderWaypoints(idx, idx - 1)}
                         disabled={idx === 0}
@@ -655,17 +710,7 @@ export const PlannerSidebar: React.FC = () => {
                               className="accent-emerald-500 shrink-0 cursor-pointer"
                             />
                           )}
-                          <select
-                            value={legs[idx].mode}
-                            onChange={(e) => void setLegMode(idx, e.target.value as RoutingMode)}
-                            className="bg-neutral-900/90 border border-neutral-700 rounded px-1.5 py-0.5 text-[11px] text-neutral-300 min-w-0"
-                          >
-                            {(Object.keys(MODE_LABELS) as RoutingMode[]).map((m) => (
-                              <option key={m} value={m}>
-                                {MODE_LABELS[m]}
-                              </option>
-                            ))}
-                          </select>
+                          <WaypointMode index={idx} mode={legs[idx].mode} />
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           {(insertModeOpen || pendingInsertLegIndex !== null) && (
@@ -683,37 +728,23 @@ export const PlannerSidebar: React.FC = () => {
                               <Plus className="w-2.5 h-2.5" /> 插入
                             </button>
                           )}
-                          <span className="tabular-nums text-[11px] text-neutral-400">
-                            {(legs[idx].distanceM / 1000).toFixed(2)} km
+                          <span title={legs[idx].warning || (legs[idx].auditIncomplete ? '道路标签或高程资料不全' : undefined)}
+                            className={'tabular-nums text-[11px] ' + (legs[idx].isDirectFallback ? 'text-rose-300' : 'text-neutral-400')}>
+                            {measurements.legs[idx].hasPath
+                              ? (measurements.legs[idx].complete ? '' : '已算 ') + (measurements.legs[idx].distanceM / 1000).toFixed(2) + ' km'
+                              : legs[idx].isPending ? '待算' : legs[idx].risks?.some((risk) => risk.access) ? '桥隧通行受限'
+                              : legs[idx].warning?.includes('轮渡未允许普通自行车登船') ? '轮渡通行受限' : '待重算'}
                           </span>
+                          <LegRetry legId={legs[idx].id} index={idx} />
                         </div>
                       </div>
-                      {legs[idx].isDirectFallback && (
-                        <button
-                          type="button"
-                          data-testid="direct-fallback-retry"
-                          onClick={() => void setLegMode(idx, legs[idx].mode)}
-                          title={legs[idx].warning || '算路服务失败，当前退回直连线段，点击立即重试'}
-                          className="w-full px-2 py-1 rounded border border-rose-500/70 bg-rose-950/75 hover:bg-rose-900/80 text-rose-200 text-[10px] font-medium flex items-center justify-center gap-1 transition"
-                        >
-                          <AlertTriangle className="w-3 h-3 shrink-0 text-rose-400" />
-                          <span>算路退回直连 · 重试</span>
-                        </button>
+                      {roadLabels[idx] && <span className="block text-[10px] text-emerald-400">{roadLabels[idx]}</span>}
+                      <LegFerry leg={legs[idx]} index={idx} />
+                      {!legs[idx].isPending && legs[idx].review && (
+                        <RouteReviewCard legId={legs[idx].id} review={legs[idx].review!} />
                       )}
-                      {legs[idx].isPending && !isRouting && (
-                        <button
-                          type="button"
-                          data-testid="pending-leg-retry"
-                          onClick={() => void setLegMode(idx, legs[idx].mode)}
-                          title="该分段算路此前被中断，点击立即重新计算完整道路路线"
-                          className="w-full px-2 py-1 rounded border border-sky-500/70 bg-sky-950/75 hover:bg-sky-900/80 text-sky-200 text-[10px] font-medium flex items-center justify-center gap-1 transition"
-                        >
-                          <AlertTriangle className="w-3 h-3 shrink-0 text-sky-400" />
-                          <span>该段算路未完成 · 点击重算</span>
-                        </button>
-                      )}
-                      {legs[idx].risks && legs[idx].risks!.length > 0 && (() => {
-                        const legRisks = legs[idx].risks!
+                      {displayedRisks[idx].length > 0 && (() => {
+                        const legRisks = displayedRisks[idx]
                         const contraflowRisks = legRisks.filter((r) => r.kind === 'contraflow')
                         const tunnelRisks = legRisks.filter((r) => r.kind === 'tunnel')
                         const bridgeRisks = legRisks.filter((r) => r.kind === 'bridge')
@@ -929,7 +960,7 @@ export const PlannerSidebar: React.FC = () => {
                                       >
                                         绕开
                                       </button>
-                                      <button
+                                      {!risk.access && <button
                                         type="button"
                                         data-dismiss-risk="tunnel"
                                         onClick={(e) => {
@@ -943,7 +974,8 @@ export const PlannerSidebar: React.FC = () => {
                                         <span className="w-3 h-3 rounded-sm border border-current/70 flex items-center justify-center">
                                           <Check className="w-2 h-2" />
                                         </span>
-                                      </button>
+                                      </button>}
+                                      {risk.sourceUrl && <a href={risk.sourceUrl} target="_blank" rel="noreferrer" className="shrink-0 px-1.5 text-[10px] underline">通告</a>}
                                     </div>
                                   )
                                 })}
@@ -982,7 +1014,7 @@ export const PlannerSidebar: React.FC = () => {
                                       >
                                         绕开
                                       </button>
-                                      <button
+                                      {!risk.access && <button
                                         type="button"
                                         data-dismiss-risk="bridge"
                                         onClick={(e) => {
@@ -996,7 +1028,8 @@ export const PlannerSidebar: React.FC = () => {
                                         <span className="w-3 h-3 rounded-sm border border-current/70 flex items-center justify-center">
                                           <Check className="w-2 h-2" />
                                         </span>
-                                      </button>
+                                      </button>}
+                                      {risk.sourceUrl && <a href={risk.sourceUrl} target="_blank" rel="noreferrer" className="shrink-0 px-1.5 text-[10px] underline">通告</a>}
                                     </div>
                                   )
                                 })}
@@ -1108,7 +1141,6 @@ export const PlannerSidebar: React.FC = () => {
             <span className="flex items-center gap-1">
               <Flag className="w-3.5 h-3.5 text-amber-400" /> 码表路点提示 ({cuePoints.length})
             </span>
-            <span className="text-[10px] font-normal text-neutral-400">可右键点位/路线标注</span>
           </div>
           <div className="flex gap-1 mb-2">
             <input
@@ -1121,7 +1153,7 @@ export const PlannerSidebar: React.FC = () => {
                   if (inferred) setCueType(inferred)
                 }
               }}
-              placeholder="选填备注（留空仅显示标签）..."
+              placeholder="备注（选填）"
               className="flex-1 min-w-0 bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-[11px]"
             />
             <select
@@ -1267,7 +1299,7 @@ export const PlannerSidebar: React.FC = () => {
         </div>
         <button
           onClick={() => void handleConvertToFootprintDraft()}
-          disabled={legs.length === 0}
+          disabled={!hasCompleted}
           className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded bg-purple-600/20 hover:bg-purple-600/30 border border-purple-500/50 text-purple-300 font-medium disabled:opacity-40"
         >
           <Sparkles className="w-3.5 h-3.5" /> 转为历史足迹“待核草线”

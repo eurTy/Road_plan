@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BRouterService } from '../main/routing/brouter-service'
+import { buildRouteGeoJson, buildRouteGpxXml } from '../main/io/route-exporter'
+import { routeGeometry } from '../shared/route-choices'
+import { computeGeodesicLengthMeters } from '../shared/geo'
+import type { RoadPlanAPI } from '../shared/ipc'
 import { clearLegCacheForTests, useAppStore } from '../renderer/src/store/useAppStore'
-import type { Coord, RoutingMode } from '../shared/types'
+import type { Coord, ProjectStatePayload, RouteResult, RouteReview, RoutingMode } from '../shared/types'
 
 function buildCurvedLegCoords(
   a: [number, number],
@@ -20,6 +24,7 @@ function buildCurvedLegCoords(
 describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', () => {
   let computeRouteCalls = 0
   let lastComputeRouteWaypoints: [number, number][] = []
+  let api: Pick<RoadPlanAPI, 'computeRoute'>
 
   beforeEach(() => {
     computeRouteCalls = 0
@@ -57,6 +62,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
       cancelPreviewRoute: async () => {},
       cancelRoute: async () => {}
     }
+    api = mockApi
     ;(globalThis as unknown as { window: { roadplan: typeof mockApi } }).window = {
       roadplan: mockApi
     }
@@ -64,6 +70,190 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
 
   afterEach(() => {
     vi.restoreAllMocks()
+  })
+
+  it('reports only solved roads and projects cues onto them while other sections remain drafts', () => {
+    const coordinates: Coord[] = [[118, 24, 20], [118.005, 24, 30], [119, 24, 500]]
+    const leg = { id: 'partial', fromIndex: 0, toIndex: 1, mode: 'cycle-main' as const, coordinates,
+      distanceM: 100000, ascentM: 480, descentM: 0, parts: [
+        { startIndex: 0, endIndex: 1, source: 'local-brouter' as const },
+        { startIndex: 1, endIndex: 2, source: 'direct' as const }
+      ] }
+    useAppStore.setState({ legs: [leg, { ...leg, id: 'pending', fromIndex: 1, toIndex: 2, isPending: true }], cuePoints: [] })
+    const store = useAppStore.getState()
+    store.addCuePoint({ name: '补水', type: 'water', lon: 118.8, lat: 24 })
+    const distanceM = Math.round(computeGeodesicLengthMeters(coordinates.slice(0, 2)))
+    expect(store.getRoutePlan()).toMatchObject({ totalDistanceM: distanceM, totalAscentM: 10, totalDescentM: 0, cuePoints: [{ distanceM }] })
+    useAppStore.setState({ legs: [{ ...leg, isPending: true }] })
+    expect(store.getRoutePlan()).toMatchObject({ totalDistanceM: 0, totalAscentM: 0, cuePoints: [{ distanceM: 0 }] })
+  })
+
+  it('restores reviewed routes from history and removes old review geometry from both stacks after a privacy change', async () => {
+    const project: ProjectStatePayload = { filePath: 'history.gpkg', fileSha256: '', journeys: [], records: [],
+      segments: [], visits: [], decisions: [], releases: [], privacyZones: [] }
+    const store = useAppStore.getState()
+    store.setProject(project)
+    await store.addWaypoint(118.1, 24.2)
+    await store.addWaypoint(118.2, 24.2)
+    const leg = useAppStore.getState().legs[0]
+    const review: RouteReview = { reason: 'structure', label: '桥梁', amapUrl: 'https://www.amap.com',
+      options: [{ id: 'current', mode: 'cycle-main', coordinates: leg.coordinates, distanceM: leg.distanceM }] }
+    useAppStore.setState({ legs: [{ ...leg, review }] })
+    await store.addWaypoint(118.3, 24.2)
+    await store.addWaypoint(118.4, 24.2)
+    store.undoPlanner()
+    expect(useAppStore.getState().legs[0].review).toEqual(review)
+    store.setProject({ ...project, privacyZones: [{ zoneId: 'p1', name: 'Private', shapeType: 'circle',
+      coordinates: [[118.1, 24.2]], radiusM: 100, exitGates: [], enabled: true, createdAt: '' }] })
+    expect(useAppStore.getState().legs[0].review).toBeUndefined()
+    store.redoPlanner()
+    expect(useAppStore.getState().legs[0].review).toBeUndefined()
+    store.undoPlanner()
+    store.undoPlanner()
+    expect(useAppStore.getState().legs[0].review).toBeUndefined()
+    useAppStore.setState({ project: null, undoStack: [], redoStack: [] })
+  })
+
+  it('refreshes only the requested leg, even on a cache hit or a double click', async () => {
+    const store = useAppStore.getState()
+    for (const x of [116.3, 116.4, 116.5, 116.6]) await store.addWaypoint(x, 39.9)
+    const [first, middle, last] = useAppStore.getState().legs
+    const selected = { ...first, selectedAlternativeId: 'rider-choice', originalPath: routeGeometry(first) }
+    useAppStore.setState({ legs: [selected, middle, last] })
+    let finish!: (result: RouteResult) => void
+    const compute = vi.spyOn(api, 'computeRoute').mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const job = store.retryLeg(middle.id)
+    await store.retryLeg(middle.id)
+    expect(compute).toHaveBeenCalledTimes(1)
+    expect(compute.mock.calls[0][0]).toEqual([[116.4, 39.9], [116.5, 39.9]])
+    expect(store.isLegRouting(middle.id)).toBe(true)
+    expect(store.isLegRouting(last.id)).toBe(false)
+    expect(useAppStore.getState().legs[1]).toBe(middle)
+    finish({ ...routeGeometry(middle), distanceM: 7800, source: 'local-brouter' })
+    await job
+    const refreshed = useAppStore.getState().legs
+    expect(refreshed[0]).toBe(selected)
+    expect(refreshed[1]).toMatchObject({ id: middle.id, distanceM: 7800 })
+    expect(refreshed[2]).toBe(last)
+    expect(useAppStore.getState().isRouting).toBe(false)
+  })
+
+  it('isolates a failed refresh and ignores a late result after the route is cleared', async () => {
+    const store = useAppStore.getState()
+    for (const x of [116.3, 116.4, 116.5, 116.6]) await store.addWaypoint(x, 39.9)
+    const [first, middle, last] = useAppStore.getState().legs
+    let finish!: (result: RouteResult) => void
+    const compute = vi.spyOn(api, 'computeRoute')
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+      .mockRejectedValueOnce(new Error('offline'))
+    const pending = store.retryLeg(last.id)
+    await store.retryLeg(middle.id)
+    expect(compute).toHaveBeenCalledTimes(2)
+    expect(store.isLegRouting(middle.id)).toBe(false)
+    expect(store.isLegRouting(last.id)).toBe(true)
+    const afterFailure = useAppStore.getState()
+    expect(afterFailure.legs[0]).toBe(first)
+    expect(afterFailure.legs[1]).toBe(middle)
+    expect(afterFailure.legs[2]).toBe(last)
+    expect(afterFailure.isRouting).toBe(true)
+    store.clearRoute()
+    finish({ ...routeGeometry(last), distanceM: 5000, source: 'local-brouter' })
+    await pending
+    expect(useAppStore.getState().legs).toHaveLength(0)
+    expect(useAppStore.getState().isRouting).toBe(false)
+  })
+
+  it('uses a waypoint override for one departure and restores it across undo and redo', async () => {
+    const store = useAppStore.getState()
+    const initialDefault = store.defaultRoutingMode
+    store.setDefaultRoutingMode('cycle-main')
+    await store.addWaypoint(117.11, 24.11)
+    await store.setWaypointMode(0, 'ferry')
+    expect(computeRouteCalls).toBe(0)
+    await store.addWaypoint(117.21, 24.12)
+    expect(useAppStore.getState().legs[0].mode).toBe('ferry')
+    expect(useAppStore.getState().waypoints[0].nextMode).toBeUndefined()
+    store.undoPlanner()
+    expect(useAppStore.getState().waypoints[0].nextMode).toBe('ferry')
+    store.redoPlanner()
+    await store.addWaypoint(117.31, 24.13)
+    expect(useAppStore.getState().legs.map((l) => l.mode)).toEqual(['ferry', 'cycle-main'])
+    await store.setWaypointMode(0, 'cycle-frontage')
+    expect(useAppStore.getState().legs.map((l) => l.mode)).toEqual(['cycle-frontage', 'cycle-main'])
+    store.undoPlanner()
+    expect(useAppStore.getState().legs[0].mode).toBe('ferry')
+    expect(useAppStore.getState().defaultRoutingMode).toBe('cycle-main')
+    await store.setWaypointMode(2, 'freehand')
+    await store.setWaypointMode(2)
+    expect(useAppStore.getState().waypoints[2].nextMode).toBeUndefined()
+    store.setDefaultRoutingMode(initialDefault)
+  })
+
+  it('keeps selected physical modes on reversal and gives an explicitly drawn departure its own mode', async () => {
+    const store = useAppStore.getState()
+    await store.addWaypoint(117.12, 24.21)
+    await store.setWaypointMode(0, 'ferry')
+    await store.addWaypoint(117.22, 24.22)
+    await store.setWaypointMode(1, 'cycle-frontage')
+    await store.reverseRoute()
+    expect(useAppStore.getState().legs[0].mode).toBe('ferry')
+    expect(useAppStore.getState().waypoints.every((p) => !p.nextMode)).toBe(true)
+    await store.setWaypointMode(1, 'cycle-main')
+    store.addFreehandLeg([[117.12, 24.21], [117.125, 24.215], [117.13, 24.22]])
+    expect(useAppStore.getState().legs[1].mode).toBe('freehand')
+    expect(useAppStore.getState().waypoints[1].nextMode).toBeUndefined()
+  })
+
+  it('keeps strategies with their departure point when waypoints change order', async () => {
+    const store = useAppStore.getState()
+    for (const x of [117.1, 117.2, 117.3, 117.4]) await store.addWaypoint(x, 24.31)
+    await store.setWaypointMode(0, 'ferry')
+    await store.setWaypointMode(1, 'cycle-frontage')
+    await store.setWaypointMode(2, 'freehand')
+    await store.setWaypointMode(3, 'cycle-main')
+    await store.reorderWaypoints(1, 3)
+    expect(useAppStore.getState().legs.map((l) => l.mode)).toEqual(['ferry', 'freehand', 'cycle-main'])
+    expect(useAppStore.getState().waypoints[2].nextMode).toBeUndefined()
+    store.undoPlanner()
+    expect(useAppStore.getState().waypoints[3].nextMode).toBe('cycle-main')
+  })
+
+  it('switches complete legs independently and restores original distances, altitude and export geometry on undo', async () => {
+    const store = useAppStore.getState()
+    for (const lon of [118.10, 118.20, 118.30]) await store.addWaypoint(lon, 24.20)
+    const originals = useAppStore.getState().legs
+    const legs = originals.map((leg, i) => {
+      const a = leg.coordinates[0], b = leg.coordinates.at(-1)!
+      const midpoint: Coord = [(a[0] + b[0]) / 2, a[1] + 0.01 * (i + 1), 80]
+      const path = { ...routeGeometry(leg), coordinates: [a, midpoint, b], distanceM: 12000 + i * 2000,
+        ascentM: 140, descentM: 145, parts: [{ startIndex: 0, endIndex: 2, source: 'local-brouter' as const }] }
+      const review: RouteReview = { reason: 'structure', label: '桥隧核对', amapUrl: '', options: [], alternatives: [
+        { id: '0-first', source: 'amap', section: 0, anchor: [midpoint[0], midpoint[1]], path }
+      ] }
+      return { ...leg, review }
+    })
+    useAppStore.setState({ legs, undoStack: [], redoStack: [] })
+    store.selectRouteAlternative(legs[0].id, 'does-not-exist')
+    expect(useAppStore.getState().undoStack).toHaveLength(0)
+    store.selectRouteAlternative(legs[0].id, '0-first')
+    store.selectRouteAlternative(legs[1].id, '0-first')
+    const selected = store.getRoutePlan()
+    expect(selected.totalDistanceM).toBe(26000)
+    expect(selected.totalAscentM).toBe(280)
+    expect(selected.legs.map((l) => l.selectedAlternativeId)).toEqual(['0-first', '0-first'])
+    expect(selected.waypoints).toHaveLength(3)
+    expect(buildRouteGeoJson(selected).features[0].geometry).toEqual({
+      type: 'LineString', coordinates: legs[0].review.alternatives![0].path.coordinates
+    })
+    expect(buildRouteGpxXml(selected)).toContain('lat="24.2100000"')
+    store.selectRouteAlternative(legs[0].id)
+    expect(store.getRoutePlan().legs[0].coordinates).toEqual(originals[0].coordinates)
+    expect(store.getRoutePlan().legs[1].selectedAlternativeId).toBe('0-first')
+    store.undoPlanner()
+    expect(store.getRoutePlan().totalDistanceM).toBe(26000)
+    store.redoPlanner()
+    expect(store.getRoutePlan().totalDistanceM).toBe(originals[0].distanceM + 14000)
+    expect(computeRouteCalls).toBe(2)
   })
 
   it('handles 30 waypoints + 15-leg merge + O(1) start/end/middle deletions without O(N) re-routing or straight-line collapse', async () => {
@@ -153,6 +343,8 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
         )
       }
       const mySeq = ++callSeq
+      const [start, end] = new URL(url).searchParams.get('lonlats')!.split('|')
+        .map((point) => point.split(',').map(Number))
       return new Promise((resolve, reject) => {
         const signal = init?.signal
         if (signal?.aborted) {
@@ -171,13 +363,18 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
             features: [
               {
                 type: 'Feature',
-                properties: {},
+                properties: {
+                  messages: [
+                    ['Longitude', 'Latitude', 'Elevation', 'Distance', 'CostPerKm', 'ElevCost', 'TurnCost', 'NodeCost', 'InitialCost', 'WayTags'],
+                    [Math.round(end[0] * 1e6), Math.round(end[1] * 1e6), 45, 1800, 1100, 0, 0, 0, 0, 'highway=tertiary']
+                  ]
+                },
                 geometry: {
                   type: 'LineString',
                   coordinates: [
-                    [116.39, 39.9, 40],
-                    [116.395 + mySeq * 0.001, 39.905, 42],
-                    [116.4, 39.91, 45]
+                    [start[0], start[1], 40],
+                    [(start[0] + end[0]) / 2 + mySeq * 0.0001, (start[1] + end[1]) / 2, 42],
+                    [end[0], end[1], 45]
                   ]
                 }
               }
@@ -209,6 +406,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     expect(abortedCount).toBe(9)
     expect(completed.length).toBe(1)
     expect(completed[0].coordinatesList[0].length).toBe(3)
+    expect(completed[0].coordinatesList[0].at(-1)).toEqual([116.418, 39.91, 45])
     expect(profileCalls).toBe(0)
     expect(fetchSpy).toHaveBeenCalled()
   })
@@ -648,7 +846,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     expect(useAppStore.getState().legs[0].risks?.length).toBe(1)
 
     // Retry direct-fallback leg -> resolves via online-brouter and clears isDirectFallback
-    await useAppStore.getState().setLegMode(0, 'cycle-main')
+    await useAppStore.getState().setLegMode(0, 'cycle-frontage')
     expect(useAppStore.getState().legs[0].isDirectFallback).toBeUndefined()
     expect(useAppStore.getState().legs[0].risks?.length).toBe(1)
 
@@ -716,6 +914,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
       roadplan: mockApi
     }
 
+    useAppStore.getState().setDefaultRoutingMode('cycle-frontage')
     await useAppStore.getState().addWaypoint(121.46006, 31.14098, '上海')
     // Start Leg 0 without awaiting (simulating 189km leg still routing while user clicks climb pref)
     const addPromise = useAppStore.getState().addWaypoint(119.84672, 30.15671, '富阳')
@@ -760,6 +959,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
       roadplan: mockApi
     }
 
+    useAppStore.getState().setDefaultRoutingMode('cycle-frontage')
     await useAppStore.getState().addWaypoint(121.46, 31.14, 'Start')
     await useAppStore.getState().addWaypoint(119.84, 30.15, 'Mid')
     await useAppStore.getState().addWaypoint(118.63, 29.41, 'End')

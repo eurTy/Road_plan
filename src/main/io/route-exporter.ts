@@ -10,9 +10,12 @@ import {
   bearingRadians,
   computeDistanceAlongRouteMeters,
   detectSteepGradeRisks,
-  fastHaversineMeters
+  fastHaversineMeters,
+  navigationExportIssue
 } from '../../shared/geo'
 import { CUE_TYPE_META } from '../../shared/opacity'
+import { measureCompletedRoutes, projectOnCompletedRoute } from '../../shared/route-measurements'
+import { ferryStatus } from '../../shared/route-ferry'
 import type { Coord, CuePoint, RoutePlan } from '../../shared/types'
 
 export type ExportNavCueType = CuePoint['type'] | 'left' | 'right'
@@ -68,6 +71,8 @@ function escapeXml(str: string): string {
 }
 
 function flattenRouteCoords(plan: RoutePlan): Coord[] {
+  const issue = navigationExportIssue(plan.legs)
+  if (issue) throw new Error(issue)
   const all: Coord[] = []
   for (const leg of plan.legs) {
     for (let i = 0; i < leg.coordinates.length; i++) {
@@ -106,6 +111,7 @@ function sampleCoordAtDist(coords: Coord[], cumDist: number[], targetDist: numbe
  * from route geometry & elevation, deduplicated against user manual `plan.cuePoints`.
  */
 export function generateAutoNavigationCuePoints(plan: RoutePlan): ExportNavCuePoint[] {
+  if (navigationExportIssue(plan.legs)) return []
   const coords = flattenRouteCoords(plan)
   if (coords.length < 3) return []
 
@@ -351,14 +357,22 @@ export function buildRouteFitBytes(plan: RoutePlan): Uint8Array {
 }
 
 export function buildRouteGeoJson(plan: RoutePlan): GeoJSON.FeatureCollection {
+  const measurements = measureCompletedRoutes(plan.legs)
   const features: GeoJSON.Feature[] = plan.legs.map((leg, idx) => ({
     type: 'Feature',
     properties: {
       legIndex: idx,
       mode: leg.mode,
-      distanceM: leg.distanceM,
-      ascentM: leg.ascentM,
-      descentM: leg.descentM
+      distanceM: measurements.legs[idx].distanceM,
+      ascentM: measurements.legs[idx].ascentM,
+      descentM: measurements.legs[idx].descentM,
+      pending: !!leg.isPending,
+      directFallback: !!leg.isDirectFallback,
+      auditIncomplete: !!leg.auditIncomplete,
+      parts: leg.parts,
+      ferryStatus: ferryStatus(leg),
+      risks: leg.risks,
+      warning: leg.warning
     },
     geometry: {
       type: 'LineString',
@@ -366,7 +380,12 @@ export function buildRouteGeoJson(plan: RoutePlan): GeoJSON.FeatureCollection {
     }
   }))
 
-  for (const cp of getAllExportCuePoints(plan)) {
+  // The draft keeps its control geometry for recovery. Do not generate turns
+  // or claim mileage on an uncomputed connection.
+  const cues = navigationExportIssue(plan.legs) ? plan.cuePoints.map((cp) => ({
+    ...cp, distanceM: projectOnCompletedRoute(plan.legs, cp.lon, cp.lat)?.distanceM ?? 0
+  })) : getAllExportCuePoints(plan)
+  for (const cp of cues) {
     features.push({
       type: 'Feature',
       properties: {
@@ -392,6 +411,8 @@ export function exportRouteToFile(
   format: 'gpx' | 'fit' | 'geojson',
   outputPath: string
 ): void {
+  const issue = format === 'geojson' ? undefined : navigationExportIssue(plan.legs)
+  if (issue) throw new Error(issue)
   if (format === 'gpx') {
     fs.writeFileSync(outputPath, buildRouteGpxXml(plan), 'utf8')
   } else if (format === 'fit') {

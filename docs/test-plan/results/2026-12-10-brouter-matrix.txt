@@ -1,0 +1,149 @@
+BRouter 1.7.10 / RoadPlan 6232e0a / Dreieich PBF fixture / 2026-12-10 Asia/Shanghai
+No elevation data: segments. Same graph with simulated elevations: hill-segments.
+OK: MATRIX|terrain|scenario|profile|OK|distance_m|ascent_m|plain_ascent_m|cost|geometry_hash|elapsed_ms
+FAIL: MATRIX|terrain|scenario|profile|FAIL|engine_message|elapsed_ms
+Geometry hash compares vertices across profiles for the same scenario and fixture.
+MATRIX|segments|cross-tile|main-road/flat|OK|710|0|0|1143|f6364ac8|245
+MATRIX|segments|cross-tile|main-road/balanced|OK|710|0|0|1143|f6364ac8|25
+MATRIX|segments|cross-tile|main-road/climber|OK|710|0|0|1143|f6364ac8|19
+MATRIX|segments|cross-tile|frontage-first/flat|OK|710|0|0|914|f6364ac8|15
+MATRIX|segments|cross-tile|frontage-first/balanced|OK|710|0|0|914|f6364ac8|31
+MATRIX|segments|cross-tile|frontage-first/climber|OK|710|0|0|914|f6364ac8|30
+MATRIX|segments|cross-tile-reverse|main-road/flat|OK|716|0|0|1044|de0ae68|20
+MATRIX|segments|cross-tile-reverse|main-road/balanced|OK|716|0|0|1044|de0ae68|20
+MATRIX|segments|cross-tile-reverse|main-road/climber|OK|716|0|0|1044|de0ae68|15
+MATRIX|segments|cross-tile-reverse|frontage-first/flat|OK|716|0|0|853|de0ae68|13
+MATRIX|segments|cross-tile-reverse|frontage-first/balanced|OK|716|0|0|853|de0ae68|15
+MATRIX|segments|cross-tile-reverse|frontage-first/climber|OK|716|0|0|853|de0ae68|12
+MATRIX|segments|west-east|main-road/flat|OK|1401|0|0|3072|8109561b|15
+MATRIX|segments|west-east|main-road/balanced|OK|1401|0|0|3072|8109561b|18
+MATRIX|segments|west-east|main-road/climber|OK|1401|0|0|3072|8109561b|28
+MATRIX|segments|west-east|frontage-first/flat|OK|1401|0|0|2543|8109561b|18
+MATRIX|segments|west-east|frontage-first/balanced|OK|1401|0|0|2543|8109561b|34
+MATRIX|segments|west-east|frontage-first/climber|OK|1401|0|0|2543|8109561b|35
+MATRIX|segments|east-west|main-road/flat|OK|1374|0|0|2872|d8c39d56|34
+MATRIX|segments|east-west|main-road/balanced|OK|1374|0|0|2872|d8c39d56|19
+MATRIX|segments|east-west|main-road/climber|OK|1374|0|0|2872|d8c39d56|23
+MATRIX|segments|east-west|frontage-first/flat|OK|1374|0|0|2350|d8c39d56|19
+MATRIX|segments|east-west|frontage-first/balanced|OK|1374|0|0|2350|d8c39d56|17
+MATRIX|segments|east-west|frontage-first/climber|OK|1374|0|0|2350|d8c39d56|19
+MATRIX|segments|central-connector|main-road/flat|OK|1169|0|0|2185|b198726d|20
+MATRIX|segments|central-connector|main-road/balanced|OK|1169|0|0|2185|b198726d|17
+MATRIX|segments|central-connector|main-road/climber|OK|1169|0|0|2185|b198726d|18
+MATRIX|segments|central-connector|frontage-first/flat|OK|1169|0|0|1875|b198726d|16
+MATRIX|segments|central-connector|frontage-first/balanced|OK|1169|0|0|1875|b198726d|18
+MATRIX|segments|central-connector|frontage-first/climber|OK|1169|0|0|1875|b198726d|20
+MATRIX|segments|forest-edge|main-road/flat|OK|2684|0|0|5208|67a042c9|32
+MATRIX|segments|forest-edge|main-road/balanced|OK|2684|0|0|5208|67a042c9|19
+MATRIX|segments|forest-edge|main-road/climber|OK|2684|0|0|5208|67a042c9|18
+MATRIX|segments|forest-edge|frontage-first/flat|OK|1645|0|0|4352|95c50ac0|16
+MATRIX|segments|forest-edge|frontage-first/balanced|OK|1645|0|0|4352|95c50ac0|18
+MATRIX|segments|forest-edge|frontage-first/climber|OK|1645|0|0|4352|95c50ac0|18
+MATRIX|segments|north-to-south|main-road/flat|OK|2446|0|0|7054|a9a5fa0a|23
+MATRIX|segments|north-to-south|main-road/balanced|OK|2446|0|0|7054|a9a5fa0a|31
+MATRIX|segments|north-to-south|main-road/climber|OK|2446|0|0|7054|a9a5fa0a|45
+MATRIX|segments|north-to-south|frontage-first/flat|OK|2446|0|0|5639|a9a5fa0a|29
+MATRIX|segments|north-to-south|frontage-first/balanced|OK|2446|0|0|5639|a9a5fa0a|57
+MATRIX|segments|north-to-south|frontage-first/climber|OK|2446|0|0|5639|a9a5fa0a|48
+MATRIX|segments|diagonal|main-road/flat|OK|1361|0|0|2335|90f52e9|83
+MATRIX|segments|diagonal|main-road/balanced|OK|1361|0|0|2335|90f52e9|68
+MATRIX|segments|diagonal|main-road/climber|OK|1361|0|0|2335|90f52e9|49
+MATRIX|segments|diagonal|frontage-first/flat|OK|1361|0|0|1951|90f52e9|69
+MATRIX|segments|diagonal|frontage-first/balanced|OK|1361|0|0|1951|90f52e9|46
+MATRIX|segments|diagonal|frontage-first/climber|OK|1361|0|0|1951|90f52e9|47
+MATRIX|segments|bend|main-road/flat|OK|1377|0|0|2337|99f6fd89|31
+MATRIX|segments|bend|main-road/balanced|OK|1377|0|0|2337|99f6fd89|24
+MATRIX|segments|bend|main-road/climber|OK|1377|0|0|2337|99f6fd89|16
+MATRIX|segments|bend|frontage-first/flat|OK|1377|0|0|2013|99f6fd89|30
+MATRIX|segments|bend|frontage-first/balanced|OK|1377|0|0|2013|99f6fd89|36
+MATRIX|segments|bend|frontage-first/climber|OK|1377|0|0|2013|99f6fd89|19
+MATRIX|segments|via-chain|main-road/flat|OK|2339|0|0|4294|86b5373a|97
+MATRIX|segments|via-chain|main-road/balanced|OK|2339|0|0|4294|86b5373a|39
+MATRIX|segments|via-chain|main-road/climber|OK|2339|0|0|4294|86b5373a|39
+MATRIX|segments|via-chain|frontage-first/flat|OK|2339|0|0|3762|86b5373a|47
+MATRIX|segments|via-chain|frontage-first/balanced|OK|2339|0|0|3762|86b5373a|37
+MATRIX|segments|via-chain|frontage-first/climber|OK|2339|0|0|3762|86b5373a|35
+MATRIX|segments|out-and-back|main-road/flat|OK|2345|0|0|4553|6bef9f23|18
+MATRIX|segments|out-and-back|main-road/balanced|OK|2345|0|0|4553|6bef9f23|20
+MATRIX|segments|out-and-back|main-road/climber|OK|2345|0|0|4553|6bef9f23|21
+MATRIX|segments|out-and-back|frontage-first/flat|OK|2345|0|0|3927|6bef9f23|21
+MATRIX|segments|out-and-back|frontage-first/balanced|OK|2345|0|0|3927|6bef9f23|23
+MATRIX|segments|out-and-back|frontage-first/climber|OK|2345|0|0|3927|6bef9f23|23
+MATRIX|segments|outside-fixture|main-road/flat|FAIL|datafile E15_N45.rd5 not found|10
+MATRIX|segments|outside-fixture|main-road/balanced|FAIL|datafile E15_N45.rd5 not found|5
+MATRIX|segments|outside-fixture|main-road/climber|FAIL|datafile E15_N45.rd5 not found|6
+MATRIX|segments|outside-fixture|frontage-first/flat|FAIL|datafile E15_N45.rd5 not found|5
+MATRIX|segments|outside-fixture|frontage-first/balanced|FAIL|datafile E15_N45.rd5 not found|5
+MATRIX|segments|outside-fixture|frontage-first/climber|FAIL|datafile E15_N45.rd5 not found|5
+MATRIX|hill-segments|cross-tile|main-road/flat|OK|710|17|-37|3452|f6364ac8|19
+MATRIX|hill-segments|cross-tile|main-road/balanced|OK|710|17|-37|2219|f6364ac8|9
+MATRIX|hill-segments|cross-tile|main-road/climber|OK|710|17|-37|1472|f6364ac8|10
+MATRIX|hill-segments|cross-tile|frontage-first/flat|OK|710|17|-37|3223|f6364ac8|15
+MATRIX|hill-segments|cross-tile|frontage-first/balanced|OK|710|17|-37|2116|f6364ac8|11
+MATRIX|hill-segments|cross-tile|frontage-first/climber|OK|710|17|-37|1241|f6364ac8|14
+MATRIX|hill-segments|cross-tile-reverse|main-road/flat|OK|716|41|25|5448|de0ae68|12
+MATRIX|hill-segments|cross-tile-reverse|main-road/balanced|OK|716|41|25|2849|de0ae68|11
+MATRIX|hill-segments|cross-tile-reverse|main-road/climber|OK|716|41|25|1395|de0ae68|19
+MATRIX|hill-segments|cross-tile-reverse|frontage-first/flat|OK|716|41|25|5256|de0ae68|15
+MATRIX|hill-segments|cross-tile-reverse|frontage-first/balanced|OK|716|41|25|2681|de0ae68|12
+MATRIX|hill-segments|cross-tile-reverse|frontage-first/climber|OK|716|41|25|1205|de0ae68|27
+MATRIX|hill-segments|west-east|main-road/flat|OK|1607|89|-4|18951|e61f3fb8|24
+MATRIX|hill-segments|west-east|main-road/balanced|OK|1607|89|-4|10611|e61f3fb8|18
+MATRIX|hill-segments|west-east|main-road/climber|OK|1607|89|-4|5537|e61f3fb8|17
+MATRIX|hill-segments|west-east|frontage-first/flat|OK|1607|89|-4|18302|e61f3fb8|39
+MATRIX|hill-segments|west-east|frontage-first/balanced|OK|1607|89|-4|10317|e61f3fb8|18
+MATRIX|hill-segments|west-east|frontage-first/climber|OK|1607|89|-4|4888|e61f3fb8|18
+MATRIX|hill-segments|east-west|main-road/flat|OK|1660|87|-3|18665|5ebbe938|12
+MATRIX|hill-segments|east-west|main-road/balanced|OK|1660|87|-3|10752|5ebbe938|15
+MATRIX|hill-segments|east-west|main-road/climber|OK|1374|98|-3|5450|d8c39d56|20
+MATRIX|hill-segments|east-west|frontage-first/flat|OK|1660|87|-3|17915|5ebbe938|12
+MATRIX|hill-segments|east-west|frontage-first/balanced|OK|1660|87|-3|10355|5ebbe938|13
+MATRIX|hill-segments|east-west|frontage-first/climber|OK|1374|98|-3|4854|d8c39d56|13
+MATRIX|hill-segments|central-connector|main-road/flat|OK|1455|26|-75|11020|ef16efcf|14
+MATRIX|hill-segments|central-connector|main-road/balanced|OK|1455|26|-75|6895|ef16efcf|14
+MATRIX|hill-segments|central-connector|main-road/climber|OK|1169|37|-75|3786|b198726d|13
+MATRIX|hill-segments|central-connector|frontage-first/flat|OK|1455|26|-75|10575|ef16efcf|12
+MATRIX|hill-segments|central-connector|frontage-first/balanced|OK|1455|26|-75|6844|ef16efcf|12
+MATRIX|hill-segments|central-connector|frontage-first/climber|OK|1169|37|-75|3476|b198726d|12
+MATRIX|hill-segments|forest-edge|main-road/flat|OK|2912|95|59|18783|afad967b|15
+MATRIX|hill-segments|forest-edge|main-road/balanced|OK|2912|95|59|11458|afad967b|14
+MATRIX|hill-segments|forest-edge|main-road/climber|OK|2688|106|59|6984|6be64529|16
+MATRIX|hill-segments|forest-edge|frontage-first/flat|OK|2912|95|59|17952|afad967b|19
+MATRIX|hill-segments|forest-edge|frontage-first/balanced|OK|2912|95|59|10781|afad967b|17
+MATRIX|hill-segments|forest-edge|frontage-first/climber|OK|2772|106|59|6138|242ac9e4|16
+MATRIX|hill-segments|north-to-south|main-road/flat|OK|2666|22|7|12148|b6d47769|13
+MATRIX|hill-segments|north-to-south|main-road/balanced|OK|2666|22|7|10726|b6d47769|14
+MATRIX|hill-segments|north-to-south|main-road/climber|OK|2666|22|7|9525|b6d47769|15
+MATRIX|hill-segments|north-to-south|frontage-first/flat|OK|2750|22|7|10230|97a5d895|13
+MATRIX|hill-segments|north-to-south|frontage-first/balanced|OK|2750|22|7|8819|97a5d895|12
+MATRIX|hill-segments|north-to-south|frontage-first/climber|OK|2750|22|7|7802|97a5d895|12
+MATRIX|hill-segments|diagonal|main-road/flat|OK|1567|94|59|15458|a0f741ac|15
+MATRIX|hill-segments|diagonal|main-road/balanced|OK|1567|94|59|8133|a0f741ac|17
+MATRIX|hill-segments|diagonal|main-road/climber|OK|1567|94|59|3873|a0f741ac|16
+MATRIX|hill-segments|diagonal|frontage-first/flat|OK|1567|94|59|15031|a0f741ac|18
+MATRIX|hill-segments|diagonal|frontage-first/balanced|OK|1567|94|59|7860|a0f741ac|19
+MATRIX|hill-segments|diagonal|frontage-first/climber|OK|1567|94|59|3449|a0f741ac|20
+MATRIX|hill-segments|bend|main-road/flat|OK|1743|108|81|17277|e32d11e3|23
+MATRIX|hill-segments|bend|main-road/balanced|OK|1377|119|81|9400|99f6fd89|17
+MATRIX|hill-segments|bend|main-road/climber|OK|1377|119|81|4089|99f6fd89|12
+MATRIX|hill-segments|bend|frontage-first/flat|OK|1820|108|81|16768|f29296d7|12
+MATRIX|hill-segments|bend|frontage-first/balanced|OK|1820|108|81|8957|f29296d7|10
+MATRIX|hill-segments|bend|frontage-first/climber|OK|1377|119|81|3769|99f6fd89|12
+MATRIX|hill-segments|via-chain|main-road/flat|OK|2545|145|50|25229|ff7d4f3d|31
+MATRIX|hill-segments|via-chain|main-road/balanced|OK|2545|145|50|13559|ff7d4f3d|32
+MATRIX|hill-segments|via-chain|main-road/climber|OK|2545|145|50|6712|ff7d4f3d|28
+MATRIX|hill-segments|via-chain|frontage-first/flat|OK|2545|145|50|24656|ff7d4f3d|35
+MATRIX|hill-segments|via-chain|frontage-first/balanced|OK|2545|145|50|13250|ff7d4f3d|30
+MATRIX|hill-segments|via-chain|frontage-first/climber|OK|2545|145|50|6137|ff7d4f3d|27
+MATRIX|hill-segments|out-and-back|main-road/flat|OK|2837|123|3|27442|4b86f7a6|18
+MATRIX|hill-segments|out-and-back|main-road/balanced|OK|2837|123|3|15388|4b86f7a6|17
+MATRIX|hill-segments|out-and-back|main-road/climber|OK|2551|134|3|7724|5d797c48|16
+MATRIX|hill-segments|out-and-back|frontage-first/flat|OK|2837|123|3|26638|4b86f7a6|19
+MATRIX|hill-segments|out-and-back|frontage-first/balanced|OK|2837|123|3|15096|4b86f7a6|22
+MATRIX|hill-segments|out-and-back|frontage-first/climber|OK|2551|134|3|7058|5d797c48|19
+MATRIX|hill-segments|outside-fixture|main-road/flat|FAIL|datafile E15_N45.rd5 not found|4
+MATRIX|hill-segments|outside-fixture|main-road/balanced|FAIL|datafile E15_N45.rd5 not found|4
+MATRIX|hill-segments|outside-fixture|main-road/climber|FAIL|datafile E15_N45.rd5 not found|4
+MATRIX|hill-segments|outside-fixture|frontage-first/flat|FAIL|datafile E15_N45.rd5 not found|4
+MATRIX|hill-segments|outside-fixture|frontage-first/balanced|FAIL|datafile E15_N45.rd5 not found|4
+MATRIX|hill-segments|outside-fixture|frontage-first/climber|FAIL|datafile E15_N45.rd5 not found|4

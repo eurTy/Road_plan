@@ -1,0 +1,1168 @@
+{
+  "seed": 20261211,
+  "generator": "LCG-32 (1664525, 1013904223), order by node ID",
+  "minSeparationKm": 2.2,
+  "boxes": {
+    "xiamen_old": [
+      118.077,
+      24.458,
+      118.09,
+      24.472
+    ],
+    "xiamen_island": [
+      118.11,
+      24.495,
+      118.127,
+      24.505
+    ],
+    "xiamen_haicang": [
+      118.025,
+      24.478,
+      118.039,
+      24.491
+    ],
+    "xiamen_jimei": [
+      118.087,
+      24.556,
+      118.103,
+      24.573
+    ],
+    "quanzhou_center": [
+      118.587,
+      24.905,
+      118.602,
+      24.92
+    ],
+    "quanzhou_jinjiang": [
+      118.578,
+      24.834,
+      118.592,
+      24.848
+    ],
+    "quanzhou_luoyang": [
+      118.694,
+      24.963,
+      118.706,
+      24.976
+    ],
+    "quanzhou_west": [
+      118.556,
+      24.911,
+      118.572,
+      24.923
+    ]
+  },
+  "pools": {
+    "xiamen_old": 461,
+    "xiamen_island": 291,
+    "xiamen_haicang": 246,
+    "xiamen_jimei": 254,
+    "quanzhou_center": 553,
+    "quanzhou_jinjiang": 93,
+    "quanzhou_luoyang": 19,
+    "quanzhou_west": 528
+  },
+  "tiles": [
+    "E115_N20.rd5"
+  ],
+  "samples": [
+    {
+      "name": "xiamen-01",
+      "region": "xiamen",
+      "kind": "同岛",
+      "points": [
+        [
+          118.0871593,
+          24.4596357
+        ],
+        [
+          118.1140308,
+          24.4983442
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 4085326194,
+          "coordinate": [
+            118.0871593,
+            24.4596357
+          ],
+          "way": "402318779",
+          "road": "",
+          "highway": "residential",
+          "cell": "xiamen_old",
+          "eligible": 461
+        },
+        {
+          "id": 2154496768,
+          "coordinate": [
+            118.1140308,
+            24.4983442
+          ],
+          "way": "128827055",
+          "road": "",
+          "highway": "residential",
+          "cell": "xiamen_island",
+          "eligible": 291
+        }
+      ]
+    },
+    {
+      "name": "xiamen-02",
+      "region": "xiamen",
+      "kind": "跨海湾",
+      "points": [
+        [
+          118.0892463,
+          24.4593699
+        ],
+        [
+          118.0339927,
+          24.4907133
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 4663173651,
+          "coordinate": [
+            118.0892463,
+            24.4593699
+          ],
+          "way": "653041510",
+          "road": "",
+          "highway": "unclassified",
+          "cell": "xiamen_old",
+          "eligible": 461
+        },
+        {
+          "id": 2024642239,
+          "coordinate": [
+            118.0339927,
+            24.4907133
+          ],
+          "way": "191900612",
+          "road": "滨湖北路",
+          "highway": "tertiary",
+          "cell": "xiamen_haicang",
+          "eligible": 246
+        }
+      ]
+    },
+    {
+      "name": "xiamen-03",
+      "region": "xiamen",
+      "kind": "跨海湾",
+      "points": [
+        [
+          118.0948349,
+          24.559355
+        ],
+        [
+          118.1113282,
+          24.4955264
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 10669034821,
+          "coordinate": [
+            118.0948349,
+            24.559355
+          ],
+          "way": "1146408929",
+          "road": "海堤路",
+          "highway": "secondary",
+          "cell": "xiamen_jimei",
+          "eligible": 254
+        },
+        {
+          "id": 1422597875,
+          "coordinate": [
+            118.1113282,
+            24.4955264
+          ],
+          "way": "128827025",
+          "road": "",
+          "highway": "residential",
+          "cell": "xiamen_island",
+          "eligible": 291
+        }
+      ]
+    },
+    {
+      "name": "xiamen-04",
+      "region": "xiamen",
+      "kind": "三点",
+      "points": [
+        [
+          118.0884152,
+          24.5657676
+        ],
+        [
+          118.0830865,
+          24.4660475
+        ],
+        [
+          118.0310216,
+          24.4792754
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 8413488512,
+          "coordinate": [
+            118.0884152,
+            24.5657676
+          ],
+          "way": "906002421",
+          "road": "",
+          "highway": "cycleway",
+          "cell": "xiamen_jimei",
+          "eligible": 254
+        },
+        {
+          "id": 1223211364,
+          "coordinate": [
+            118.0830865,
+            24.4660475
+          ],
+          "way": "179613749",
+          "road": "豆仔尾路",
+          "highway": "tertiary",
+          "cell": "xiamen_old",
+          "eligible": 461
+        },
+        {
+          "id": 2712384467,
+          "coordinate": [
+            118.0310216,
+            24.4792754
+          ],
+          "way": "191903071",
+          "road": "滨湖路",
+          "highway": "secondary",
+          "cell": "xiamen_haicang",
+          "eligible": 246
+        }
+      ]
+    },
+    {
+      "name": "quanzhou-05",
+      "region": "quanzhou",
+      "kind": "同岸",
+      "points": [
+        [
+          118.5690049,
+          24.9128732
+        ],
+        [
+          118.5964006,
+          24.9131246
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 14142785490,
+          "coordinate": [
+            118.5690049,
+            24.9128732
+          ],
+          "way": "1554554683",
+          "road": "",
+          "highway": "cycleway",
+          "cell": "quanzhou_west",
+          "eligible": 528
+        },
+        {
+          "id": 14379666477,
+          "coordinate": [
+            118.5964006,
+            24.9131246
+          ],
+          "way": "1579674814",
+          "road": "",
+          "highway": "residential",
+          "cell": "quanzhou_center",
+          "eligible": 453
+        }
+      ]
+    },
+    {
+      "name": "quanzhou-06",
+      "region": "quanzhou",
+      "kind": "跨晋江",
+      "points": [
+        [
+          118.5978521,
+          24.9190142
+        ],
+        [
+          118.5844077,
+          24.8474312
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 14125790471,
+          "coordinate": [
+            118.5978521,
+            24.9190142
+          ],
+          "way": "294840479",
+          "road": "崇福路",
+          "highway": "tertiary",
+          "cell": "quanzhou_center",
+          "eligible": 553
+        },
+        {
+          "id": 6210697503,
+          "coordinate": [
+            118.5844077,
+            24.8474312
+          ],
+          "way": "663542374",
+          "road": "绿洲路",
+          "highway": "secondary",
+          "cell": "quanzhou_jinjiang",
+          "eligible": 93
+        }
+      ]
+    },
+    {
+      "name": "quanzhou-07",
+      "region": "quanzhou",
+      "kind": "跨洛阳江",
+      "points": [
+        [
+          118.7053131,
+          24.9750593
+        ],
+        [
+          118.5985877,
+          24.9096313
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 5810391569,
+          "coordinate": [
+            118.7053131,
+            24.9750593
+          ],
+          "way": "614226004",
+          "road": "",
+          "highway": "unclassified",
+          "cell": "quanzhou_luoyang",
+          "eligible": 19
+        },
+        {
+          "id": 2285727358,
+          "coordinate": [
+            118.5985877,
+            24.9096313
+          ],
+          "way": "966401728",
+          "road": "湖心街",
+          "highway": "secondary",
+          "cell": "quanzhou_center",
+          "eligible": 553
+        }
+      ]
+    },
+    {
+      "name": "quanzhou-08",
+      "region": "quanzhou",
+      "kind": "三点",
+      "points": [
+        [
+          118.5809267,
+          24.8354765
+        ],
+        [
+          118.587844,
+          24.9129336
+        ],
+        [
+          118.7051017,
+          24.9636394
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 3358918594,
+          "coordinate": [
+            118.5809267,
+            24.8354765
+          ],
+          "way": "650129865",
+          "road": "",
+          "highway": "primary",
+          "cell": "quanzhou_jinjiang",
+          "eligible": 93
+        },
+        {
+          "id": 11083911090,
+          "coordinate": [
+            118.587844,
+            24.9129336
+          ],
+          "way": "1194043362",
+          "road": "玉犀巷",
+          "highway": "residential",
+          "cell": "quanzhou_center",
+          "eligible": 553
+        },
+        {
+          "id": 5810391400,
+          "coordinate": [
+            118.7051017,
+            24.9636394
+          ],
+          "way": "1269228884",
+          "road": "",
+          "highway": "tertiary",
+          "cell": "quanzhou_luoyang",
+          "eligible": 19
+        }
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "name": "xiamen-01-main",
+      "region": "xiamen",
+      "kind": "同岛",
+      "points": [
+        [
+          118.0871593,
+          24.4596357
+        ],
+        [
+          118.1140308,
+          24.4983442
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 4085326194,
+          "coordinate": [
+            118.0871593,
+            24.4596357
+          ],
+          "way": "402318779",
+          "road": "",
+          "highway": "residential",
+          "cell": "xiamen_old",
+          "eligible": 461
+        },
+        {
+          "id": 2154496768,
+          "coordinate": [
+            118.1140308,
+            24.4983442
+          ],
+          "way": "128827055",
+          "road": "",
+          "highway": "residential",
+          "cell": "xiamen_island",
+          "eligible": 291
+        }
+      ],
+      "mode": "cycle-main"
+    },
+    {
+      "name": "xiamen-01-side",
+      "region": "xiamen",
+      "kind": "同岛",
+      "points": [
+        [
+          118.0871593,
+          24.4596357
+        ],
+        [
+          118.1140308,
+          24.4983442
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 4085326194,
+          "coordinate": [
+            118.0871593,
+            24.4596357
+          ],
+          "way": "402318779",
+          "road": "",
+          "highway": "residential",
+          "cell": "xiamen_old",
+          "eligible": 461
+        },
+        {
+          "id": 2154496768,
+          "coordinate": [
+            118.1140308,
+            24.4983442
+          ],
+          "way": "128827055",
+          "road": "",
+          "highway": "residential",
+          "cell": "xiamen_island",
+          "eligible": 291
+        }
+      ],
+      "mode": "cycle-frontage"
+    },
+    {
+      "name": "xiamen-02-main",
+      "region": "xiamen",
+      "kind": "跨海湾",
+      "points": [
+        [
+          118.0892463,
+          24.4593699
+        ],
+        [
+          118.0339927,
+          24.4907133
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 4663173651,
+          "coordinate": [
+            118.0892463,
+            24.4593699
+          ],
+          "way": "653041510",
+          "road": "",
+          "highway": "unclassified",
+          "cell": "xiamen_old",
+          "eligible": 461
+        },
+        {
+          "id": 2024642239,
+          "coordinate": [
+            118.0339927,
+            24.4907133
+          ],
+          "way": "191900612",
+          "road": "滨湖北路",
+          "highway": "tertiary",
+          "cell": "xiamen_haicang",
+          "eligible": 246
+        }
+      ],
+      "mode": "cycle-main"
+    },
+    {
+      "name": "xiamen-02-side",
+      "region": "xiamen",
+      "kind": "跨海湾",
+      "points": [
+        [
+          118.0892463,
+          24.4593699
+        ],
+        [
+          118.0339927,
+          24.4907133
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 4663173651,
+          "coordinate": [
+            118.0892463,
+            24.4593699
+          ],
+          "way": "653041510",
+          "road": "",
+          "highway": "unclassified",
+          "cell": "xiamen_old",
+          "eligible": 461
+        },
+        {
+          "id": 2024642239,
+          "coordinate": [
+            118.0339927,
+            24.4907133
+          ],
+          "way": "191900612",
+          "road": "滨湖北路",
+          "highway": "tertiary",
+          "cell": "xiamen_haicang",
+          "eligible": 246
+        }
+      ],
+      "mode": "cycle-frontage"
+    },
+    {
+      "name": "xiamen-03-main",
+      "region": "xiamen",
+      "kind": "跨海湾",
+      "points": [
+        [
+          118.0948349,
+          24.559355
+        ],
+        [
+          118.1113282,
+          24.4955264
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 10669034821,
+          "coordinate": [
+            118.0948349,
+            24.559355
+          ],
+          "way": "1146408929",
+          "road": "海堤路",
+          "highway": "secondary",
+          "cell": "xiamen_jimei",
+          "eligible": 254
+        },
+        {
+          "id": 1422597875,
+          "coordinate": [
+            118.1113282,
+            24.4955264
+          ],
+          "way": "128827025",
+          "road": "",
+          "highway": "residential",
+          "cell": "xiamen_island",
+          "eligible": 291
+        }
+      ],
+      "mode": "cycle-main"
+    },
+    {
+      "name": "xiamen-03-side",
+      "region": "xiamen",
+      "kind": "跨海湾",
+      "points": [
+        [
+          118.0948349,
+          24.559355
+        ],
+        [
+          118.1113282,
+          24.4955264
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 10669034821,
+          "coordinate": [
+            118.0948349,
+            24.559355
+          ],
+          "way": "1146408929",
+          "road": "海堤路",
+          "highway": "secondary",
+          "cell": "xiamen_jimei",
+          "eligible": 254
+        },
+        {
+          "id": 1422597875,
+          "coordinate": [
+            118.1113282,
+            24.4955264
+          ],
+          "way": "128827025",
+          "road": "",
+          "highway": "residential",
+          "cell": "xiamen_island",
+          "eligible": 291
+        }
+      ],
+      "mode": "cycle-frontage"
+    },
+    {
+      "name": "xiamen-04-main",
+      "region": "xiamen",
+      "kind": "三点",
+      "points": [
+        [
+          118.0884152,
+          24.5657676
+        ],
+        [
+          118.0830865,
+          24.4660475
+        ],
+        [
+          118.0310216,
+          24.4792754
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 8413488512,
+          "coordinate": [
+            118.0884152,
+            24.5657676
+          ],
+          "way": "906002421",
+          "road": "",
+          "highway": "cycleway",
+          "cell": "xiamen_jimei",
+          "eligible": 254
+        },
+        {
+          "id": 1223211364,
+          "coordinate": [
+            118.0830865,
+            24.4660475
+          ],
+          "way": "179613749",
+          "road": "豆仔尾路",
+          "highway": "tertiary",
+          "cell": "xiamen_old",
+          "eligible": 461
+        },
+        {
+          "id": 2712384467,
+          "coordinate": [
+            118.0310216,
+            24.4792754
+          ],
+          "way": "191903071",
+          "road": "滨湖路",
+          "highway": "secondary",
+          "cell": "xiamen_haicang",
+          "eligible": 246
+        }
+      ],
+      "mode": "cycle-main"
+    },
+    {
+      "name": "xiamen-04-side",
+      "region": "xiamen",
+      "kind": "三点",
+      "points": [
+        [
+          118.0884152,
+          24.5657676
+        ],
+        [
+          118.0830865,
+          24.4660475
+        ],
+        [
+          118.0310216,
+          24.4792754
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 8413488512,
+          "coordinate": [
+            118.0884152,
+            24.5657676
+          ],
+          "way": "906002421",
+          "road": "",
+          "highway": "cycleway",
+          "cell": "xiamen_jimei",
+          "eligible": 254
+        },
+        {
+          "id": 1223211364,
+          "coordinate": [
+            118.0830865,
+            24.4660475
+          ],
+          "way": "179613749",
+          "road": "豆仔尾路",
+          "highway": "tertiary",
+          "cell": "xiamen_old",
+          "eligible": 461
+        },
+        {
+          "id": 2712384467,
+          "coordinate": [
+            118.0310216,
+            24.4792754
+          ],
+          "way": "191903071",
+          "road": "滨湖路",
+          "highway": "secondary",
+          "cell": "xiamen_haicang",
+          "eligible": 246
+        }
+      ],
+      "mode": "cycle-frontage"
+    },
+    {
+      "name": "quanzhou-05-main",
+      "region": "quanzhou",
+      "kind": "同岸",
+      "points": [
+        [
+          118.5690049,
+          24.9128732
+        ],
+        [
+          118.5964006,
+          24.9131246
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 14142785490,
+          "coordinate": [
+            118.5690049,
+            24.9128732
+          ],
+          "way": "1554554683",
+          "road": "",
+          "highway": "cycleway",
+          "cell": "quanzhou_west",
+          "eligible": 528
+        },
+        {
+          "id": 14379666477,
+          "coordinate": [
+            118.5964006,
+            24.9131246
+          ],
+          "way": "1579674814",
+          "road": "",
+          "highway": "residential",
+          "cell": "quanzhou_center",
+          "eligible": 453
+        }
+      ],
+      "mode": "cycle-main"
+    },
+    {
+      "name": "quanzhou-05-side",
+      "region": "quanzhou",
+      "kind": "同岸",
+      "points": [
+        [
+          118.5690049,
+          24.9128732
+        ],
+        [
+          118.5964006,
+          24.9131246
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 14142785490,
+          "coordinate": [
+            118.5690049,
+            24.9128732
+          ],
+          "way": "1554554683",
+          "road": "",
+          "highway": "cycleway",
+          "cell": "quanzhou_west",
+          "eligible": 528
+        },
+        {
+          "id": 14379666477,
+          "coordinate": [
+            118.5964006,
+            24.9131246
+          ],
+          "way": "1579674814",
+          "road": "",
+          "highway": "residential",
+          "cell": "quanzhou_center",
+          "eligible": 453
+        }
+      ],
+      "mode": "cycle-frontage"
+    },
+    {
+      "name": "quanzhou-06-main",
+      "region": "quanzhou",
+      "kind": "跨晋江",
+      "points": [
+        [
+          118.5978521,
+          24.9190142
+        ],
+        [
+          118.5844077,
+          24.8474312
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 14125790471,
+          "coordinate": [
+            118.5978521,
+            24.9190142
+          ],
+          "way": "294840479",
+          "road": "崇福路",
+          "highway": "tertiary",
+          "cell": "quanzhou_center",
+          "eligible": 553
+        },
+        {
+          "id": 6210697503,
+          "coordinate": [
+            118.5844077,
+            24.8474312
+          ],
+          "way": "663542374",
+          "road": "绿洲路",
+          "highway": "secondary",
+          "cell": "quanzhou_jinjiang",
+          "eligible": 93
+        }
+      ],
+      "mode": "cycle-main"
+    },
+    {
+      "name": "quanzhou-06-side",
+      "region": "quanzhou",
+      "kind": "跨晋江",
+      "points": [
+        [
+          118.5978521,
+          24.9190142
+        ],
+        [
+          118.5844077,
+          24.8474312
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 14125790471,
+          "coordinate": [
+            118.5978521,
+            24.9190142
+          ],
+          "way": "294840479",
+          "road": "崇福路",
+          "highway": "tertiary",
+          "cell": "quanzhou_center",
+          "eligible": 553
+        },
+        {
+          "id": 6210697503,
+          "coordinate": [
+            118.5844077,
+            24.8474312
+          ],
+          "way": "663542374",
+          "road": "绿洲路",
+          "highway": "secondary",
+          "cell": "quanzhou_jinjiang",
+          "eligible": 93
+        }
+      ],
+      "mode": "cycle-frontage"
+    },
+    {
+      "name": "quanzhou-07-main",
+      "region": "quanzhou",
+      "kind": "跨洛阳江",
+      "points": [
+        [
+          118.7053131,
+          24.9750593
+        ],
+        [
+          118.5985877,
+          24.9096313
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 5810391569,
+          "coordinate": [
+            118.7053131,
+            24.9750593
+          ],
+          "way": "614226004",
+          "road": "",
+          "highway": "unclassified",
+          "cell": "quanzhou_luoyang",
+          "eligible": 19
+        },
+        {
+          "id": 2285727358,
+          "coordinate": [
+            118.5985877,
+            24.9096313
+          ],
+          "way": "966401728",
+          "road": "湖心街",
+          "highway": "secondary",
+          "cell": "quanzhou_center",
+          "eligible": 553
+        }
+      ],
+      "mode": "cycle-main"
+    },
+    {
+      "name": "quanzhou-07-side",
+      "region": "quanzhou",
+      "kind": "跨洛阳江",
+      "points": [
+        [
+          118.7053131,
+          24.9750593
+        ],
+        [
+          118.5985877,
+          24.9096313
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 5810391569,
+          "coordinate": [
+            118.7053131,
+            24.9750593
+          ],
+          "way": "614226004",
+          "road": "",
+          "highway": "unclassified",
+          "cell": "quanzhou_luoyang",
+          "eligible": 19
+        },
+        {
+          "id": 2285727358,
+          "coordinate": [
+            118.5985877,
+            24.9096313
+          ],
+          "way": "966401728",
+          "road": "湖心街",
+          "highway": "secondary",
+          "cell": "quanzhou_center",
+          "eligible": 553
+        }
+      ],
+      "mode": "cycle-frontage"
+    },
+    {
+      "name": "quanzhou-08-main",
+      "region": "quanzhou",
+      "kind": "三点",
+      "points": [
+        [
+          118.5809267,
+          24.8354765
+        ],
+        [
+          118.587844,
+          24.9129336
+        ],
+        [
+          118.7051017,
+          24.9636394
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 3358918594,
+          "coordinate": [
+            118.5809267,
+            24.8354765
+          ],
+          "way": "650129865",
+          "road": "",
+          "highway": "primary",
+          "cell": "quanzhou_jinjiang",
+          "eligible": 93
+        },
+        {
+          "id": 11083911090,
+          "coordinate": [
+            118.587844,
+            24.9129336
+          ],
+          "way": "1194043362",
+          "road": "玉犀巷",
+          "highway": "residential",
+          "cell": "quanzhou_center",
+          "eligible": 553
+        },
+        {
+          "id": 5810391400,
+          "coordinate": [
+            118.7051017,
+            24.9636394
+          ],
+          "way": "1269228884",
+          "road": "",
+          "highway": "tertiary",
+          "cell": "quanzhou_luoyang",
+          "eligible": 19
+        }
+      ],
+      "mode": "cycle-main"
+    },
+    {
+      "name": "quanzhou-08-side",
+      "region": "quanzhou",
+      "kind": "三点",
+      "points": [
+        [
+          118.5809267,
+          24.8354765
+        ],
+        [
+          118.587844,
+          24.9129336
+        ],
+        [
+          118.7051017,
+          24.9636394
+        ]
+      ],
+      "sampledRoads": [
+        {
+          "id": 3358918594,
+          "coordinate": [
+            118.5809267,
+            24.8354765
+          ],
+          "way": "650129865",
+          "road": "",
+          "highway": "primary",
+          "cell": "quanzhou_jinjiang",
+          "eligible": 93
+        },
+        {
+          "id": 11083911090,
+          "coordinate": [
+            118.587844,
+            24.9129336
+          ],
+          "way": "1194043362",
+          "road": "玉犀巷",
+          "highway": "residential",
+          "cell": "quanzhou_center",
+          "eligible": 553
+        },
+        {
+          "id": 5810391400,
+          "coordinate": [
+            118.7051017,
+            24.9636394
+          ],
+          "way": "1269228884",
+          "road": "",
+          "highway": "tertiary",
+          "cell": "quanzhou_luoyang",
+          "eligible": 19
+        }
+      ],
+      "mode": "cycle-frontage"
+    }
+  ]
+}

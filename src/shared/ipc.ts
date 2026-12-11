@@ -16,7 +16,7 @@ import type {
   RoadCandidate,
   RouteComputeOptions,
   RoutePlan,
-  RouteRiskSegment,
+  RouteResult,
   RoutingMode,
   SearchPlaceOptions,
   SearchPlaceResult,
@@ -104,17 +104,7 @@ export interface RoadPlanAPI {
     waypoints: [number, number][],
     mode: RoutingMode,
     requestKeyOrOpts?: string | RouteComputeOptions
-  ) => Promise<{
-    coordinates: Coord[]
-    distanceM: number
-    ascentM: number
-    descentM: number
-    source: 'local-brouter' | 'online-brouter' | 'direct'
-    aborted?: boolean
-    needsManualVerify?: boolean
-    warning?: string
-    risks?: RouteRiskSegment[]
-  }>
+  ) => Promise<RouteResult>
   cancelRoute: (requestKey?: string) => Promise<void>
   previewRoute: (
     legs: { waypoints: [number, number][]; mode: RoutingMode }[],

@@ -2,11 +2,21 @@ import { validateStyleMin } from '@maplibre/maplibre-gl-style-spec'
 import { describe, expect, it } from 'vitest'
 import {
   buildUnifiedMapStyle,
+  customXyzSource,
   isPointInChinaLabelZone,
+  isValidXyzUrl,
   resolveLocalizedFeatureName
 } from '../shared/map-style'
 
 describe('Map Style Validation & Global Bilingual Localization Rules', () => {
+  it('validates XYZ queries in any coordinate order and credits the default raster source', () => {
+    const url = 'https://tiles.example.test/map?x={x}&y={y}&z={z}'
+    expect(isValidXyzUrl(url)).toBe(true)
+    expect(isValidXyzUrl('file:///tiles/{x}/{y}/{z}')).toBe(false)
+    expect(customXyzSource(url).tiles).toEqual([url])
+    expect(customXyzSource('').attribution).toContain('OpenStreetMap')
+  })
+
   it('produces a valid MapLibre GL v8 StyleSpecification with rich layers and terrain contours', () => {
     const counts: Record<string, number> = {}
     const contourUrl = 'contour://dem/{z}/{x}/{y}?thresholds=10:100:500'

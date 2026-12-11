@@ -102,7 +102,7 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
   const frontageBrf = fs.readFileSync(path.join(profilesDir, 'cycling-frontage-first.brf'), 'utf8')
   const mainRoadBrf = fs.readFileSync(path.join(profilesDir, 'cycling-main-road.brf'), 'utf8')
 
-  it('Scenario 1 (Xiamen Bridge vs Haidi Road & Cycleway): heavily penalizes motor bridges while favoring non-motor corridors', () => {
+  it('keeps the traffic preference on Xiamen approaches and applies the published ban to the main carriageway', () => {
     const xiamenBridgeTags = {
       highway: 'primary',
       lanes: '3',
@@ -119,23 +119,20 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
       surface: 'asphalt'
     }
 
-    for (const brf of [frontageBrf, mainRoadBrf]) {
-      const bridgeVars = evaluateBrfWayVars(brf, xiamenBridgeTags)
-      const haidiVars = evaluateBrfWayVars(brf, haidiSecondaryTags)
-      const cycleVars = evaluateBrfWayVars(brf, dedicatedCyclewayTags)
+    const bridgeVars = evaluateBrfWayVars(frontageBrf, xiamenBridgeTags)
+    const haidiVars = evaluateBrfWayVars(frontageBrf, haidiSecondaryTags)
+    const cycleVars = evaluateBrfWayVars(frontageBrf, dedicatedCyclewayTags)
 
-      expect(bridgeVars.is_motor_bridge).toBe(1)
-      expect(bridgeVars.initialcost).toBeGreaterThanOrEqual(1400)
-      expect(bridgeVars.costfactor).toBeGreaterThanOrEqual(2.2)
-      expect(bridgeVars.costfactor).toBeGreaterThan(haidiVars.costfactor * 1.8)
-      expect(cycleVars.is_cycleway).toBe(1)
-      expect(cycleVars.costfactor).toBeCloseTo(0.95, 2)
-    }
+    expect(bridgeVars.initialcost).toBe(0)
+    expect(bridgeVars.costfactor).toBeGreaterThan(haidiVars.costfactor)
+    expect(bridgeVars.costfactor).toBe(evaluateBrfWayVars(frontageBrf, { ...xiamenBridgeTags, bridge: 'no' }).costfactor)
+    expect(cycleVars.is_cycleway).toBe(1)
+    expect(cycleVars.costfactor).toBe(1)
 
-    // auditRouteRisks flags a 2km motor bridge and exempts it once accepted in .gpkg
+    // A saved ride does not establish current permission on a motor bridge.
     const coords: Coord[] = [
-      [118.086, 24.579, 12],
-      [118.095, 24.563, 18]
+      [118.090086, 24.56607, 12],
+      [118.104829, 24.553003, 18]
     ]
     const gj: GeoJSON.FeatureCollection = {
       type: 'FeatureCollection',
@@ -145,7 +142,7 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
           properties: {
             messages: [
               ['Longitude', 'Latitude', 'Elevation', 'Distance', 'CostPerKm', 'ElevCost', 'TurnCost', 'NodeCost', 'InitialCost', 'WayTags'],
-              ['118095000', '24563000', '18', '2050', '3500', '0', '0', '0', '1400', 'highway=primary lanes=3 bridge=yes oneway=yes']
+              ['118104829', '24553003', '18', '2100', '1300', '0', '0', '0', '0', 'highway=primary lanes=3 bridge=yes oneway=yes']
             ]
           },
           geometry: { type: 'LineString', coordinates: coords }
@@ -173,17 +170,20 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     }
-    const exempted = auditRouteRisks(gj, coords, [acceptedBridge])
-    expect(exempted.needsManualVerify).toBe(false)
-    expect(exempted.risks.map((r) => r.kind)).not.toContain('bridge')
+    const rechecked = auditRouteRisks(gj, coords, [acceptedBridge])
+    expect(rechecked.needsManualVerify).toBe(true)
+    expect(rechecked.risks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'bridge', access: 'prohibited' })
+    ]))
   })
 
-  it('Scenario 2 (Shanghai Bund Tunnel vs Dongjin Ferry): hard-blocks motor trunk tunnels while allowing cross-river ferries', () => {
+  it('hard-blocks an explicitly restricted tunnel and keeps legal ferries and bike tunnels routable', () => {
     const motorTunnelTags = {
       highway: 'trunk',
       tunnel: 'yes',
       lanes: '3',
-      oneway: 'yes'
+      oneway: 'yes',
+      bicycle: 'no'
     }
     const ferryTags = {
       route: 'ferry',
@@ -195,18 +195,14 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
       bicycle: 'yes'
     }
 
-    for (const brf of [frontageBrf, mainRoadBrf]) {
-      const tVars = evaluateBrfWayVars(brf, motorTunnelTags)
-      const fVars = evaluateBrfWayVars(brf, ferryTags)
-      const btVars = evaluateBrfWayVars(brf, bikeTunnelTags)
+    const tVars = evaluateBrfWayVars(frontageBrf, motorTunnelTags)
+    const fVars = evaluateBrfWayVars(frontageBrf, ferryTags)
+    const btVars = evaluateBrfWayVars(frontageBrf, bikeTunnelTags)
 
-      expect(tVars.is_motor_tunnel).toBe(1)
-      expect(tVars.costfactor).toBe(10000)
-      expect(fVars.costfactor).toBeCloseTo(2.2, 2)
-      expect(fVars.initialcost).toBe(750)
-      expect(btVars.is_motor_tunnel).toBe(0)
-      expect(btVars.costfactor).toBeLessThan(2)
-    }
+    expect(tVars.costfactor).toBe(10000)
+    expect(fVars.costfactor).toBeCloseTo(2.2, 2)
+    expect(fVars.initialcost).toBe(750)
+    expect(btVars.costfactor).toBeLessThan(2)
 
     const coords: Coord[] = [
       [121.49, 31.235, 5],
@@ -221,7 +217,7 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
           properties: {
             messages: [
               ['Longitude', 'Latitude', 'Elevation', 'Distance', 'CostPerKm', 'ElevCost', 'TurnCost', 'NodeCost', 'InitialCost', 'WayTags'],
-              ['121500000', '31235000', '-15', '950', '6500', '0', '0', '0', '1800', 'highway=trunk tunnel=yes'],
+              ['121500000', '31235000', '-15', '950', '6500', '0', '0', '0', '0', 'highway=trunk tunnel=yes bicycle=no'],
               ['121510000', '31235000', '5', '950', '1100', '0', '0', '0', '0', 'highway=secondary tunnel=yes bicycle=yes']
             ]
           },
@@ -232,6 +228,7 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
     const audit = auditRouteRisks(gj, coords)
     const tunnels = audit.risks.filter((r) => r.kind === 'tunnel')
     expect(tunnels.length).toBe(1)
+    expect(tunnels[0].access).toBe('prohibited')
     expect(tunnels[0].distanceM).toBe(950)
   })
 
@@ -264,6 +261,12 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
     expect(twoWayRoad.oneway_extra).toBe(0)
     expect(contraBikeExempt.badoneway).toBe(0)
     expect(contraBikeExempt.oneway_extra).toBe(0)
+    const forwardBikeExempt = evaluateBrfWayVars(frontageBrf, {
+      highway: 'residential',
+      oneway: '-1',
+      'oneway:bicycle': 'no'
+    })
+    expect(forwardBikeExempt.badoneway).toBe(0)
 
     const coords: Coord[] = [
       [114.48, 36.61, 50],
@@ -292,6 +295,24 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
     const contraflows = audit.risks.filter((r) => r.kind === 'contraflow')
     expect(contraflows.length).toBe(1)
     expect(contraflows[0].distanceM).toBe(180)
+  })
+
+  it('distinguishes legal access, pedestrian facilities, protected tracks, painted lanes, and rough surfaces', () => {
+    const evalWay = (tags: Record<string, string>) => evaluateBrfWayVars(frontageBrf, tags)
+    const viaduct = { highway: 'trunk', bridge: 'yes', maxspeed: '80' }
+    expect(evalWay({ ...viaduct, foot: 'yes', sidewalk: 'both' }).costfactor).toBe(evalWay({ ...viaduct, bridge: 'no' }).costfactor)
+    expect(evalWay({ ...viaduct, 'cycleway:right': 'track' }).costfactor).toBe(1)
+    expect(evalWay({ ...viaduct, 'cycleway:right': 'lane' }).costfactor).toBeGreaterThan(1)
+    expect(evalWay({ ...viaduct, bicycle: 'no', 'cycleway:right': 'track' }).costfactor).toBe(10000)
+    expect(evalWay({ highway: 'service', access: 'no', bicycle: 'permissive' }).costfactor).toBeLessThan(10000)
+    expect(evalWay({ highway: 'service', vehicle: 'no' }).costfactor).toBe(10000)
+    expect(evalWay({ highway: 'secondary', tunnel: 'yes', lanes: '3' }).costfactor).toBe(
+      evalWay({ highway: 'secondary', lanes: '3' }).costfactor
+    )
+    expect(evalWay({ highway: 'secondary', oneway: 'yes', reversedirection: 'yes' }).costfactor).toBe(10000)
+    const way = { highway: 'primary', lanes: '2', surface: 'asphalt' }
+    expect(evalWay({ ...way, surface: 'gravel' }).costfactor).toBeGreaterThan(evalWay(way).costfactor)
+    expect(evalWay({ ...way, maxspeed: '80' }).costfactor).toBeGreaterThan(evalWay(way).costfactor)
   })
 
   it('Scenario 4 (Pamir Switchback Climbs & DEM Spike Rejection): bridges <=150m switchback flats and ignores >35% spikes', () => {
@@ -329,30 +350,29 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
     expect(balanced.uphillcutoff).toBeLessThan(climber.uphillcutoff)
   })
 
-  it('Scenario 6 (China National Highway G228 vs Mountain Detour): keeps ground-level trunk highways cheaper than mountain tertiary/unclassified roads while penalizing trunk bridges', () => {
-    const trunkGround = evaluateBrfWayVars(mainRoadBrf, {
-      highway: 'trunk',
-      lanes: '3',
-      oneway: 'yes'
-    })
-    const tertiary = evaluateBrfWayVars(mainRoadBrf, {
-      highway: 'tertiary'
-    })
-    const unclassified = evaluateBrfWayVars(mainRoadBrf, {
-      highway: 'unclassified'
-    })
-    const trunkBridge = evaluateBrfWayVars(mainRoadBrf, {
-      highway: 'trunk',
-      lanes: '3',
-      bridge: 'yes',
-      oneway: 'yes'
-    })
-
-    expect(trunkGround.is_motor_trunk).toBe(1)
-    expect(trunkGround.costfactor).toBeLessThan(tertiary.costfactor)
-    expect(tertiary.costfactor).toBeLessThan(unclassified.costfactor)
-    expect(trunkBridge.is_motor_bridge).toBe(1)
-    expect(trunkBridge.costfactor).toBeGreaterThanOrEqual(2.65)
-    expect(trunkBridge.initialcost).toBeGreaterThanOrEqual(1400)
+  it('measures main-road bridge, tunnel and ground edges at physical distance while preserving access rules', () => {
+    const trunk = { highway: 'trunk', lanes: '3', maxspeed: '80', oneway: 'yes' }
+    const cost = (tags: Record<string, string>) => evaluateBrfWayVars(mainRoadBrf, tags).costfactor
+    const accessibleWays: Record<string, string>[] = [
+      trunk, { ...trunk, bridge: 'yes' }, { ...trunk, tunnel: 'yes' },
+      { highway: 'primary', surface: 'gravel' }, { highway: 'tertiary' }
+    ]
+    for (const tags of accessibleWays) {
+      const vars = evaluateBrfWayVars(mainRoadBrf, tags)
+      expect(vars.costfactor).toBe(1)
+      expect(vars.initialcost).toBe(0)
+      expect(vars.turncost).toBe(0)
+    }
+    expect(cost({ ...trunk, tunnel: 'yes', bicycle: 'no' })).toBe(10000)
+    expect(cost({ ...trunk, bridge: 'yes', motorroad: 'yes' })).toBe(10000)
+    expect(cost({ ...trunk, bridge: 'yes', reversedirection: 'yes' })).toBe(10000)
+    expect(cost({ ...trunk, bridge: 'yes', reversedirection: 'yes', 'oneway:bicycle': 'no' })).toBe(1)
+    expect(cost({ ...trunk, tunnel: 'yes', access: 'no', bicycle: 'designated' })).toBe(1)
+    for (const profile of [mainRoadBrf, frontageBrf]) {
+      const way = (tags: Record<string, string>) => evaluateBrfWayVars(profile, { highway: 'primary', bridge: 'yes', ...tags })
+      expect(way({ bicycle: 'yes', 'bicycle:forward': 'no' }).costfactor).toBe(10000)
+      expect(way({ bicycle: 'no', 'bicycle:backward': 'yes', reversedirection: 'yes' }).costfactor).toBeLessThan(10000)
+      expect(way({ vehicle: 'agricultural' }).costfactor).toBe(10000)
+    }
   })
 })

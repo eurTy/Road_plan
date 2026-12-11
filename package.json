@@ -19,6 +19,7 @@
   },
   "dependencies": {
     "@garmin/fitsdk": "^21.223.0",
+    "@mapbox/vector-tile": "^3.0.0",
     "@tmcw/togeojson": "^7.1.4",
     "@turf/turf": "^7.5.1",
     "@xmldom/xmldom": "^0.9.8",
@@ -28,6 +29,7 @@
     "lucide-react": "^1.87.0",
     "maplibre-contour": "^0.2.0",
     "maplibre-gl": "^6.21.0",
+    "pbf": "^5.2.1",
     "react": "^19.2.0",
     "react-chartjs-2": "^5.3.1",
     "react-dom": "^19.2.0",

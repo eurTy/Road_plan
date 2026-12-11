@@ -5,20 +5,29 @@
  * 后台 IPC 处理器注册以及主窗口（BrowserWindow）的创建与外链拦截。
  */
 import path from 'path'
+import os from 'os'
 import { app, BrowserWindow, shell } from 'electron'
 import { GeoPackageStore } from './db/geopackage'
 import { closeCompanionWindows, registerIpcHandlers } from './ipc-handlers'
 import { BRouterService } from './routing/brouter-service'
+import { NationalRoadTiles } from './routing/national-roads'
 
 let mainWindow: BrowserWindow | null = null
 const store = new GeoPackageStore()
 let brouter: BRouterService
+const fixtureFlag = app.commandLine.hasSwitch('roadplan-hidden-fixture') || process.argv.includes('--roadplan-hidden-fixture')
+const fixtureRequested = fixtureFlag || process.env.ROADPLAN_HIDDEN_FIXTURE === '1'
+const fixtureProfile = path.resolve(app.commandLine.getSwitchValue('user-data-dir') ||
+  process.argv.find((arg) => arg.startsWith('--user-data-dir='))?.slice('--user-data-dir='.length) || '.')
+const hiddenFixture = fixtureFlag && process.env.ROADPLAN_HIDDEN_FIXTURE === '1' && !app.isPackaged && process.env.ROADPLAN_ALLOW_MULTI_INSTANCE === '1' &&
+  path.dirname(fixtureProfile) === path.resolve(os.tmpdir()) && /^roadplan-e2e-ud-[\w-]+$/.test(path.basename(fixtureProfile))
 
 /**
  * 创建并配置主应用窗口；开启 contextIsolation 并禁用 nodeIntegration 以保证渲染进程隔离安全。
  */
 function createWindow(): void {
   mainWindow = new BrowserWindow({
+    ...(hiddenFixture ? { show: false, focusable: false, skipTaskbar: true } : {}),
     width: 1440,
     height: 900,
     minWidth: 1024,
@@ -27,6 +36,7 @@ function createWindow(): void {
     backgroundColor: '#1e1f22',
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
+      ...(hiddenFixture ? { backgroundThrottling: false } : {}),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true
@@ -45,13 +55,14 @@ function createWindow(): void {
   }
 }
 
-const gotLock = process.env.ROADPLAN_ALLOW_MULTI_INSTANCE === '1' ? true : app.requestSingleInstanceLock()
-
-if (!gotLock) {
+if (fixtureRequested && !hiddenFixture) {
+  console.error('Fixture tests require an unpackaged application and an isolated temporary profile.')
+  app.exit(2)
+} else if (process.env.ROADPLAN_ALLOW_MULTI_INSTANCE !== '1' && !app.requestSingleInstanceLock()) {
   app.quit()
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
+    if (mainWindow && !hiddenFixture) {
       if (mainWindow.isMinimized()) mainWindow.restore()
       mainWindow.focus()
     }
@@ -62,10 +73,18 @@ if (!gotLock) {
       ? path.join(process.resourcesPath, 'resources', 'profiles')
       : path.join(app.getAppPath(), 'resources', 'profiles')
 
-    brouter = new BRouterService(app.getPath('userData'), profilesDir)
+    brouter = new BRouterService(app.getPath('userData'), profilesDir, new NationalRoadTiles())
     brouter.warmUpOnlineProfiles()
-    registerIpcHandlers(store, brouter)
+    if (hiddenFixture) app.on('browser-window-created', (_event, window) => {
+      const unexpectedVisibility = () => { console.error('Fixture window became visible or focused'); app.exit(3) }
+      window.on('show', unexpectedVisibility)
+      window.on('focus', unexpectedVisibility)
+    })
+    registerIpcHandlers(store, brouter, hiddenFixture)
     createWindow()
+    if (process.argv.includes('--offline-routing') || process.argv.includes('--local-routing')) {
+      void brouter.startLocalServer().catch((error) => console.error('Could not start local BRouter:', error))
+    }
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
@@ -78,7 +97,7 @@ if (!gotLock) {
 app.on('before-quit', () => {
   closeCompanionWindows()
   if (brouter) {
-    brouter.stopLocalServer()
+    void brouter.stopLocalServer().catch((error) => console.error('Could not stop local BRouter:', error))
   }
 })
 

@@ -13,15 +13,16 @@ import maplibreWorkerCode from 'maplibre-gl/dist/maplibre-gl-worker.mjs?raw'
 import mlcontour from 'maplibre-contour'
 import { TerraDraw, TerraDrawLineStringMode, TerraDrawPolygonMode } from 'terra-draw'
 import { TerraDrawMapLibreGLAdapter } from 'terra-draw-maplibre-gl-adapter'
-import { gcj02ToWgs84Coord, transformGeoJSONForDisplay, wgs84ToGcj02Coord } from '@shared/coords'
+import { gcj02ToWgs84Coord, transformGeoJSONForDisplay, transformLineCoordsForDisplay, wgs84ToGcj02Coord } from '@shared/coords'
 import {
-  computeDistanceAlongRouteMeters,
+  completedRouteParts,
   createCirclePolygonFeature,
   fastHaversineMeters
 } from '@shared/geo'
 import {
   applyHeatmapVisibility,
   buildStyleForBasemap,
+  customXyzSource,
   isValidXyzUrl
 } from '@shared/map-style'
 import {
@@ -29,10 +30,13 @@ import {
   formatCueDisplayText,
   inferCueTypeFromText,
   passesToOpacity,
+  CYCLING_ROUTE_PALETTE,
   SEGMENT_COLORS
 } from '@shared/opacity'
 import type { BasemapId, Coord, CuePoint, PrivacyZone, RoutingMode } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
+import { projectOnCompletedRoute } from '@shared/route-measurements'
+import { MapRouteChoices, routeChoiceAt } from './MapRouteChoices'
 
 interface CueEditorState {
   x: number
@@ -66,8 +70,6 @@ interface PreviewHitState {
   wpId: string
   lon: number
   lat: number
-  prevLocalCoords?: Coord[]
-  nextLocalCoords?: Coord[]
 }
 
 interface ActiveReshapeState {
@@ -78,35 +80,6 @@ interface ActiveReshapeState {
 const PREVIEW_MAX_SPAN_M = 60000
 
 const EMPTY_FC: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] }
-
-function findClosestIdx(coords: Coord[], pt: [number, number]): number {
-  let best = 0
-  let bestD = Infinity
-  for (let i = 0; i < coords.length; i++) {
-    const d = fastHaversineMeters(coords[i][0], coords[i][1], pt[0], pt[1])
-    if (d < bestD) {
-      bestD = d
-      best = i
-    }
-  }
-  return best
-}
-
-function findNearestLegIdx(legs: { coordinates: Coord[] }[], lon: number, lat: number): number {
-  let bestLeg = 0
-  let bestD = Infinity
-  for (let li = 0; li < legs.length; li++) {
-    const coords = legs[li].coordinates
-    for (let i = 0; i < coords.length; i++) {
-      const d = fastHaversineMeters(coords[i][0], coords[i][1], lon, lat)
-      if (d < bestD) {
-        bestD = d
-        bestLeg = li
-      }
-    }
-  }
-  return bestLeg
-}
 
 let workerInitialized = false
 let contourTilesUrl: string | undefined
@@ -181,7 +154,7 @@ export const MapCanvas: React.FC = () => {
   const renderPreviewLines = (lines: Coord[][]) => {
     const map = mapRef.current
     const previewSrc = map?.getSource('planner-preview') as maplibregl.GeoJSONSource | undefined
-    if (!previewSrc || lines.length === 0) return
+    if (!previewSrc) return
     const crsLive = useAppStore.getState().getActiveBasemap().crs
     const fc: GeoJSON.FeatureCollection = {
       type: 'FeatureCollection',
@@ -202,55 +175,46 @@ export const MapCanvas: React.FC = () => {
     const idx = st.waypoints.findIndex((w) => w.id === wpId)
     if (idx === -1) return null
     const reqLegs: { waypoints: [number, number][]; mode: RoutingMode }[] = []
-    const rubberLines: Coord[][] = []
-    let hasPrev = false
-    let hasNext = false
-    let overPreviewLimit = false
 
     if (idx > 0 && st.waypoints[idx - 1]) {
-      hasPrev = true
       const prevLeg = st.legs[idx - 1]
       const anchor: [number, number] =
         prevLeg?.viaCoords && prevLeg.viaCoords.length > 0
           ? prevLeg.viaCoords[prevLeg.viaCoords.length - 1]
           : [st.waypoints[idx - 1].lon, st.waypoints[idx - 1].lat]
-      const spanM = fastHaversineMeters(anchor[0], anchor[1], target[0], target[1])
-      if (spanM > PREVIEW_MAX_SPAN_M) overPreviewLimit = true
-      rubberLines.push([anchor, target])
       reqLegs.push({ waypoints: [anchor, target], mode: prevLeg?.mode ?? st.defaultRoutingMode })
     }
 
     if (idx < st.waypoints.length - 1 && st.waypoints[idx + 1]) {
-      hasNext = true
       const nextLeg = st.legs[idx]
       const anchor: [number, number] =
         nextLeg?.viaCoords && nextLeg.viaCoords.length > 0
           ? nextLeg.viaCoords[0]
           : [st.waypoints[idx + 1].lon, st.waypoints[idx + 1].lat]
-      const spanM = fastHaversineMeters(target[0], target[1], anchor[0], anchor[1])
-      if (spanM > PREVIEW_MAX_SPAN_M) overPreviewLimit = true
-      rubberLines.push([target, anchor])
       reqLegs.push({ waypoints: [target, anchor], mode: nextLeg?.mode ?? st.defaultRoutingMode })
     }
 
-    return { idx, reqLegs, rubberLines, hasPrev, hasNext, overPreviewLimit }
+    const drawn = reqLegs.filter((span) => span.mode === 'ferry' || span.mode === 'freehand').map((span) => span.waypoints)
+    const canPreview = reqLegs.some(({ mode, waypoints: [from, to] }) =>
+      (mode === 'cycle-main' || mode === 'cycle-frontage') && fastHaversineMeters(...from, ...to) <= PREVIEW_MAX_SPAN_M)
+    return { reqLegs, drawn, canPreview }
   }
 
   const scheduleLocalPreview = (wpId: string, target: [number, number]) => {
     const spans = computeLocalDragSpans(wpId, target)
     if (!spans || spans.reqLegs.length === 0) return
 
-    if (spans.overPreviewLimit) {
+    if (!spans.canPreview) {
       stopPreviewRequests()
       lastPreviewHitRef.current = null
-      renderPreviewLines(spans.rubberLines)
+      renderPreviewLines(spans.drawn)
       return
     }
 
     const hit = lastPreviewHitRef.current
     if (!hit || hit.wpId !== wpId || fastHaversineMeters(hit.lon, hit.lat, target[0], target[1]) > 25) {
       lastPreviewHitRef.current = null
-      renderPreviewLines(spans.rubberLines)
+      renderPreviewLines(spans.drawn)
     }
 
     const lastReq = lastPreviewReqCoordRef.current
@@ -263,12 +227,12 @@ export const MapCanvas: React.FC = () => {
       return
     }
 
+    const myGen = ++previewGenRef.current
     if (previewTimerRef.current) clearTimeout(previewTimerRef.current)
     previewTimerRef.current = setTimeout(() => {
       previewTimerRef.current = null
-      const myGen = ++previewGenRef.current
       const liveSpans = computeLocalDragSpans(wpId, target)
-      if (!liveSpans || liveSpans.reqLegs.length === 0 || liveSpans.overPreviewLimit) return
+      if (!liveSpans?.canPreview) return
 
       lastPreviewReqCoordRef.current = { wpId, lon: target[0], lat: target[1] }
       const stNow = useAppStore.getState()
@@ -279,29 +243,12 @@ export const MapCanvas: React.FC = () => {
         })
         .then((res) => {
           if (myGen !== previewGenRef.current || res.aborted) return
-          const prevRaw = liveSpans.hasPrev ? res.coordinatesList[0] : undefined
-          const nextRaw = liveSpans.hasNext
-            ? res.coordinatesList[liveSpans.hasPrev ? 1 : 0]
-            : undefined
-          const prevLocalCoords = prevRaw && prevRaw.length >= 2 ? prevRaw : undefined
-          const nextLocalCoords = nextRaw && nextRaw.length >= 2 ? nextRaw : undefined
-
-          const displayLines: Coord[][] = []
-          if (liveSpans.hasPrev) {
-            displayLines.push(prevLocalCoords ?? liveSpans.rubberLines[0])
-          }
-          if (liveSpans.hasNext) {
-            const nextRubberIdx = liveSpans.hasPrev ? 1 : 0
-            displayLines.push(nextLocalCoords ?? liveSpans.rubberLines[nextRubberIdx])
-          }
-
-          if (prevLocalCoords || nextLocalCoords) {
+          const displayLines = res.coordinatesList.filter((line) => line.length >= 2)
+          if (displayLines.length) {
             lastPreviewHitRef.current = {
               wpId,
               lon: target[0],
-              lat: target[1],
-              prevLocalCoords,
-              nextLocalCoords
+              lat: target[1]
             }
           }
           renderPreviewLines(displayLines)
@@ -310,48 +257,6 @@ export const MapCanvas: React.FC = () => {
           // ignore transient drag preview errors
         })
     }, 220)
-  }
-
-  const buildCommitPrecomputed = (
-    wpId: string,
-    targetWgs: [number, number]
-  ): { prevCoords?: Coord[]; nextCoords?: Coord[] } | undefined => {
-    const hit = lastPreviewHitRef.current
-    if (
-      !hit ||
-      hit.wpId !== wpId ||
-      fastHaversineMeters(hit.lon, hit.lat, targetWgs[0], targetWgs[1]) >= 15
-    ) {
-      return undefined
-    }
-    const st = useAppStore.getState()
-    const idx = st.waypoints.findIndex((w) => w.id === wpId)
-    if (idx === -1) return undefined
-
-    let prevCoords = hit.prevLocalCoords
-    if (prevCoords && prevCoords.length >= 2 && idx > 0) {
-      const prevLeg = st.legs[idx - 1]
-      if (prevLeg?.viaCoords && prevLeg.viaCoords.length > 0 && prevLeg.coordinates.length >= 2) {
-        const lastVia = prevLeg.viaCoords[prevLeg.viaCoords.length - 1]
-        const splitIdx = findClosestIdx(prevLeg.coordinates, lastVia)
-        const prefix = prevLeg.coordinates.slice(0, splitIdx + 1)
-        prevCoords = [...prefix, ...prevCoords.slice(1)]
-      }
-    }
-
-    let nextCoords = hit.nextLocalCoords
-    if (nextCoords && nextCoords.length >= 2 && idx < st.waypoints.length - 1) {
-      const nextLeg = st.legs[idx]
-      if (nextLeg?.viaCoords && nextLeg.viaCoords.length > 0 && nextLeg.coordinates.length >= 2) {
-        const firstVia = nextLeg.viaCoords[0]
-        const splitIdx = findClosestIdx(nextLeg.coordinates, firstVia)
-        const suffix = nextLeg.coordinates.slice(splitIdx + 1)
-        nextCoords = [...nextCoords, ...suffix]
-      }
-    }
-
-    if (!prevCoords?.length && !nextCoords?.length) return undefined
-    return { prevCoords, nextCoords }
   }
 
   const stopPreviewRequests = (): number => {
@@ -396,6 +301,7 @@ export const MapCanvas: React.FC = () => {
   const importedRawTracks = useAppStore((s) => s.importedRawTracks)
   const roadCandidates = useAppStore((s) => s.roadCandidates)
   const legs = useAppStore((s) => s.legs)
+  const showRouteAlternatives = useAppStore((s) => s.showRouteAlternatives)
   const waypoints = useAppStore((s) => s.waypoints)
   const cuePoints = useAppStore((s) => s.cuePoints)
   const nogoPoints = useAppStore((s) => s.nogoPoints)
@@ -412,6 +318,7 @@ export const MapCanvas: React.FC = () => {
   const showHeatmapOverlay = useAppStore((s) => s.showHeatmapOverlay)
   const isDrawingFreehand = useAppStore((s) => s.isDrawingFreehand)
   const isDrawingPrivacyPolygon = useAppStore((s) => s.isDrawingPrivacyPolygon)
+  const pendingInsertLegIndex = useAppStore((s) => s.pendingInsertLegIndex)
 
   // Initialize MapLibre GL map once with rich localized style and non-blocking event handlers
   useEffect(() => {
@@ -433,7 +340,7 @@ export const MapCanvas: React.FC = () => {
       style,
       center: [116.397, 39.908],
       zoom: 11,
-      attributionControl: false
+      attributionControl: { compact: true }
     })
 
     map.getCanvas().addEventListener('webglcontextlost', (e) => {
@@ -463,7 +370,7 @@ export const MapCanvas: React.FC = () => {
       const stNow = useAppStore.getState()
       applyHeatmapVisibility(
         map,
-        stNow.showHeatmapOverlay || stNow.basemapId === 'strava-heatmap'
+        stNow.showHeatmapOverlay
       )
       setStyleEpoch((n) => n + 1)
     })
@@ -501,12 +408,10 @@ export const MapCanvas: React.FC = () => {
       const crsNow = st.getActiveBasemap().crs
       const raw: [number, number] = [e.lngLat.lng, e.lngLat.lat]
       const wgs = crsNow === 'GCJ02' ? gcj02ToWgs84Coord(raw) : raw
-      const snapped = computeDistanceAlongRouteMeters(st.legs, wgs[0], wgs[1])
       const propLegIdx = hits[0].properties?.legIndex
-      const legIndex =
-        typeof propLegIdx === 'number' && propLegIdx >= 0 && propLegIdx < st.legs.length
-          ? propLegIdx
-          : findNearestLegIdx(st.legs, snapped.snappedLon, snapped.snappedLat)
+      const snapped = projectOnCompletedRoute(st.legs, wgs[0], wgs[1], typeof propLegIdx === 'number' ? propLegIdx : undefined)
+      if (!snapped) return
+      const legIndex = snapped.legIndex
       setRouteMenu({
         x: e.point.x,
         y: e.point.y,
@@ -534,6 +439,13 @@ export const MapCanvas: React.FC = () => {
         return
       }
       if (!styleLoadedRef.current) return
+      const active = useAppStore.getState()
+      if (active.mode === 'planner' && active.showRouteAlternatives && !active.isDrawingFreehand && !active.isDrawingPrivacyPolygon &&
+          active.pendingInsertLegIndex === null && active.legs.some((leg) => leg.review?.alternatives?.length) &&
+          routeChoiceAt(map, e.point)) {
+        map.getCanvas().style.cursor = 'pointer'
+        return
+      }
       const checkLayers = [
         'draft-segments-line',
         'planner-risks-line',
@@ -581,7 +493,6 @@ export const MapCanvas: React.FC = () => {
         suppressMapClick(260)
 
         stopPreviewRequests()
-        const precomputed = buildCommitPrecomputed(reshape.wpId, [wgsClick[0], wgsClick[1]])
         lastPreviewHitRef.current = null
         clearPreviewLayer()
 
@@ -589,7 +500,7 @@ export const MapCanvas: React.FC = () => {
         if (curIdx === -1) {
           return
         }
-        void st.moveWaypoint(curIdx, wgsClick[0], wgsClick[1], precomputed)
+        void st.moveWaypoint(curIdx, wgsClick[0], wgsClick[1])
         return
       }
 
@@ -616,6 +527,12 @@ export const MapCanvas: React.FC = () => {
 
       if (st.pendingInsertLegIndex !== null) {
         void st.insertWaypointAtLeg(st.pendingInsertLegIndex, wgsClick[0], wgsClick[1])
+        return
+      }
+
+      const choice = st.showRouteAlternatives && st.legs.some((leg) => leg.review?.alternatives?.length) ? routeChoiceAt(map, e.point) : undefined
+      if (choice) {
+        st.selectRouteAlternative(choice.legId, choice.choiceId)
         return
       }
 
@@ -695,20 +612,21 @@ export const MapCanvas: React.FC = () => {
   useEffect(() => {
     const map = mapRef.current
     if (!map || !styleLoadedRef.current) return
-    applyHeatmapVisibility(map, showHeatmapOverlay || basemapId === 'strava-heatmap')
+    applyHeatmapVisibility(map, showHeatmapOverlay)
   }, [showHeatmapOverlay, basemapId, styleEpoch])
 
   // Debounced update for custom XYZ raster basemap URL
   useEffect(() => {
     const map = mapRef.current
     if (!map || !styleLoadedRef.current || basemapId !== 'custom') return
-    if (!isValidXyzUrl(customTileUrl)) return
+    if (customTileUrl.trim() && !isValidXyzUrl(customTileUrl)) return
 
     const timer = setTimeout(() => {
-      const src = map.getSource('custom-raster-src') as maplibregl.RasterTileSource | undefined
-      if (src && typeof src.setTiles === 'function') {
-        src.setTiles([customTileUrl.trim()])
-      }
+      const style = map.getStyle()
+      const source = style?.sources['custom-raster-src']
+      const next = customXyzSource(customTileUrl)
+      if (source?.type !== 'raster' || source.tiles?.[0] === next.tiles?.[0]) return
+      map.setStyle({ ...style, sources: { ...style.sources, 'custom-raster-src': next } })
     }, 500)
     return () => clearTimeout(timer)
   }, [basemapId, customTileUrl, styleEpoch])
@@ -718,7 +636,7 @@ export const MapCanvas: React.FC = () => {
     const map = mapRef.current
     if (!map || !styleLoadedRef.current) return
     const valid = isValidXyzUrl(heatmapTileUrl)
-    const shouldShow = showHeatmapOverlay || basemapId === 'strava-heatmap'
+    const shouldShow = showHeatmapOverlay
 
     if (!valid) {
       if (map.getLayer('custom-heatmap-layer')) map.removeLayer('custom-heatmap-layer')
@@ -1009,7 +927,7 @@ export const MapCanvas: React.FC = () => {
     const src = map.getSource('cyclist-heatmap-routes') as maplibregl.GeoJSONSource | undefined
     if (!src) return
 
-    const shouldRender = showHeatmapOverlay || basemapId === 'strava-heatmap'
+    const shouldRender = showHeatmapOverlay
     if (!shouldRender) {
       src.setData(EMPTY_FC)
       return
@@ -1052,29 +970,35 @@ export const MapCanvas: React.FC = () => {
     if (!src) return
 
     const modeColorMap: Record<RoutingMode, string> = {
-      'cycle-frontage': '#10B981',
-      'cycle-main': '#F97316',
+      'cycle-frontage': CYCLING_ROUTE_PALETTE['cycle-frontage'].active,
+      'cycle-main': CYCLING_ROUTE_PALETTE['cycle-main'].active,
       ferry: '#0891B2',
       freehand: '#EC4899'
     }
     const routeFc: GeoJSON.FeatureCollection = {
       type: 'FeatureCollection',
-      features: legs
-        .filter((l) => l.coordinates.length >= 2)
-        .map((l, idx) => ({
-          type: 'Feature',
-          properties: {
-            legIndex: idx,
-            mode: l.mode,
-            color: modeColorMap[l.mode],
-            isDirectFallback: Boolean(l.isDirectFallback),
-            isPending: Boolean(l.isPending)
-          },
-          geometry: {
-            type: 'LineString',
-            coordinates: l.coordinates.map((c) => [c[0], c[1]])
-          }
-        }))
+      features: legs.flatMap((leg, legIndex) => {
+        if (leg.isPending) return []
+        return completedRouteParts(leg).flatMap(({ startIndex, endIndex, ferry, source }): GeoJSON.Feature[] => {
+          if (endIndex <= startIndex) return []
+          const waterStatus = leg.mode === 'ferry' ? 'manual' : source !== 'direct' ? ferry?.bicycle : undefined
+          return [{
+            type: 'Feature',
+            properties: {
+              legIndex,
+              mode: leg.mode,
+              color: waterStatus === 'manual' || waterStatus === 'unknown' ? '#647c8b' : waterStatus ? '#087e9c' : modeColorMap[leg.mode],
+              ...(waterStatus && { waterStatus }),
+              isDirectFallback: false,
+              isPending: false
+            },
+            geometry: {
+              type: 'LineString',
+              coordinates: leg.coordinates.slice(startIndex, endIndex + 1).map((c) => [c[0], c[1]])
+            }
+          }]
+        })
+      })
     }
     src.setData(transformGeoJSONForDisplay(routeFc, activeCrs))
 
@@ -1082,6 +1006,7 @@ export const MapCanvas: React.FC = () => {
     if (riskSrc) {
       const riskFeatures: GeoJSON.Feature[] = []
       legs.forEach((l, legIdx) => {
+        if (l.isPending || l.isDirectFallback) return
         for (const r of l.risks ?? []) {
           if (r.coordinates.length < 2) continue
           riskFeatures.push({
@@ -1241,7 +1166,7 @@ export const MapCanvas: React.FC = () => {
               manualType: true
             })
           } else {
-            const distM = computeDistanceAlongRouteMeters(st.legs, curWp.lon, curWp.lat).distanceM
+            const distM = projectOnCompletedRoute(st.legs, curWp.lon, curWp.lat)?.distanceM ?? 0
             const defaultName = curWp.label || ''
             const inferred = inferCueTypeFromText(defaultName)
             setCueEditor({
@@ -1311,13 +1236,12 @@ export const MapCanvas: React.FC = () => {
             st.getActiveBasemap().crs === 'GCJ02'
               ? gcj02ToWgs84Coord([ll.lng, ll.lat])
               : [ll.lng, ll.lat]
-          const precomputed = buildCommitPrecomputed(wp.id, [wgs[0], wgs[1]])
           lastPreviewHitRef.current = null
           clearPreviewLayer()
 
           const liveIdx = st.waypoints.findIndex((w) => w.id === wp.id)
           if (liveIdx === -1) return
-          void st.moveWaypoint(liveIdx, wgs[0], wgs[1], precomputed)
+          void st.moveWaypoint(liveIdx, wgs[0], wgs[1])
         })
       }
 
@@ -1518,6 +1442,8 @@ export const MapCanvas: React.FC = () => {
 
   return (
     <div ref={containerRef} className="w-full h-full relative">
+      <MapRouteChoices map={mapRef.current} legs={legs} crs={activeCrs} styleEpoch={styleEpoch}
+        enabled={mode === 'planner' && showRouteAlternatives} interactive={!isDrawingFreehand && !isDrawingPrivacyPolygon && !isReshapingSegment && pendingInsertLegIndex === null} />
       {isReshapingSegment && (
         <div
           data-testid="reshape-banner"

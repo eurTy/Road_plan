@@ -1,0 +1,1008 @@
+{
+  "date": "2026-12-11",
+  "coordinates": "WGS 84, [longitude, latitude]",
+  "licence": "OpenStreetMap points © OpenStreetMap contributors (ODbL)",
+  "shantouShanghai": {
+    "seed": 2026121103,
+    "results": [
+      {
+        "id": "shantou-same-n",
+        "leg": 1,
+        "area": "shantou",
+        "kind": "同岸",
+        "mode": "cycle-main",
+        "from": [
+          116.7167407,
+          23.3591162
+        ],
+        "to": [
+          116.7197052,
+          23.3598075
+        ],
+        "engine": "local-brouter",
+        "routable": true,
+        "appM": 1637,
+        "vertices": 25,
+        "appFerry": [],
+        "comparisonMinimumM": 467,
+        "comparisonFerry": [],
+        "comparisonAllM": [
+          467
+        ],
+        "appSnapM": [
+          0,
+          0
+        ],
+        "referenceSnapM": [
+          1,
+          57
+        ],
+        "appReviewQueriesForThisCase": 0
+      },
+      {
+        "id": "shantou-same-s",
+        "leg": 1,
+        "area": "shantou",
+        "kind": "同岸",
+        "mode": "cycle-frontage",
+        "from": [
+          116.6925345,
+          23.3264347
+        ],
+        "to": [
+          116.6778538,
+          23.3339158
+        ],
+        "engine": "local-brouter",
+        "routable": true,
+        "appM": 4677,
+        "vertices": 72,
+        "appFerry": [],
+        "comparisonMinimumM": 4346,
+        "comparisonFerry": [],
+        "comparisonAllM": [
+          4712,
+          4346
+        ],
+        "appSnapM": [
+          0,
+          0
+        ],
+        "referenceSnapM": [
+          4,
+          6
+        ],
+        "appReviewQueriesForThisCase": 0
+      },
+      {
+        "id": "shantou-cross-ns",
+        "leg": 1,
+        "area": "shantou",
+        "kind": "跨江",
+        "mode": "cycle-main",
+        "from": [
+          116.6825192,
+          23.3539059
+        ],
+        "to": [
+          116.6852072,
+          23.3335505
+        ],
+        "engine": "amap-cycling",
+        "routable": true,
+        "appM": 6121,
+        "vertices": 155,
+        "appFerry": [
+          {
+            "name": "广场轮渡-礐石轮渡码头",
+            "bicycle": "allowed"
+          }
+        ],
+        "comparisonMinimumM": 5612,
+        "comparisonFerry": [
+          "广场轮渡-礐石轮渡码头"
+        ],
+        "comparisonAllM": [
+          105855,
+          5612,
+          6710
+        ],
+        "appSnapM": [
+          0,
+          0
+        ],
+        "referenceSnapM": [
+          4,
+          12
+        ],
+        "appReviewQueriesForThisCase": 1
+      },
+      {
+        "id": "shantou-cross-sn",
+        "leg": 1,
+        "area": "shantou",
+        "kind": "跨江",
+        "mode": "cycle-frontage",
+        "from": [
+          116.6781882,
+          23.3314351
+        ],
+        "to": [
+          116.7215561,
+          23.3628258
+        ],
+        "engine": "amap-cycling",
+        "routable": true,
+        "appM": 9335,
+        "vertices": 202,
+        "appFerry": [
+          {
+            "name": "广场轮渡-礐石轮渡码头",
+            "bicycle": "allowed"
+          }
+        ],
+        "comparisonMinimumM": 10385,
+        "comparisonFerry": [
+          "广场轮渡-礐石轮渡码头"
+        ],
+        "comparisonAllM": [
+          10385,
+          10830,
+          11566
+        ],
+        "appSnapM": [
+          0,
+          0
+        ],
+        "referenceSnapM": [
+          1,
+          1
+        ],
+        "appReviewQueriesForThisCase": 2
+      },
+      {
+        "id": "shantou-multi",
+        "leg": 1,
+        "area": "shantou",
+        "kind": "多点",
+        "mode": "cycle-main",
+        "from": [
+          116.6906007,
+          23.3322835
+        ],
+        "to": [
+          116.7033214,
+          23.3547599
+        ],
+        "engine": "amap-cycling",
+        "routable": true,
+        "appM": 8071,
+        "vertices": 138,
+        "appFerry": [
+          {
+            "name": "广场轮渡-礐石轮渡码头",
+            "bicycle": "allowed"
+          }
+        ],
+        "comparisonMinimumM": 8046,
+        "comparisonFerry": [
+          "广场轮渡-礐石轮渡码头"
+        ],
+        "comparisonAllM": [
+          10123,
+          8046
+        ],
+        "appSnapM": [
+          0,
+          0
+        ],
+        "referenceSnapM": [
+          1,
+          3
+        ],
+        "appReviewQueriesForThisCase": 4
+      },
+      {
+        "id": "shantou-multi",
+        "leg": 2,
+        "area": "shantou",
+        "kind": "多点",
+        "mode": "cycle-main",
+        "from": [
+          116.7033214,
+          23.3547599
+        ],
+        "to": [
+          116.6683167,
+          23.3400717
+        ],
+        "engine": "amap-cycling",
+        "routable": true,
+        "appM": 5247,
+        "vertices": 97,
+        "appFerry": [
+          {
+            "name": "广场轮渡-礐石轮渡码头",
+            "bicycle": "allowed"
+          }
+        ],
+        "comparisonMinimumM": 5501,
+        "comparisonFerry": [
+          "广场轮渡-礐石轮渡码头"
+        ],
+        "comparisonAllM": [
+          105391,
+          5501,
+          5969
+        ],
+        "appSnapM": [
+          1,
+          0
+        ],
+        "referenceSnapM": [
+          3,
+          2
+        ],
+        "appReviewQueriesForThisCase": 4
+      },
+      {
+        "id": "shanghai-same-n",
+        "leg": 1,
+        "area": "shanghai",
+        "kind": "同岸",
+        "mode": "cycle-main",
+        "from": [
+          121.4962584,
+          31.2153779
+        ],
+        "to": [
+          121.4949014,
+          31.2101626
+        ],
+        "engine": "local-brouter",
+        "routable": true,
+        "appM": 1334,
+        "vertices": 40,
+        "appFerry": [],
+        "comparisonMinimumM": 738,
+        "comparisonFerry": [],
+        "comparisonAllM": [
+          738,
+          1033
+        ],
+        "appSnapM": [
+          0,
+          64
+        ],
+        "referenceSnapM": [
+          3,
+          2
+        ],
+        "appReviewQueriesForThisCase": 0
+      },
+      {
+        "id": "shanghai-same-s",
+        "leg": 1,
+        "area": "shanghai",
+        "kind": "同岸",
+        "mode": "cycle-frontage",
+        "from": [
+          121.5028546,
+          31.2039594
+        ],
+        "to": [
+          121.50064,
+          31.2024941
+        ],
+        "engine": "local-brouter",
+        "routable": true,
+        "appM": 716,
+        "vertices": 23,
+        "appFerry": [],
+        "comparisonMinimumM": 309,
+        "comparisonFerry": [],
+        "comparisonAllM": [
+          309,
+          643
+        ],
+        "appSnapM": [
+          0,
+          0
+        ],
+        "referenceSnapM": [
+          1,
+          25
+        ],
+        "appReviewQueriesForThisCase": 0
+      },
+      {
+        "id": "shanghai-cross-ns",
+        "leg": 1,
+        "area": "shanghai",
+        "kind": "跨江",
+        "mode": "cycle-main",
+        "from": [
+          121.4945573,
+          31.2157506
+        ],
+        "to": [
+          121.5079264,
+          31.2023974
+        ],
+        "engine": "local-brouter",
+        "routable": true,
+        "appM": 3257,
+        "vertices": 50,
+        "appFerry": [
+          {
+            "name": "塘董线",
+            "bicycle": "allowed"
+          }
+        ],
+        "comparisonMinimumM": 2751,
+        "comparisonFerry": [
+          "南陆线"
+        ],
+        "comparisonAllM": [
+          6933,
+          2751,
+          5220
+        ],
+        "appSnapM": [
+          0,
+          0
+        ],
+        "referenceSnapM": [
+          0,
+          16
+        ],
+        "appReviewQueriesForThisCase": 0
+      },
+      {
+        "id": "shanghai-cross-sn",
+        "leg": 1,
+        "area": "shanghai",
+        "kind": "跨江",
+        "mode": "cycle-frontage",
+        "from": [
+          121.5017429,
+          31.2037239
+        ],
+        "to": [
+          121.4943647,
+          31.2142847
+        ],
+        "engine": "local-brouter",
+        "routable": true,
+        "appM": 1701,
+        "vertices": 47,
+        "appFerry": [
+          {
+            "name": "南陆线",
+            "bicycle": "allowed"
+          }
+        ],
+        "comparisonMinimumM": 1700,
+        "comparisonFerry": [
+          "南陆线"
+        ],
+        "comparisonAllM": [
+          7494,
+          1700
+        ],
+        "appSnapM": [
+          0,
+          0
+        ],
+        "referenceSnapM": [
+          1,
+          0
+        ],
+        "appReviewQueriesForThisCase": 0
+      },
+      {
+        "id": "shanghai-multi",
+        "leg": 1,
+        "area": "shanghai",
+        "kind": "多点",
+        "mode": "cycle-main",
+        "from": [
+          121.4998173,
+          31.2017477
+        ],
+        "to": [
+          121.5028677,
+          31.2144494
+        ],
+        "engine": "local-brouter",
+        "routable": true,
+        "appM": 2570,
+        "vertices": 101,
+        "appFerry": [
+          {
+            "name": "塘董线",
+            "bicycle": "allowed"
+          }
+        ],
+        "comparisonMinimumM": 2322,
+        "comparisonFerry": [
+          "南陆线"
+        ],
+        "comparisonAllM": [
+          8660,
+          2322,
+          9828
+        ],
+        "appSnapM": [
+          0,
+          0
+        ],
+        "referenceSnapM": [
+          19,
+          2
+        ],
+        "appReviewQueriesForThisCase": 0
+      },
+      {
+        "id": "shanghai-multi",
+        "leg": 2,
+        "area": "shanghai",
+        "kind": "多点",
+        "mode": "cycle-main",
+        "from": [
+          121.5028677,
+          31.2144494
+        ],
+        "to": [
+          121.5083599,
+          31.2032895
+        ],
+        "engine": "local-brouter",
+        "routable": true,
+        "appM": 2332,
+        "vertices": 32,
+        "appFerry": [
+          {
+            "name": "塘董线",
+            "bicycle": "allowed"
+          }
+        ],
+        "comparisonMinimumM": 2248,
+        "comparisonFerry": [
+          "南陆线"
+        ],
+        "comparisonAllM": [
+          7630,
+          2248,
+          8000
+        ],
+        "appSnapM": [
+          0,
+          0
+        ],
+        "referenceSnapM": [
+          2,
+          21
+        ],
+        "appReviewQueriesForThisCase": 0
+      }
+    ]
+  },
+  "xiamenQuanzhou": {
+    "seed": 20261211,
+    "results": [
+      {
+        "name": "xiamen-01-main",
+        "region": "xiamen",
+        "kind": "同岛",
+        "mode": "cycle-main",
+        "points": [
+          [
+            118.0871593,
+            24.4596357
+          ],
+          [
+            118.1140308,
+            24.4983442
+          ]
+        ],
+        "legs": [
+          {
+            "distanceM": 7579,
+            "engine": "local-brouter",
+            "vertices": 118,
+            "amapOrdinaryBicycleMetres": [
+              7811,
+              7905,
+              7929
+            ],
+            "water": []
+          }
+        ]
+      },
+      {
+        "name": "xiamen-01-side",
+        "region": "xiamen",
+        "kind": "同岛",
+        "mode": "cycle-frontage",
+        "points": [
+          [
+            118.0871593,
+            24.4596357
+          ],
+          [
+            118.1140308,
+            24.4983442
+          ]
+        ],
+        "legs": [
+          {
+            "distanceM": 8561,
+            "engine": "local-brouter",
+            "vertices": 123,
+            "amapOrdinaryBicycleMetres": [
+              7811,
+              7905,
+              7929
+            ],
+            "water": []
+          }
+        ]
+      },
+      {
+        "name": "xiamen-02-main",
+        "region": "xiamen",
+        "kind": "跨海湾",
+        "mode": "cycle-main",
+        "points": [
+          [
+            118.0892463,
+            24.4593699
+          ],
+          [
+            118.0339927,
+            24.4907133
+          ]
+        ],
+        "legs": [
+          {
+            "distanceM": 33250,
+            "engine": "local-brouter",
+            "vertices": 445,
+            "amapOrdinaryBicycleMetres": [
+              36487,
+              42028,
+              42182
+            ],
+            "water": []
+          }
+        ]
+      },
+      {
+        "name": "xiamen-02-side",
+        "region": "xiamen",
+        "kind": "跨海湾",
+        "mode": "cycle-frontage",
+        "points": [
+          [
+            118.0892463,
+            24.4593699
+          ],
+          [
+            118.0339927,
+            24.4907133
+          ]
+        ],
+        "legs": [
+          {
+            "distanceM": 33999,
+            "engine": "local-brouter",
+            "vertices": 465,
+            "amapOrdinaryBicycleMetres": [
+              36487,
+              42028,
+              42182
+            ],
+            "water": []
+          }
+        ]
+      },
+      {
+        "name": "xiamen-03-main",
+        "region": "xiamen",
+        "kind": "跨海湾",
+        "mode": "cycle-main",
+        "points": [
+          [
+            118.0948349,
+            24.559355
+          ],
+          [
+            118.1113282,
+            24.4955264
+          ]
+        ],
+        "legs": [
+          {
+            "distanceM": 9498,
+            "engine": "local-brouter",
+            "vertices": 143,
+            "amapOrdinaryBicycleMetres": [
+              9704
+            ],
+            "water": []
+          }
+        ]
+      },
+      {
+        "name": "xiamen-03-side",
+        "region": "xiamen",
+        "kind": "跨海湾",
+        "mode": "cycle-frontage",
+        "points": [
+          [
+            118.0948349,
+            24.559355
+          ],
+          [
+            118.1113282,
+            24.4955264
+          ]
+        ],
+        "legs": [
+          {
+            "distanceM": 9503,
+            "engine": "local-brouter",
+            "vertices": 149,
+            "amapOrdinaryBicycleMetres": [
+              9704
+            ],
+            "water": []
+          }
+        ]
+      },
+      {
+        "name": "xiamen-04-main",
+        "region": "xiamen",
+        "kind": "三点",
+        "mode": "cycle-main",
+        "points": [
+          [
+            118.0884152,
+            24.5657676
+          ],
+          [
+            118.0830865,
+            24.4660475
+          ],
+          [
+            118.0310216,
+            24.4792754
+          ]
+        ],
+        "legs": [
+          {
+            "distanceM": 15458,
+            "engine": "local-brouter",
+            "vertices": 211,
+            "amapOrdinaryBicycleMetres": [
+              14834,
+              15589
+            ],
+            "water": []
+          },
+          {
+            "distanceM": 33129,
+            "engine": "local-brouter",
+            "vertices": 451,
+            "amapOrdinaryBicycleMetres": [
+              41953,
+              43000
+            ],
+            "water": []
+          }
+        ]
+      },
+      {
+        "name": "xiamen-04-side",
+        "region": "xiamen",
+        "kind": "三点",
+        "mode": "cycle-frontage",
+        "points": [
+          [
+            118.0884152,
+            24.5657676
+          ],
+          [
+            118.0830865,
+            24.4660475
+          ],
+          [
+            118.0310216,
+            24.4792754
+          ]
+        ],
+        "legs": [
+          {
+            "distanceM": 14634,
+            "engine": "local-brouter",
+            "vertices": 177,
+            "amapOrdinaryBicycleMetres": [
+              14834,
+              15589
+            ],
+            "water": []
+          },
+          {
+            "distanceM": 33515,
+            "engine": "local-brouter",
+            "vertices": 490,
+            "amapOrdinaryBicycleMetres": [
+              41953,
+              43000
+            ],
+            "water": []
+          }
+        ]
+      },
+      {
+        "name": "quanzhou-05-main",
+        "region": "quanzhou",
+        "kind": "同岸",
+        "mode": "cycle-main",
+        "points": [
+          [
+            118.5690049,
+            24.9128732
+          ],
+          [
+            118.5964006,
+            24.9131246
+          ]
+        ],
+        "legs": [
+          {
+            "distanceM": 4072,
+            "engine": "local-brouter",
+            "vertices": 94,
+            "amapOrdinaryBicycleMetres": [
+              4586,
+              4632,
+              5058
+            ],
+            "water": []
+          }
+        ]
+      },
+      {
+        "name": "quanzhou-05-side",
+        "region": "quanzhou",
+        "kind": "同岸",
+        "mode": "cycle-frontage",
+        "points": [
+          [
+            118.5690049,
+            24.9128732
+          ],
+          [
+            118.5964006,
+            24.9131246
+          ]
+        ],
+        "legs": [
+          {
+            "distanceM": 4647,
+            "engine": "local-brouter",
+            "vertices": 95,
+            "amapOrdinaryBicycleMetres": [
+              4586,
+              4632,
+              5058
+            ],
+            "water": []
+          }
+        ]
+      },
+      {
+        "name": "quanzhou-06-main",
+        "region": "quanzhou",
+        "kind": "跨晋江",
+        "mode": "cycle-main",
+        "points": [
+          [
+            118.5978521,
+            24.9190142
+          ],
+          [
+            118.5844077,
+            24.8474312
+          ]
+        ],
+        "legs": [
+          {
+            "distanceM": 10544,
+            "engine": "local-brouter",
+            "vertices": 139,
+            "amapOrdinaryBicycleMetres": [
+              10587,
+              10878,
+              11007
+            ],
+            "water": []
+          }
+        ]
+      },
+      {
+        "name": "quanzhou-06-side",
+        "region": "quanzhou",
+        "kind": "跨晋江",
+        "mode": "cycle-frontage",
+        "points": [
+          [
+            118.5978521,
+            24.9190142
+          ],
+          [
+            118.5844077,
+            24.8474312
+          ]
+        ],
+        "legs": [
+          {
+            "distanceM": 10647,
+            "engine": "local-brouter",
+            "vertices": 131,
+            "amapOrdinaryBicycleMetres": [
+              10587,
+              10878,
+              11007
+            ],
+            "water": []
+          }
+        ]
+      },
+      {
+        "name": "quanzhou-07-main",
+        "region": "quanzhou",
+        "kind": "跨洛阳江",
+        "mode": "cycle-main",
+        "points": [
+          [
+            118.7053131,
+            24.9750593
+          ],
+          [
+            118.5985877,
+            24.9096313
+          ]
+        ],
+        "legs": [
+          {
+            "distanceM": 15711,
+            "engine": "local-brouter",
+            "vertices": 156,
+            "amapOrdinaryBicycleMetres": [
+              16193
+            ],
+            "water": []
+          }
+        ]
+      },
+      {
+        "name": "quanzhou-07-side",
+        "region": "quanzhou",
+        "kind": "跨洛阳江",
+        "mode": "cycle-frontage",
+        "points": [
+          [
+            118.7053131,
+            24.9750593
+          ],
+          [
+            118.5985877,
+            24.9096313
+          ]
+        ],
+        "legs": [
+          {
+            "distanceM": 15792,
+            "engine": "local-brouter",
+            "vertices": 189,
+            "amapOrdinaryBicycleMetres": [
+              16193
+            ],
+            "water": []
+          }
+        ]
+      },
+      {
+        "name": "quanzhou-08-main",
+        "region": "quanzhou",
+        "kind": "三点",
+        "mode": "cycle-main",
+        "points": [
+          [
+            118.5809267,
+            24.8354765
+          ],
+          [
+            118.587844,
+            24.9129336
+          ],
+          [
+            118.7051017,
+            24.9636394
+          ]
+        ],
+        "legs": [
+          {
+            "distanceM": 11882,
+            "engine": "local-brouter",
+            "vertices": 151,
+            "amapOrdinaryBicycleMetres": [
+              11409,
+              12611,
+              13242
+            ],
+            "water": []
+          },
+          {
+            "distanceM": 18555,
+            "engine": "local-brouter",
+            "vertices": 197,
+            "amapOrdinaryBicycleMetres": [
+              16766,
+              18112,
+              19077
+            ],
+            "water": []
+          }
+        ]
+      },
+      {
+        "name": "quanzhou-08-side",
+        "region": "quanzhou",
+        "kind": "三点",
+        "mode": "cycle-frontage",
+        "points": [
+          [
+            118.5809267,
+            24.8354765
+          ],
+          [
+            118.587844,
+            24.9129336
+          ],
+          [
+            118.7051017,
+            24.9636394
+          ]
+        ],
+        "legs": [
+          {
+            "distanceM": 13878,
+            "engine": "local-brouter",
+            "vertices": 162,
+            "amapOrdinaryBicycleMetres": [
+              11409,
+              12611,
+              13242
+            ],
+            "water": []
+          },
+          {
+            "distanceM": 18614,
+            "engine": "local-brouter",
+            "vertices": 200,
+            "amapOrdinaryBicycleMetres": [
+              16766,
+              18112,
+              19077
+            ],
+            "water": []
+          }
+        ]
+      }
+    ]
+  }
+}

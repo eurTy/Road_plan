@@ -164,7 +164,25 @@ export interface UnifiedStyleOptions {
 
 export function isValidXyzUrl(url: string): boolean {
   const trimmed = url.trim()
-  return /^https?:\/\/.+\{z\}.+\{x\}.+\{y\}/i.test(trimmed) || /^https?:\/\/.+\{z\}.+\{y\}.+\{x\}/i.test(trimmed)
+  if (!['{z}', '{x}', '{y}'].every((token) => trimmed.includes(token))) return false
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+  } catch {
+    return false
+  }
+}
+
+export function customXyzSource(url: string): maplibregl.RasterSourceSpecification {
+  const osm = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
+  const tile = isValidXyzUrl(url) ? url.trim() : osm
+  return {
+    type: 'raster',
+    tiles: [tile],
+    tileSize: 256,
+    maxzoom: 19,
+    attribution: tile === osm ? '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' : undefined
+  }
 }
 
 function buildWorkbenchSources(): Record<string, maplibregl.SourceSpecification> {
@@ -179,6 +197,7 @@ function buildWorkbenchSources(): Record<string, maplibregl.SourceSpecification>
     'road-candidates': { type: 'geojson', data: EMPTY_FC },
     'planner-nogos': { type: 'geojson', data: EMPTY_FC },
     'planner-route': { type: 'geojson', data: EMPTY_FC },
+    'planner-route-review': { type: 'geojson', data: EMPTY_FC },
     'planner-risks': { type: 'geojson', data: EMPTY_FC },
     'planner-preview': { type: 'geojson', data: EMPTY_FC }
   }
@@ -421,6 +440,20 @@ function buildWorkbenchOverlayLayers(): maplibregl.LayerSpecification[] {
       paint: { 'line-color': '#dc2626', 'line-width': 2, 'line-dasharray': [2, 2], 'line-opacity': 0.9 }
     },
     {
+      id: 'planner-route-review-outline',
+      type: 'line',
+      source: 'planner-route-review',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': ['get', 'outline'], 'line-width': 6, 'line-opacity': 0.95 }
+    },
+    {
+      id: 'planner-route-review-line',
+      type: 'line',
+      source: 'planner-route-review',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': ['get', 'color'], 'line-width': 4.5 }
+    },
+    {
       id: 'planner-route-casing',
       type: 'line',
       source: 'planner-route',
@@ -434,6 +467,20 @@ function buildWorkbenchOverlayLayers(): maplibregl.LayerSpecification[] {
       filter: ['all', ['!=', ['get', 'isDirectFallback'], true], ['!=', ['get', 'isPending'], true]],
       layout: { 'line-cap': 'round', 'line-join': 'round' },
       paint: { 'line-color': ['get', 'color'], 'line-width': 5, 'line-opacity': 0.95 }
+    },
+    {
+      id: 'planner-water-unverified', type: 'line', source: 'planner-route',
+      filter: ['in', ['get', 'waterStatus'], ['literal', ['manual', 'unknown']]],
+      paint: { 'line-color': '#f1f5f9', 'line-width': 2, 'line-dasharray': [2, 3] }
+    },
+    {
+      id: 'planner-water-label', type: 'symbol', source: 'planner-route',
+      filter: ['has', 'waterStatus'],
+      layout: {
+        'symbol-placement': 'line-center', 'text-offset': [0, -0.9], 'text-size': 11, 'text-font': ['Noto Sans Regular'],
+        'text-field': ['match', ['get', 'waterStatus'], 'manual', '手绘水上', 'unknown', '轮渡 · 携车待核', '轮渡']
+      },
+      paint: { 'text-color': '#164e63', 'text-halo-color': '#fff', 'text-halo-width': 1.5 }
     },
     {
       id: 'planner-route-pending-line',
@@ -563,7 +610,7 @@ export function buildStyleForBasemap(opts: UnifiedStyleOptions): maplibregl.Styl
     contourTilesUrl,
     demTilesUrl
   } = opts
-  const showHeatmap = showHeatmapOverlay || initialBasemapId === 'strava-heatmap'
+  const showHeatmap = showHeatmapOverlay
   const wbSources = buildWorkbenchSources()
   const terrainSources = buildTerrainSources(contourTilesUrl, demTilesUrl)
   const hasDem = Boolean(terrainSources['terrain-dem'])
@@ -590,7 +637,8 @@ export function buildStyleForBasemap(opts: UnifiedStyleOptions): maplibregl.Styl
             'https://webrd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}'
           ],
           tileSize: 256,
-          maxzoom: 18
+          maxzoom: 18,
+          attribution: '© 高德地图'
         },
         ...wbSources
       },
@@ -605,18 +653,10 @@ export function buildStyleForBasemap(opts: UnifiedStyleOptions): maplibregl.Styl
 
   // User-supplied custom XYZ raster basemap
   if (initialBasemapId === 'custom') {
-    const customUrl = isValidXyzUrl(customTileUrl)
-      ? customTileUrl.trim()
-      : 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
     return {
       version: 8,
       sources: {
-        'custom-raster-src': {
-          type: 'raster',
-          tiles: [customUrl],
-          tileSize: 256,
-          maxzoom: 19
-        },
+        'custom-raster-src': customXyzSource(customTileUrl),
         ...wbSources
       },
       layers: [
@@ -682,7 +722,8 @@ export function buildStyleForBasemap(opts: UnifiedStyleOptions): maplibregl.Styl
             'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
           ],
           tileSize: 256,
-          maxzoom: 18
+          maxzoom: 18,
+          attribution: '© Esri World Imagery'
         },
         openmaptiles: bright.sources.openmaptiles,
         ...wbSources

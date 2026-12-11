@@ -180,7 +180,7 @@ export const SearchBox: React.FC = () => {
         <button
           type="button"
           onClick={() => setShowSettings(!showSettings)}
-          title="搜索源设置 (可选高德 POI Key)"
+          title="高德 Web 服务设置（地点搜索和骑行复核）"
           className={`p-1 rounded transition ${
             amapKey ? 'text-emerald-400 bg-emerald-950/60' : 'text-slate-400 hover:text-white'
           }`}
@@ -200,12 +200,15 @@ export const SearchBox: React.FC = () => {
       {showSettings && (
         <div className="p-2.5 rounded-lg bg-[#262729]/95 backdrop-blur border border-neutral-700 shadow-xl space-y-1.5">
           <div className="text-[11px] font-medium text-neutral-300">
-            高德 Web 服务 Key（可选，留空默认使用免 Key 的 OSM / Photon）
+            高德 Web 服务 Key · 地点搜索与国内骑行复核
           </div>
           <input
+            type="password"
+            autoComplete="off"
+            aria-label="高德 Web 服务 Key"
             value={amapKey}
             onChange={(e) => setAmapKey(e.target.value)}
-            placeholder="填入高德 Key 可提升国内小店/小区 POI 精度（自动转 WGS-84）"
+            placeholder="输入 Key，重算后自动核对存疑路段"
             className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-[11px] text-neutral-200 focus:outline-none focus:border-sky-500"
           />
         </div>

@@ -10,7 +10,7 @@
 import crypto from 'crypto'
 import path from 'path'
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
-import { computeGeodesicLengthMeters } from '../shared/geo'
+import { computeGeodesicLengthMeters, navigationExportIssue } from '../shared/geo'
 import { IPC } from '../shared/ipc'
 import type {
   ClimbPreference,
@@ -42,8 +42,12 @@ export function closeCompanionWindows(): void {
   }
 }
 
-export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterService): void {
+export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterService, hiddenFixture = false): void {
   const getDefaultGpkgPath = () => path.join(app.getPath('userData'), 'workspace', 'footprints.gpkg')
+  const cancelRouting = () => {
+    brouter.cancelPreview()
+    brouter.cancelRoute()
+  }
 
   ipcMain.handle(IPC.PROJECT_OPEN_DEFAULT, async () => {
     await store.openOrCreate(getDefaultGpkgPath())
@@ -57,6 +61,7 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
       properties: ['openFile']
     })
     if (res.canceled || res.filePaths.length === 0) return null
+    cancelRouting()
     await store.openOrCreate(res.filePaths[0])
     return store.getStatePayload()
   })
@@ -68,6 +73,7 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
       filters: [{ name: 'GeoPackage (*.gpkg)', extensions: ['gpkg'] }]
     })
     if (res.canceled || !res.filePath) return null
+    cancelRouting()
     await store.openOrCreate(res.filePath)
     return store.getStatePayload()
   })
@@ -196,12 +202,14 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
       throw new Error('无效的隐私区配置')
     }
     store.savePrivacyZone(zone)
+    cancelRouting()
     await store.save()
     return store.getStatePayload()
   })
 
   ipcMain.handle(IPC.PRIVACY_DELETE_ZONE, async (_ev, zoneId: string) => {
     store.deletePrivacyZone(zoneId)
+    cancelRouting()
     await store.save()
     return store.getStatePayload()
   })
@@ -212,6 +220,7 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
   })
 
   ipcMain.handle(IPC.SNAPSHOT_ROLLBACK, async (_ev, releaseId: string) => {
+    cancelRouting()
     await store.rollbackToSnapshot(releaseId)
     return store.getStatePayload()
   })
@@ -226,6 +235,8 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
   })
 
   ipcMain.handle(IPC.EXPORT_ROUTE, async (_ev, plan: RoutePlan, format: 'gpx' | 'fit' | 'geojson') => {
+    const issue = format === 'geojson' ? undefined : navigationExportIssue(plan.legs)
+    if (issue) throw new Error(issue)
     const extMap = { gpx: 'gpx', fit: 'fit', geojson: 'geojson' }
     const res = await dialog.showSaveDialog({
       title: `导出路书 (${format.toUpperCase()})`,
@@ -253,15 +264,13 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
           throw new Error('算路输入包含非法坐标')
         }
       }
-      let acceptedSegments: FootprintSegment[] = []
-      let privacyZones: PrivacyZone[] = []
+      let privacyZones: PrivacyZone[] | null = null
       try {
-        acceptedSegments = store.listSegments().filter((s) => s.status === 'accepted')
         privacyZones = store.listPrivacyZones().filter((z) => z.enabled)
       } catch {
-        // Store not yet initialized
+        // Only local routing is available until the privacy configuration can be read.
       }
-      return brouter.route(waypoints, mode, requestKeyOrOpts, acceptedSegments, privacyZones)
+      return brouter.route(waypoints, mode, requestKeyOrOpts, undefined, privacyZones)
     }
   )
 
@@ -277,11 +286,11 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
       options?: { climbPreference?: ClimbPreference; nogos?: NogoPoint[] }
     ) => {
       if (!Array.isArray(legs)) return { aborted: true, coordinatesList: [] }
-      let privacyZones: PrivacyZone[] = []
+      let privacyZones: PrivacyZone[] | null = null
       try {
         privacyZones = store.listPrivacyZones().filter((z) => z.enabled)
       } catch {
-        // Store not yet initialized
+        // Only local routing is available until the privacy configuration can be read.
       }
       return brouter.previewLegs(legs, { ...options, privacyZones })
     }
@@ -320,12 +329,15 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
 
       if (stravaHeatmapWin && !stravaHeatmapWin.isDestroyed()) {
         await stravaHeatmapWin.loadURL(targetUrl)
-        if (stravaHeatmapWin.isMinimized()) stravaHeatmapWin.restore()
-        stravaHeatmapWin.focus()
+        if (!hiddenFixture) {
+          if (stravaHeatmapWin.isMinimized()) stravaHeatmapWin.restore()
+          stravaHeatmapWin.focus()
+        }
         return
       }
 
       stravaHeatmapWin = new BrowserWindow({
+        ...(hiddenFixture ? { show: false, focusable: false, skipTaskbar: true } : {}),
         width: 1200,
         height: 820,
         title: 'Strava 全球骑行热力图 · 官方登录视野联动',
@@ -359,7 +371,7 @@ export function registerIpcHandlers(store: GeoPackageStore, brouter: BRouterServ
   ipcMain.handle(IPC.BROUTER_DOWNLOAD_SEGMENT, async (_ev, segName: string) => brouter.downloadSegment(segName))
   ipcMain.handle(IPC.BROUTER_START_LOCAL, async () => brouter.startLocalServer())
   ipcMain.handle(IPC.BROUTER_STOP_LOCAL, async () => {
-    brouter.stopLocalServer()
+    await brouter.stopLocalServer()
     return brouter.getStatus()
   })
 }

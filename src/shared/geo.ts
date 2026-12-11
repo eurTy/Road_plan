@@ -11,11 +11,13 @@ import type {
   Coord,
   ElevationSample,
   RouteLeg,
+  RoutePart,
   RouteRiskSegment,
   SegmentKind,
   TrackAnomaly,
   TrackPoint
 } from './types'
+import { ferryStatus } from './route-ferry'
 
 const EARTH_RADIUS_M = 6371008.8
 const DEG_TO_RAD = Math.PI / 180
@@ -98,9 +100,21 @@ export function fastHaversineMeters(lon1: number, lat1: number, lon2: number, la
   return EARTH_RADIUS_M * c
 }
 
-/**
- * Computes true WGS-84 geodesic length in meters using zero-allocation Float64 math (never Web Mercator).
- */
+/** Local point-to-segment distance in meters for nearby WGS-84 coordinates. */
+export function pointToSegmentMeters(
+  px: number, py: number, ax: number, ay: number, bx: number, by: number
+): number {
+  const metersPerDegreeLon = 111320 * Math.cos(py * DEG_TO_RAD)
+  const dx = (bx - ax) * metersPerDegreeLon
+  const dy = (by - ay) * 111132
+  const x = (px - ax) * metersPerDegreeLon
+  const y = (py - ay) * 111132
+  const lengthSquared = dx * dx + dy * dy
+  const fraction = lengthSquared > 1e-6 ? Math.max(0, Math.min(1, (x * dx + y * dy) / lengthSquared)) : 0
+  return Math.hypot(x - fraction * dx, y - fraction * dy)
+}
+
+/** Computes the geodesic length of a WGS-84 polyline in meters. */
 export function computeGeodesicLengthMeters(coords: Coord[]): number {
   if (coords.length < 2) return 0
   let total = 0
@@ -308,10 +322,10 @@ export function computeGeometryHash(coords: Coord[], kind: SegmentKind): string 
  * along a sequence of RouteLegs for a given point.
  */
 export function computeDistanceAlongRouteMeters(
-  legs: RouteLeg[],
+  legs: Pick<RouteLeg, 'coordinates'>[],
   lon: number,
   lat: number
-): { distanceM: number; snappedLon: number; snappedLat: number } {
+): { distanceM: number; snappedLon: number; snappedLat: number; segmentEndIndex: number; fraction: number } {
   let hasPrev = false
   let prevLon = 0
   let prevLat = 0
@@ -320,6 +334,8 @@ export function computeDistanceAlongRouteMeters(
   let bestCumDistM = 0
   let bestSnappedLon = lon
   let bestSnappedLat = lat
+  let segmentEndIndex = 0
+  let fraction = 0
 
   const cosLat = Math.max(0.1, Math.cos(lat * DEG_TO_RAD))
 
@@ -354,6 +370,8 @@ export function computeDistanceAlongRouteMeters(
         bestCumDistM = cumDist + segLenM * t
         bestSnappedLon = projLon
         bestSnappedLat = projLat
+        segmentEndIndex = i
+        fraction = t
       }
 
       cumDist += segLenM
@@ -363,13 +381,64 @@ export function computeDistanceAlongRouteMeters(
   }
 
   if (!hasPrev) {
-    return { distanceM: 0, snappedLon: lon, snappedLat: lat }
+    return { distanceM: 0, snappedLon: lon, snappedLat: lat, segmentEndIndex: 0, fraction: 0 }
   }
   return {
     distanceM: Math.max(0, Math.round(bestCumDistM)),
     snappedLon: bestSnappedLon,
-    snappedLat: bestSnappedLat
+    snappedLat: bestSnappedLat,
+    segmentEndIndex,
+    fraction
   }
+}
+
+/** Inclusive ranges with a real road trace, or an explicitly drawn / ferry leg.
+ * Older completed legs have no source metadata. Preserve their supplied geometry. */
+export function completedRouteParts(leg: RouteLeg): (Omit<RoutePart, 'source'> & { source?: RoutePart['source'] })[] {
+  if (leg.isPending || leg.coordinates.length < 2) return []
+  const cycling = leg.mode === 'cycle-main' || leg.mode === 'cycle-frontage'
+  if (leg.parts?.length) {
+    return leg.parts.filter((part) =>
+      (!cycling || part.source !== 'direct') && Number.isInteger(part.startIndex) && Number.isInteger(part.endIndex) &&
+      part.startIndex >= 0 && part.endIndex > part.startIndex && part.endIndex < leg.coordinates.length)
+  }
+  if (cycling && leg.isDirectFallback) return []
+  return [{ startIndex: 0, endIndex: leg.coordinates.length - 1 }]
+}
+
+export function navigationExportIssue(legs: RouteLeg[]): string | undefined {
+  if (legs.some((leg) => leg.isPending)) return '路线仍有未完成的分段，请先完成算路'
+  if (legs.some((leg) => leg.risks?.some((risk) => risk.access))) {
+    return '路线包含禁骑或通行待核实的桥隧，请绕行或使用 GeoJSON 保存草稿'
+  }
+  for (const leg of legs) {
+    const status = ferryStatus(leg)
+    if (status === 'manual') return '手绘水上段缺少实际渡线，请改用骑行算路或用 GeoJSON 保存草稿'
+    if (status === 'unknown') return '轮渡携车条件待核，请选择可携车路线或用 GeoJSON 保存草稿'
+  }
+  if (legs.some((leg) => (leg.mode === 'cycle-frontage' || leg.mode === 'cycle-main') &&
+    (leg.isDirectFallback || leg.parts?.some((part) => part.source === 'direct')))) {
+    return '路线存在未经算路确认的骑行直连，请先重算该段，或使用 GeoJSON 保存草稿'
+  }
+  for (let i = 1; i < legs.length; i++) {
+    const previous = legs[i - 1], current = legs[i]
+    if (![previous, current].every((leg) => leg.mode === 'cycle-main' || leg.mode === 'cycle-frontage')) continue
+    const end = previous.coordinates.at(-1), start = current.coordinates[0]
+    if (!end || !start) return '骑行路线缺少路段，请重新算路'
+    const distance = fastHaversineMeters(end[0], end[1], start[0], start[1])
+    if (distance > 2) return `第 ${i + 1} 个途经点两侧道路未接通（${Math.round(distance)} 米），请调整点位后重算`
+  }
+  return undefined
+}
+
+export function interpolateRouteCoordinate(start: Coord, end: Coord, fraction: number): Coord {
+  const lon = start[0] + fraction * (end[0] - start[0])
+  const lat = start[1] + fraction * (end[1] - start[1])
+  const startEle = start[2]
+  const endEle = end[2]
+  if (startEle === undefined || endEle === undefined ||
+      !Number.isFinite(startEle) || !Number.isFinite(endEle)) return [lon, lat]
+  return [lon, lat, startEle + fraction * (endEle - startEle)]
 }
 
 /**
@@ -384,35 +453,35 @@ export function detectSteepGradeRisks(coords: Coord[]): RouteRiskSegment[] {
     gradePct: number
     slice: Coord[]
   }
-  const windows: GradeWindow[] = []
+  const windows: (GradeWindow | null)[] = []
   let winStart = 0
   let accDist = 0
 
-  for (let i = 1; i < coords.length; i++) {
-    accDist += fastHaversineMeters(coords[i - 1][0], coords[i - 1][1], coords[i][0], coords[i][1])
-    if (accDist >= 100 || i === coords.length - 1) {
-      const startPt = coords[winStart]
-      const endPt = coords[i]
-      if (
-        accDist >= 60 &&
-        typeof startPt[2] === 'number' &&
-        typeof endPt[2] === 'number' &&
-        Number.isFinite(startPt[2]) &&
-        Number.isFinite(endPt[2])
-      ) {
-        const gradePct = ((endPt[2] - startPt[2]) / accDist) * 100
-        if (Math.abs(gradePct) <= 35) {
-          windows.push({
-            distM: accDist,
-            gradePct,
-            slice: coords.slice(winStart, i + 1)
-          })
-        }
-      }
-      winStart = i
-      accDist = 0
+  const closeWindow = (end: number) => {
+    if (accDist > 0) {
+      const gradePct = ((coords[end][2]! - coords[winStart][2]!) / accDist) * 100
+      windows.push(Math.abs(gradePct) <= 35
+        ? { distM: accDist, gradePct, slice: coords.slice(winStart, end + 1) }
+        : null)
     }
+    winStart = end
+    accDist = 0
   }
+
+  for (let i = 1; i < coords.length; i++) {
+    const start = coords[i - 1]
+    const end = coords[i]
+    if (!Number.isFinite(start[2]) || !Number.isFinite(end[2])) {
+      closeWindow(i - 1)
+      windows.push(null)
+      winStart = i
+      continue
+    }
+    accDist += fastHaversineMeters(start[0], start[1], end[0], end[1])
+    if (accDist >= 100) closeWindow(i)
+  }
+  // A short final window still contributes to a sustained climb.
+  closeWindow(coords.length - 1)
 
   let steepSign = 0
   let steepDist = 0
@@ -432,7 +501,7 @@ export function detectSteepGradeRisks(coords: Coord[]): RouteRiskSegment[] {
   }
 
   const flushSteep = () => {
-    if (steepDist >= 200 && steepCoords.length >= 2) {
+    if (Math.round(steepDist) >= 200 && steepCoords.length >= 2) {
       const roundedDist = Math.round(steepDist)
       const roundedGrade = Number(maxAbsGrade.toFixed(1))
       risks.push({
@@ -452,6 +521,10 @@ export function detectSteepGradeRisks(coords: Coord[]): RouteRiskSegment[] {
   }
 
   for (const w of windows) {
+    if (!w) {
+      flushSteep()
+      continue
+    }
     if (Math.abs(w.gradePct) >= 8) {
       const sign = w.gradePct > 0 ? 1 : -1
       if (steepSign !== 0 && steepSign !== sign) {

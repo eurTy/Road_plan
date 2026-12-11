@@ -13,8 +13,9 @@ Windows 桌面端 **二合一骑行路线规划与个人历史足迹重建工作
   - **途经点管理与合并**：支持点位互换排序、插入中间控制点、合并两段及以上连续路线、返程反转及 `Ctrl+Z` / `Ctrl+Y` 多步撤销重做。
 - **多策略骑行算路**
   - **骑行 · 辅路优先**（`resources/profiles/cycling-frontage-first.brf`）：优先专用自行车道与二/三级辅路，允许短距离合理通行并抑制无意义绕村。
-  - **骑行 · 顺畅主路**（`resources/profiles/cycling-main-road.brf`）：优先国道、省道、多车道少红绿灯干线。
-  - **渡轮 / 手绘折线**：支持跨水域直线渡轮段与无路网区域自由手绘折线。
+  - **骑行 · 顺畅主路**（`resources/profiles/cycling-main-road.brf`）：按实际距离算路，优先连续可骑的国道路段。国内疑似桥隧和明显国道绕行可调用高德普通自行车做局部复核。
+  - **轮渡 / 手绘折线**：两岸实际道路接通时，骑行路线可自动选中轮渡并显示携车条件。`水上（手绘）` 和无路网区域的手绘折线可用来记录草稿。
+  - **路线备选**：在地图点击浅色路线或编号，比较完整分段里程。`隐藏备选` 可只显示当前路线，侧栏支持独立重算一段。
 - **码表路点提示 & 海拔坡度剖面图**
   - 支持 `住宿`、`补水`、`补给`、`垭口`、`提示` 5 类彩色分类徽标；支持右键点位/路线新增或二次编辑，留空备注时仅显示纯分类标签，点击列表项可自动飞往对应位置。
   - 底部海拔与坡度剖面图（Chart.js）支持鼠标悬停实时联动地图标记点位置。
@@ -66,7 +67,7 @@ Road_plan/
 
 ### 安装依赖与启动开发模式
 ```powershell
-npm install
+npm ci
 npm run dev
 ```
 
@@ -75,8 +76,9 @@ npm run dev
 # TypeScript 类型检查（Node + Web）
 npm run typecheck
 
-# 运行全部 Vitest 单元测试（9 个测试文件 / 26 项用例）
+# 运行 Vitest 单元测试与路线审计
 npm test
+npx vitest run --config e2e/route-audit.config.ts
 
 # 构建主进程、Preload 与渲染进程产物
 npm run build
@@ -97,9 +99,24 @@ $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win
 ```
 
+目录版的 EXE 和相邻资源共同运行。桌面快捷方式的目标应指向完整 `win-unpacked` 目录里的 `RoadPlan Studio.exe`。使用本地 BRouter 可在目标后添加 `--local-routing`。
+
+### 真实路网复测
+
+先在软件的离线算路界面下载 BRouter 和测试区域网格。高德对照使用已在本机配置的 Web 服务 Key，也可由当前终端提供 `AMAP_WEB_SERVICE_KEY`。运行器复制必要文件到测试实例，并按清单点击真实地图点位。
+
+```powershell
+node e2e/real-route-review.mjs "dist/win-unpacked/RoadPlan Studio.exe" "$env:APPDATA/roadplan-studio" "out/live-check" shantou --random-domestic "docs/test-plan/fixtures/2026-12-11-shantou-shanghai.json"
+node e2e/real-route-review.mjs "dist/win-unpacked/RoadPlan Studio.exe" "$env:APPDATA/roadplan-studio" "out/ferry-check" ferries --ferry-crossings "docs/test-plan/fixtures/crossing-facilities.geojson"
+```
+
+复测已有路书时，可在最后一个参数提供本机 JSON 文件，使用 `shantou` 或 `quanzhou` 字段传入按顺序排列的 WGS 84 `[经度, 纬度]` 点。公开测试点及桥隧渡线来自 [OpenStreetMap 贡献者](https://www.openstreetmap.org/copyright)，适用开放数据库许可证。
+
 ---
 
 ## 相关文档
+
 - [实现方案文档](docs/design/个人自用骑行路线规划-实现方案.md)
 - [产品方向分析](docs/product/RoadPlan-Studio-产品方向分析.md)
 - [高强度功能测试规划](docs/test-plan/RoadPlan-Studio-功能测试规划.md)
+- [桥隧、轮渡与随机路网实测优化日志](docs/test-plan/results/路线规划优化日志.md)
