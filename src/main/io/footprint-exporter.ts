@@ -8,14 +8,11 @@
  */
 import fs from 'fs'
 import path from 'path'
-import initSqlJs from 'sql.js'
-import { createRequire } from 'module'
 import { computeGeodesicLengthMeters } from '../../shared/geo'
 import type { AuditReportSummary } from '../../shared/types'
 import { encodeGpkgGeometry, type GeoPackageStore, sha256Buffer } from '../db/geopackage'
+import { getSqlJs } from '../db/sqlite'
 import { clipLineByPrivacyZones } from './privacy-clip'
-
-const require = createRequire(import.meta.url)
 
 /**
  * Exports sanitized deliverables complying with Document Section 7 & 11:
@@ -80,8 +77,7 @@ export async function exportSanitizedFootprints(
   const geojsonSha256 = sha256Buffer(geojsonStr)
 
   // Build sanitized .gpkg copy: strictly clear ALL private tables (R2/D21) and preserve ALL clipped pieces (D22)
-  const wasmPath = require.resolve('sql.js/dist/sql-wasm.wasm')
-  const SQL = await initSqlJs({ locateFile: () => wasmPath })
+  const SQL = await getSqlJs()
   const sanitizedDb = new SQL.Database(store.exportBytes())
 
   sanitizedDb.run('DELETE FROM privacy_zones;')

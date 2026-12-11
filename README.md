@@ -2,7 +2,7 @@
 
 Windows 桌面端 **二合一骑行路线规划与个人历史足迹重建工作台**，基于 Electron 35 + React 19 + TypeScript + Tailwind CSS v4 + MapLibre GL 构建。
 
-Windows x64 提供安装包和单文件便携版。 [下载 RoadPlan Studio 1.0.3](https://github.com/eurTy/Road_plan/releases/tag/v1.0.3)
+Windows x64 提供便携版和安装版。[下载最新版](https://github.com/eurTy/Road_plan/releases/latest)
 
 ---
 
@@ -19,6 +19,7 @@ Windows x64 提供安装包和单文件便携版。 [下载 RoadPlan Studio 1.0.
   - **最近距离**。以可骑道路的实际长度为代价，生成三档共享的距离基准。
   - **大路优先**。对可骑普通干线、一级道路和二级道路应用距离折算。候选的实际绕行上限为基准的 8% 与 8 公里中的较小值。
   - **最小爬坡**。使用同源高程比较少爬与多骑的收益。候选的实际绕行上限为基准的 5% 与 5 公里中的较小值。缺少可比高程时使用最短基准。
+  - **桥隧坡度**。本地原生引擎按桥隧两端高差和沿线长度计算结构坡度，将异常的出入口接道坡度标为未知。已知路段仍参与最小爬坡的首次搜索。[固定点位复测](docs/test-plan/results/v1.0.4-portal-grade.md)
   - **轮渡 / 手绘折线**：两岸实际道路接通时，骑行路线可自动选中轮渡并显示携车条件。`水上（手绘）` 和无路网区域的手绘折线可用来记录草稿。
   - **路线备选**：在地图点击浅色路线或编号，比较完整分段里程。`隐藏备选` 可只显示当前路线，侧栏支持独立重算一段。
   - **高德复核**。配置高德 Web 服务 Key 后，可核对中国大陆通行存疑的桥隧。隐私区内的复核点会跳过查询。 [高德普通自行车接口](https://lbs.amap.com/api/webservice/guide/api/newroute)
@@ -49,7 +50,7 @@ Windows x64 提供安装包和单文件便携版。 [下载 RoadPlan Studio 1.0.
 - 算路侧栏显示下载进度，支持取消和重试。瓦片校验通过后保存在用户数据目录，重启后可继续离线使用。「离线算路」面板显示内置和缓存的瓦片。
 - OpenFreeMap 提供底图显示瓦片。BRouter 的 `.rd5` 储存用于搜索的道路拓扑、方向、骑行属性和高程数据。
 - 缺图下载失败、超时，或规划时选择「改用在线应急」，会将本段途经点提交给 FOSSGIS Valhalla。Valhalla 超时或服务繁忙时切换到 FOSSGIS OSRM 骑行图。路线标出实际服务，恢复下载后可用「重算为本地离线」切回。启用的隐私区内有途经点、隐私配置无法读取或设置了避让点时，途经点留在本机。应急路线使用公共自行车规则，跨水桥隧和国内禁非路段需人工复核。 [FOSSGIS 使用政策](https://routing.openstreetmap.de/about.html#usage-policy)
-- 桥隧明确禁骑时先尝试绕行，未找到可骑绕行的路段会阻止 FIT 和 GPX 导出。地图和侧栏会高亮通行待核实的敏感桥隧，可先导出 GeoJSON 草稿。对这些桥隧和公共应急路线，每次导出 FIT 或 GPX 前都需确认当次的核验提示。
+- 桥隧明确禁骑时先尝试绕行，找不到可骑绕行时结束该段算路。检测到通行待核实的桥隧时，地图和侧栏高亮风险，GeoJSON 可保存草稿。FIT 和 GPX 受主进程导出检查约束。公共应急路线在符合导出条件时，仍需在每次导航导出前核验当次路线。
 
 ### 算路架构
 
@@ -69,11 +70,10 @@ Road_plan/
 │   ├── renderer/           # React 19 + Zustand + MapLibre GL + Chart.js 前端界面
 │   ├── shared/             # 共享类型、坐标纠偏、测地线几何、OpenFreeMap 样式与分级配色
 │   └── tests/              # Vitest 单元测试与高强度压力测试
+├── archive/go-routing-20261211/   # Go 引擎、四叉树设计和验证记录
 ├── e2e/                    # Playwright Electron 真实界面端到端测试
 └── docs/                   # 架构设计方案、产品方向分析与功能测试规划
 ```
-
-上一版的 Go 算路源码可在 `v1.0.2` 中查看。 [Go 算路源码](https://github.com/eurTy/Road_plan/tree/v1.0.2/engine)
 
 ---
 
@@ -105,7 +105,7 @@ npm run build
 # 运行 Playwright Electron 本地算路端到端测试（需先 npm run build）
 npm run test:e2e
 
-# 打包 Windows 单文件便携版（dist/RoadPlan Studio-1.0.3-Portable.exe）
+# 打包 Windows 单文件便携版 / Portable 版（免安装直接双击运行：dist/RoadPlan Studio-1.0.0-Portable.exe）
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win:portable
 
@@ -113,7 +113,7 @@ npm run build:win:portable
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win:dir
 
-# 打包 Windows NSIS 安装程序（dist/RoadPlan Studio-Setup-1.0.3.exe）
+# 打包 Windows NSIS 安装程序和便携版
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win
 ```
@@ -135,7 +135,7 @@ node e2e/brouter-online-emergency.e2e.mjs "dist/win-unpacked/RoadPlan Studio.exe
 node e2e/brouter-process-lifecycle.e2e.mjs "dist/win-unpacked/RoadPlan Studio.exe"
 ```
 
-应急测试默认模拟公网响应。手动加 `--live` 时只发两次实际线路请求，各验证一次 Valhalla 和 OSRM 骑行端点。 [FOSSGIS 使用政策](https://routing.openstreetmap.de/about.html#usage-policy) · [Valhalla 公共节点说明](https://github.com/valhalla/valhalla#demo-server)
+应急测试默认模拟公网响应。手动加 `--live` 时各发送一次实际请求，验证 Valhalla 和 OSRM 骑行端点。[Valhalla 公共节点说明](https://github.com/valhalla/valhalla#demo-server)
 
 ---
 

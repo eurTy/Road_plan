@@ -1,0 +1,83 @@
+{
+  "note": "Synthetic arithmetic for proposed policy only, not a production result",
+  "routes": [
+    {
+      "id": "shortest",
+      "length": 10000,
+      "primary": 0,
+      "secondary": 0,
+      "ascent": 70
+    },
+    {
+      "id": "steeper-main",
+      "length": 10300,
+      "primary": 7000,
+      "secondary": 0,
+      "ascent": 140
+    },
+    {
+      "id": "flatter-detour",
+      "length": 10700,
+      "primary": 4000,
+      "secondary": 0,
+      "ascent": 45
+    }
+  ],
+  "detourLimit": 800,
+  "profiles": [
+    {
+      "weight": 17,
+      "chosen": "flatter-detour",
+      "ranking": [
+        {
+          "id": "flatter-detour",
+          "costM": 11065
+        },
+        {
+          "id": "shortest",
+          "costM": 11190
+        },
+        {
+          "id": "steeper-main",
+          "costM": 11980
+        }
+      ]
+    },
+    {
+      "weight": 8,
+      "chosen": "shortest",
+      "ranking": [
+        {
+          "id": "shortest",
+          "costM": 10560
+        },
+        {
+          "id": "flatter-detour",
+          "costM": 10660
+        },
+        {
+          "id": "steeper-main",
+          "costM": 10720
+        }
+      ]
+    },
+    {
+      "weight": 3,
+      "chosen": "steeper-main",
+      "ranking": [
+        {
+          "id": "steeper-main",
+          "costM": 10020
+        },
+        {
+          "id": "shortest",
+          "costM": 10210
+        },
+        {
+          "id": "flatter-detour",
+          "costM": 10435
+        }
+      ]
+    }
+  ]
+}

@@ -128,53 +128,84 @@ export function computeGeodesicLengthMeters(coords: Coord[]): number {
   return total
 }
 
-/** Same per-edge noise threshold for full and relative elevation comparisons. */
-export const elevationGainForDelta = (deltaM: number): number => deltaM > 1.5 ? deltaM : 0
+/** A marked edge is addressed by its ending point, i.e. i is the edge from i - 1 to i. */
+export function unknownGradeEdges(parts?: readonly RoutePart[]): ReadonlySet<number> | undefined {
+  let edges: Set<number> | undefined
+  for (const part of parts ?? []) {
+    if (!part.gradeUnknown || !Number.isInteger(part.startIndex) || !Number.isInteger(part.endIndex) ||
+        part.startIndex < 0 || part.endIndex <= part.startIndex) continue
+    edges ??= new Set()
+    for (let i = part.startIndex + 1; i <= part.endIndex; i++) edges.add(i)
+  }
+  return edges
+}
 
-export function computeElevationStats(coords: Coord[]): {
-  ascentM: number
-  descentM: number
-  samples: ElevationSample[]
-} {
-  if (coords.length === 0) return { ascentM: 0, descentM: 0, samples: [] }
+/** Filter small reversals without discarding a sustained climb sampled at short intervals. */
+export function computeElevationGain(coords: readonly Coord[], start = 0, end = coords.length - 1,
+  unknown?: ReadonlySet<number>) {
+  let ascentM = 0, descentM = 0, rise = 0
+  const finishRun = () => {
+    if (rise > 1.5) ascentM += rise
+    if (rise < -1.5) descentM -= rise
+    rise = 0
+  }
+  for (let i = start + 1; i <= end; i++) {
+    const from = coords[i - 1][2], to = coords[i][2]
+    if (unknown?.has(i) || from === undefined || to === undefined || !Number.isFinite(from) || !Number.isFinite(to)) {
+      finishRun()
+      continue
+    }
+    const delta = to - from
+    if (rise * delta < 0) finishRun()
+    rise += delta
+  }
+  finishRun()
+  return { ascentM, descentM }
+}
 
+export function sampleElevationProfile(coords: readonly Coord[], unknown?: ReadonlySet<number>): ElevationSample[] {
   const samples: ElevationSample[] = new Array(coords.length)
   let cumDist = 0
-  let ascentM = 0
-  let descentM = 0
 
   for (let i = 0; i < coords.length; i++) {
     const curr = coords[i]
-    const ele = curr.length >= 3 && typeof curr[2] === 'number' ? curr[2] : 0
-    let gradePct = 0
+    const ele = curr[2]
+    let gradePct: number | null = 0
 
     if (i > 0) {
       const prev = coords[i - 1]
       const segDist = fastHaversineMeters(prev[0], prev[1], curr[0], curr[1])
       cumDist += segDist
-      const prevEle = prev.length >= 3 && typeof prev[2] === 'number' ? prev[2] : ele
-      const dEle = ele - prevEle
-      if (segDist > 1) {
-        gradePct = Math.max(-45, Math.min(45, (dEle / segDist) * 100))
+      const prevEle = prev[2]
+      if (unknown?.has(i)) {
+        gradePct = null
+      } else if (segDist > 1 && ele !== undefined && prevEle !== undefined && Number.isFinite(ele) && Number.isFinite(prevEle)) {
+        gradePct = Math.max(-45, Math.min(45, ((ele - prevEle) / segDist) * 100))
       }
-      // 1.5m hysteresis threshold to avoid GPS elevation jitter inflation
-      ascentM += elevationGainForDelta(dEle)
-      descentM += elevationGainForDelta(-dEle)
     }
 
     samples[i] = {
       distanceM: cumDist,
-      ele,
+      ele: ele ?? 0,
       gradePct,
       lon: curr[0],
       lat: curr[1]
     }
   }
 
+  return samples
+}
+
+export function computeElevationStats(coords: Coord[], unknown?: ReadonlySet<number>): {
+  ascentM: number
+  descentM: number
+  samples: ElevationSample[]
+} {
+  const { ascentM, descentM } = computeElevationGain(coords, 0, coords.length - 1, unknown)
   return {
     ascentM: Math.round(ascentM),
     descentM: Math.round(descentM),
-    samples
+    samples: sampleElevationProfile(coords, unknown)
   }
 }
 
@@ -477,7 +508,7 @@ export function interpolateRouteCoordinate(start: Coord, end: Coord, fraction: n
 /**
  * Scans 3D coordinates for sustained steep climbs/descents (|grade| >= 8% over >= 200m).
  */
-export function detectSteepGradeRisks(coords: Coord[]): RouteRiskSegment[] {
+export function detectSteepGradeRisks(coords: Coord[], unknown?: ReadonlySet<number>): RouteRiskSegment[] {
   const risks: RouteRiskSegment[] = []
   if (coords.length < 2) return risks
 
@@ -504,7 +535,7 @@ export function detectSteepGradeRisks(coords: Coord[]): RouteRiskSegment[] {
   for (let i = 1; i < coords.length; i++) {
     const start = coords[i - 1]
     const end = coords[i]
-    if (!Number.isFinite(start[2]) || !Number.isFinite(end[2])) {
+    if (unknown?.has(i) || !Number.isFinite(start[2]) || !Number.isFinite(end[2])) {
       closeWindow(i - 1)
       windows.push(null)
       winStart = i

@@ -1,0 +1,51 @@
+{
+  "schema": "roadplan.quadtree",
+  "major": 2,
+  "minor": 0,
+  "datasetId": "ebd62f35d506efba168ae405028e319f68384a99d64090f9db2798d189d05c5c",
+  "coordinateGrid": "wgs84-linear-e7",
+  "tileVersion": 1,
+  "zMax": 2,
+  "source": {
+    "osm": "synthetic",
+    "osmSnapshot": "sample-1",
+    "dem": "synthetic-bilinear-sample",
+    "verticalDatum": "synthetic",
+    "accessPolicy": "sample-policy-1"
+  },
+  "maxTileBytes": 15728640,
+  "targetTileBytes": 8388608,
+  "maxDecodedTileBytes": 50331648,
+  "tiles": [
+    {
+      "id": "0400000000000002",
+      "z": 1,
+      "x": 0,
+      "y": 1,
+      "file": "0400000000000002.rqt",
+      "bytes": 438,
+      "decodedBytes": 126,
+      "sha256": "01f7fb7e84bf353d6d1d9428e0803a171492ecdfc7c528f65e5c09d4c703cc5d"
+    },
+    {
+      "id": "0400000000000001",
+      "z": 1,
+      "x": 1,
+      "y": 0,
+      "file": "0400000000000001.rqt",
+      "bytes": 522,
+      "decodedBytes": 214,
+      "sha256": "437738d469c5a1898af5337ad0e42c692aa77ed7ecfe6754d3db8122b6a2d243"
+    },
+    {
+      "id": "080000000000000c",
+      "z": 2,
+      "x": 2,
+      "y": 2,
+      "file": "080000000000000c.rqt",
+      "bytes": 619,
+      "decodedBytes": 392,
+      "sha256": "ea3d5d1a7356ccc819f9a7ae0d19fa0d9d535884af690f8c969803cab6b990c8"
+    }
+  ]
+}

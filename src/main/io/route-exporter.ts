@@ -9,10 +9,12 @@ import { Encoder, Profile } from '@garmin/fitsdk'
 import {
   bearingRadians,
   computeDistanceAlongRouteMeters,
+  computeElevationGain,
   detectSteepGradeRisks,
   fastHaversineMeters,
   navigationExportIssue,
-  navigationExportReviewCrossings
+  navigationExportReviewCrossings,
+  unknownGradeEdges
 } from '../../shared/geo'
 import { CUE_TYPE_META } from '../../shared/opacity'
 import { requiresEmergencyNavigationReview } from '../../shared/route-choices'
@@ -86,21 +88,24 @@ function exportIssue(plan: RoutePlan, options?: NavigationExportOptions): string
   return undefined
 }
 
-function flattenRouteCoords(plan: RoutePlan, options?: NavigationExportOptions): Coord[] {
+function flattenRouteCoords(plan: RoutePlan, options?: NavigationExportOptions): { coords: Coord[]; unknownGrades: Set<number> } {
   const issue = exportIssue(plan, options)
   if (issue) throw new Error(issue)
   const all: Coord[] = []
+  const unknownGrades = new Set<number>()
   for (const leg of plan.legs) {
+    const unknown = unknownGradeEdges(leg.parts)
     for (let i = 0; i < leg.coordinates.length; i++) {
       const c = leg.coordinates[i]
       if (all.length > 0) {
         const last = all[all.length - 1]
         if (last[0] === c[0] && last[1] === c[1]) continue
       }
+      if (unknown?.has(i)) unknownGrades.add(all.length)
       all.push(c)
     }
   }
-  return all
+  return { coords: all, unknownGrades }
 }
 
 function sampleCoordAtDist(coords: Coord[], cumDist: number[], targetDist: number): [number, number] {
@@ -128,7 +133,7 @@ function sampleCoordAtDist(coords: Coord[], cumDist: number[], targetDist: numbe
  */
 export function generateAutoNavigationCuePoints(plan: RoutePlan, options?: NavigationExportOptions): ExportNavCuePoint[] {
   if (exportIssue(plan, options)) return []
-  const coords = flattenRouteCoords(plan, options)
+  const { coords, unknownGrades } = flattenRouteCoords(plan, options)
   if (coords.length < 3) return []
 
   const cumDist: number[] = new Array(coords.length).fill(0)
@@ -171,7 +176,7 @@ export function generateAutoNavigationCuePoints(plan: RoutePlan, options?: Navig
   }
 
   // 2. ClimbPro summit detection on sustained uphill segments
-  const steepRisks = detectSteepGradeRisks(coords)
+  const steepRisks = detectSteepGradeRisks(coords, unknownGrades)
   for (let rIdx = 0; rIdx < steepRisks.length; rIdx++) {
     const r = steepRisks[rIdx]
     if (r.label.includes('下坡') || r.coordinates.length < 2) continue
@@ -224,7 +229,7 @@ function getAllExportCuePoints(plan: RoutePlan, options?: NavigationExportOption
  * 生成包含 `<wpt>` 补给/转向/坡顶提示与 `<trkseg>` 高程轨迹点的标准 GPX 1.1 XML 字符串。
  */
 export function buildRouteGpxXml(plan: RoutePlan, options?: NavigationExportOptions): string {
-  const coords = flattenRouteCoords(plan, options)
+  const { coords } = flattenRouteCoords(plan, options)
   if (coords.length < 2) {
     throw new Error('路线至少需要 2 个坐标点才能导出 GPX 路书')
   }
@@ -280,7 +285,7 @@ const CUE_TO_FIT_TYPE: Record<ExportNavCueType, string> = {
  * 编码生成可直接导入码表的 Garmin FIT Course 二进制字节流（FILE_ID + COURSE + RECORD + COURSE_POINT）。
  */
 export function buildRouteFitBytes(plan: RoutePlan, options?: NavigationExportOptions): Uint8Array {
-  const coords = flattenRouteCoords(plan, options)
+  const { coords, unknownGrades } = flattenRouteCoords(plan, options)
   if (coords.length < 2) {
     throw new Error('路线至少需要 2 个坐标点才能导出 FIT 路书')
   }
@@ -306,8 +311,7 @@ export function buildRouteFitBytes(plan: RoutePlan, options?: NavigationExportOp
   } as Parameters<Encoder['writeMesg']>[0])
 
   let cumDistM = 0
-  let totalAscentM = 0
-  let totalDescentM = 0
+  const { ascentM: totalAscentM, descentM: totalDescentM } = computeElevationGain(coords, 0, coords.length - 1, unknownGrades)
   const assumedSpeedMps = 5.5 // ~20 km/h for course ETA timestamps
 
   for (let i = 0; i < coords.length; i++) {
@@ -315,22 +319,15 @@ export function buildRouteFitBytes(plan: RoutePlan, options?: NavigationExportOp
     if (i > 0) {
       const prev = coords[i - 1]
       cumDistM += fastHaversineMeters(prev[0], prev[1], c[0], c[1])
-      const eleCurr = typeof c[2] === 'number' ? c[2] : 0
-      const elePrev = typeof prev[2] === 'number' ? prev[2] : eleCurr
-      const dEle = eleCurr - elePrev
-      if (dEle > 1.5) totalAscentM += dEle
-      else if (dEle < -1.5) totalDescentM += Math.abs(dEle)
     }
 
     const ptTime = new Date(startTime.getTime() + Math.round((cumDistM / assumedSpeedMps) * 1000))
-    const eleVal = typeof c[2] === 'number' ? c[2] : 0
-
     encoder.writeMesg({
       mesgNum: Profile.MesgNum.RECORD,
       timestamp: ptTime,
       positionLat: degToSemicircles(c[1]),
       positionLong: degToSemicircles(c[0]),
-      altitude: eleVal,
+      ...(Number.isFinite(c[2]) ? { altitude: c[2] } : {}),
       distance: cumDistM
     } as Parameters<Encoder['writeMesg']>[0])
   }

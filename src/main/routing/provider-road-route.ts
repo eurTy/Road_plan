@@ -1,6 +1,6 @@
 import { lineIntersect, lineString } from '@turf/turf'
 import { version as appVersion } from '../../../package.json'
-import { computeDistanceAlongRouteMeters, computeElevationStats, computeGeodesicLengthMeters, fastHaversineMeters, interpolateRouteCoordinate } from '../../shared/geo'
+import { computeDistanceAlongRouteMeters, computeElevationStats, computeGeodesicLengthMeters, fastHaversineMeters, interpolateRouteCoordinate, unknownGradeEdges } from '../../shared/geo'
 import { alignment, usesReviewedCrossing } from '../../shared/route-alignment'
 import type { ClimbPreference, Coord, CyclingMode, RoutePart, RouteResult, RouteReviewOption, RouteRiskSegment } from '../../shared/types'
 import { clipByDistance, distanceSamples, reviewEndpoints, sharedReviewSection } from './local-route-review'
@@ -288,7 +288,7 @@ export async function connectProviderRoad(road: Road, stops: Point[], span: numb
   coordinates[0] = stops[0]; coordinates[coordinates.length - 1] = stops.at(-1)!
   let ascentM = 0, descentM = 0
   for (const piece of [start.piece, end.piece]) {
-    const elevation = computeElevationStats(piece.coordinates)
+    const elevation = computeElevationStats(piece.coordinates, unknownGradeEdges(piece.parts))
     ascentM += elevation.ascentM
     descentM += elevation.descentM
   }

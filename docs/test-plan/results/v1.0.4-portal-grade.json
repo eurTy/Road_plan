@@ -1,0 +1,319 @@
+{
+  "localDate": "2026-12-12",
+  "comparison": {
+    "baseline": "previous portal-restored local BRouter build",
+    "candidate": "portal-grade reliability candidate",
+    "engineVersion": "1.7.10"
+  },
+  "coordinateReferenceSystem": "WGS84 longitude, latitude",
+  "query": {
+    "format": "geojson",
+    "profile": "cycling-distance",
+    "alternativeidx": 0,
+    "profile:processUnusedTags": 1,
+    "strategyValues": {
+      "low-climb": 2,
+      "distance": 0
+    }
+  },
+  "coordinateDigestFormat": "SHA-256 of compact UTF-8 JSON coordinate array",
+  "sha256": {
+    "inputs": {
+      "brouter.jar": "598b647f2384a22a43495de7aee44f31e037062ec9c317e3bcc58cf799dbd972",
+      "profiles2/cycling-distance.brf": "1b2a48c8e6960403c3cddb282f4d0ed336d2c798a64fe5b7913e6beb14abc59c",
+      "profiles2/lookups.dat": "bf8fc3b2c052b7204e9c5a8d78e4d6ab6b125d3236a943f34583b838c477f419",
+      "segments4/E115_N20.rd5": "104b296813f9fb668aeedc22d5d8b79e8551b4d24aa06b0b0b0d3054267335b7",
+      "segments4/E5_N40.rd5": "3ab6c57cb9c493963ed96c1cac9c84bc1a3b950bede4810fd471112f1dd0df5c"
+    },
+    "classFiles": {
+      "baseline": {
+        "BRouterStructureGrades.class": "f0b02419a9060ee9d2549360e279eae764d5b78c1ffa50079401a95f19281bc6",
+        "OsmPath.class": "da32839e1769f14a891253c085bb5a820624af6bc764855539cf70db91abeb5a",
+        "RoutingEngine.class": "0864f843f3e506b8d82f7768d95fec92e0f5fdf91e1894ac7f86cd633f0c26a7"
+      },
+      "candidate": {
+        "BRouterStructureGrades.class": "7d996bda15c55156179e0d3f84c668191e4b1707000f954b5a81db28569a7d21",
+        "OsmPath.class": "a3fac3a086153714e4e23a5441f84e998fcc2507546bcfc8795d44ac1885dea6",
+        "RoutingEngine.class": "571bee171a49962d145655f9083cebb7e44298758fa9c3a0dcf86e8187e167ee",
+        "StdPath.class": "5ebce1f19b593be0f8a9d4475ebf85f5a6f25c320c9af46d4ddf294cdd14259f"
+      }
+    },
+    "desktopReplaySourceFiles": {
+      "src/shared/geo.ts": "ca42ed9011430a8050342b0578737c555ba5351f5b0eac55accca528ec3b7a64",
+      "src/main/routing/structure-access.ts": "89b0c4858dbc5a3908766d64743eaec4b5c567b6b4b07182b9712bdbd7e48e26",
+      "src/main/routing/brouter-service.ts": "7a9241cbffa8c713d21867ef3f69f8cddf9bcedca451f5f813c6b513523b6adf"
+    }
+  },
+  "fixtures": [
+    {
+      "id": "xiamen-xianyueshan",
+      "osmWays": [
+        127598684
+      ],
+      "points": [
+        [
+          118.1033991,
+          24.5072894
+        ],
+        [
+          118.0971527,
+          24.4894077
+        ]
+      ],
+      "results": {
+        "low-climb": {
+          "distanceM": 2367,
+          "xySha256": "5c87ef7e3327c42af3cd1cd28a34d807ca46a8b869a417986107e4d93cce412f",
+          "xyzSha256": "7c0ff8582c625e0997afbfa43eeeaaf04f71734a4ebd3361a1cb6aee06dcab76",
+          "baseline": {
+            "cost": 2367,
+            "nativeFilteredAscentM": 5,
+            "desktopAscentM": 13,
+            "unknownGradeEdgeIndices": []
+          },
+          "candidate": {
+            "cost": 2367,
+            "nativeFilteredAscentM": 5,
+            "desktopAscentM": 13,
+            "unknownGradeEdgeIndices": []
+          }
+        },
+        "distance": {
+          "distanceM": 2367,
+          "xySha256": "5c87ef7e3327c42af3cd1cd28a34d807ca46a8b869a417986107e4d93cce412f",
+          "xyzSha256": "7c0ff8582c625e0997afbfa43eeeaaf04f71734a4ebd3361a1cb6aee06dcab76",
+          "baseline": {
+            "cost": 2367,
+            "nativeFilteredAscentM": 5,
+            "desktopAscentM": 13,
+            "unknownGradeEdgeIndices": []
+          },
+          "candidate": {
+            "cost": 2367,
+            "nativeFilteredAscentM": 5,
+            "desktopAscentM": 13,
+            "unknownGradeEdgeIndices": []
+          }
+        }
+      }
+    },
+    {
+      "id": "verdon-artuby-bridge",
+      "osmWays": [
+        51425528
+      ],
+      "points": [
+        [
+          6.3865782,
+          43.730883
+        ],
+        [
+          6.3883593,
+          43.7296918
+        ]
+      ],
+      "results": {
+        "low-climb": {
+          "distanceM": 216,
+          "xySha256": "ffed745098e6ab43516da51847bb9baf5e55668d59e967d8906c00006c13f620",
+          "xyzSha256": "9c30d3a2f2a87ab21c15fcf49b7d64b7d1fe9fc5ab2eae833076587412ffb4f3",
+          "baseline": {
+            "cost": 217,
+            "nativeFilteredAscentM": 3,
+            "desktopAscentM": 7,
+            "unknownGradeEdgeIndices": []
+          },
+          "candidate": {
+            "cost": 217,
+            "nativeFilteredAscentM": 3,
+            "desktopAscentM": 7,
+            "unknownGradeEdgeIndices": []
+          }
+        },
+        "distance": {
+          "distanceM": 216,
+          "xySha256": "ffed745098e6ab43516da51847bb9baf5e55668d59e967d8906c00006c13f620",
+          "xyzSha256": "9c30d3a2f2a87ab21c15fcf49b7d64b7d1fe9fc5ab2eae833076587412ffb4f3",
+          "baseline": {
+            "cost": 217,
+            "nativeFilteredAscentM": 3,
+            "desktopAscentM": 7,
+            "unknownGradeEdgeIndices": []
+          },
+          "candidate": {
+            "cost": 217,
+            "nativeFilteredAscentM": 3,
+            "desktopAscentM": 7,
+            "unknownGradeEdgeIndices": []
+          }
+        }
+      }
+    },
+    {
+      "id": "verdon-fayet-tunnels",
+      "osmWays": [
+        51864452,
+        182624761
+      ],
+      "points": [
+        [
+          6.3636307,
+          43.734857
+        ],
+        [
+          6.3673471,
+          43.7355092
+        ]
+      ],
+      "results": {
+        "low-climb": {
+          "distanceM": 316,
+          "xySha256": "f72c79bd8bd357d3bcdef0a11e9319553fe550e3ce4b7754127ec0d6cc4046ac",
+          "xyzSha256": "cf4c8b475f5c5f3a11d10b9cf2c69d2cd86e68d10b3289955440f3a46c56b822",
+          "baseline": {
+            "cost": 932,
+            "nativeFilteredAscentM": 43,
+            "desktopAscentM": 48,
+            "unknownGradeEdgeIndices": []
+          },
+          "candidate": {
+            "cost": 317,
+            "nativeFilteredAscentM": 7,
+            "desktopAscentM": 8,
+            "unknownGradeEdgeIndices": [
+              2,
+              10,
+              11
+            ]
+          }
+        },
+        "distance": {
+          "distanceM": 316,
+          "xySha256": "f72c79bd8bd357d3bcdef0a11e9319553fe550e3ce4b7754127ec0d6cc4046ac",
+          "xyzSha256": "cf4c8b475f5c5f3a11d10b9cf2c69d2cd86e68d10b3289955440f3a46c56b822",
+          "baseline": {
+            "cost": 317,
+            "nativeFilteredAscentM": 43,
+            "desktopAscentM": 48,
+            "unknownGradeEdgeIndices": []
+          },
+          "candidate": {
+            "cost": 317,
+            "nativeFilteredAscentM": 7,
+            "desktopAscentM": 8,
+            "unknownGradeEdgeIndices": [
+              2,
+              10,
+              11
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "verdon-fayet-partial",
+      "osmWays": [
+        182624761
+      ],
+      "points": [
+        [
+          6.3751,
+          43.7339
+        ],
+        [
+          6.365902,
+          43.735449
+        ]
+      ],
+      "results": {
+        "low-climb": {
+          "distanceM": 1480,
+          "xySha256": "ff7ece219613e398a6d601bf74a5cd7c2e59400031136ae8d4ac4421810ca702",
+          "xyzSha256": "49baa8995a3637a5342a2979917bf9a6e65cd92dda6cfd1485e3af37a46b1b8d",
+          "baseline": {
+            "cost": 3437,
+            "nativeFilteredAscentM": 104,
+            "desktopAscentM": 108,
+            "unknownGradeEdgeIndices": []
+          },
+          "candidate": {
+            "cost": 3437,
+            "nativeFilteredAscentM": 104,
+            "desktopAscentM": 108,
+            "unknownGradeEdgeIndices": []
+          }
+        },
+        "distance": {
+          "distanceM": 1480,
+          "xySha256": "ff7ece219613e398a6d601bf74a5cd7c2e59400031136ae8d4ac4421810ca702",
+          "xyzSha256": "49baa8995a3637a5342a2979917bf9a6e65cd92dda6cfd1485e3af37a46b1b8d",
+          "baseline": {
+            "cost": 1481,
+            "nativeFilteredAscentM": 104,
+            "desktopAscentM": 108,
+            "unknownGradeEdgeIndices": []
+          },
+          "candidate": {
+            "cost": 1481,
+            "nativeFilteredAscentM": 104,
+            "desktopAscentM": 108,
+            "unknownGradeEdgeIndices": []
+          }
+        }
+      }
+    }
+  ],
+  "fayetUnknownGradeEdges": [
+    {
+      "endIndex": 2,
+      "start": [
+        6.363753,
+        43.734935,
+        911.5
+      ],
+      "end": [
+        6.363897,
+        43.735007,
+        934.75
+      ],
+      "lengthM": 14.06944,
+      "riseM": 23.25,
+      "gradeFromOutputHeightsPct": 165.25175,
+      "displayedGradePct": null
+    },
+    {
+      "endIndex": 10,
+      "start": [
+        6.365211,
+        43.735383,
+        927.5
+      ],
+      "end": [
+        6.365279,
+        43.73539,
+        930
+      ],
+      "lengthM": 5.51849,
+      "riseM": 2.5,
+      "gradeFromOutputHeightsPct": 45.30226,
+      "displayedGradePct": null
+    },
+    {
+      "endIndex": 11,
+      "start": [
+        6.365279,
+        43.73539,
+        930
+      ],
+      "end": [
+        6.365465,
+        43.735375,
+        944.75
+      ],
+      "lengthM": 15.03658,
+      "riseM": 14.75,
+      "gradeFromOutputHeightsPct": 98.09412,
+      "displayedGradePct": null
+    }
+  ]
+}

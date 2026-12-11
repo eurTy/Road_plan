@@ -1,0 +1,252 @@
+{
+  "graph": "dist\\memory-benchmark\\compact-cache-verified\\5ef542c1deeaaba3e15038df67c5cae293261e4d524789e51c76c69d1b0d745a.rpg",
+  "layout": {
+    "metadata": {
+      "offset": 155,
+      "bytes": 130
+    },
+    "vertices": {
+      "offset": 285,
+      "bytes": 132430320
+    },
+    "segments": {
+      "offset": 132430605,
+      "bytes": 165468600
+    },
+    "ways": {
+      "offset": 297899205,
+      "bytes": 11597598
+    },
+    "tagOffsets": {
+      "offset": 309496803,
+      "bytes": 329260
+    },
+    "tags": {
+      "offset": 309826063,
+      "bytes": 4749315
+    },
+    "offsets": {
+      "offset": 314575378,
+      "bytes": 52972132
+    },
+    "arcs": {
+      "offset": 367547510,
+      "bytes": 107216444
+    },
+    "components": {
+      "offset": 474763954,
+      "bytes": 52972128
+    },
+    "cellKeys": {
+      "offset": 527736082,
+      "bytes": 568124
+    },
+    "cellOffsets": {
+      "offset": 528304206,
+      "bytes": 568128
+    },
+    "cellEdges": {
+      "offset": 528872334,
+      "bytes": 57228584
+    },
+    "longEdges": {
+      "offset": 586100918,
+      "bytes": 284
+    },
+    "evidence": {
+      "offset": 586101202,
+      "bytes": 0
+    },
+    "turnNodes": {
+      "offset": 586101202,
+      "bytes": 90944
+    },
+    "turnEdges": {
+      "offset": 586192146,
+      "bytes": 45456
+    },
+    "turnAllowed": {
+      "offset": 586237602,
+      "bytes": 3244
+    },
+    "turnStarts": {
+      "offset": 586240846,
+      "bytes": 3447263
+    }
+  },
+  "byteGroups": {
+    "vertices": 132430320,
+    "edges": 165468600,
+    "csr": 160188576,
+    "turnRules": 3586907,
+    "geometry": 0,
+    "labelDictionary": 5078575,
+    "wayProperties": 11597598,
+    "connectedComponents": 52972128,
+    "spatialIndex": 58365120,
+    "metadataAndHeader": 285
+  },
+  "totalBytes": 589688109,
+  "headerBytes": 155,
+  "codec": "Node built-in Zstandard level 6, independently compressed column sections",
+  "scope": "Samples cover rebased vertices, edges, way properties, CSR and labels; omit global components, original spatial index, restrictions and packaging headers.",
+  "checks": "Every transformed integer sequence decoded and compared losslessly. Every zstd/gzip stream decompressed and compared.",
+  "samples": [
+    {
+      "name": "Fuzhou urban",
+      "lon": 119.307,
+      "lat": 26.078,
+      "cellWindow": "13 × 13 cells at 0.01 degree",
+      "vertices": 56078,
+      "edges": 60200,
+      "arcs": 93951,
+      "ways": 7932,
+      "strings": 1685,
+      "flatBytes": 2038682,
+      "flatGzipBytes": 1013304,
+      "flatZstdBytes": 1041320,
+      "columnBytes": 799939,
+      "columnsZstdBytes": 390177,
+      "improvementVsFlatZstdPct": 62.53053816310068,
+      "columns": {
+        "vertices": {
+          "bytes": 287928,
+          "zstdBytes": 239626
+        },
+        "edges": {
+          "bytes": 209795,
+          "zstdBytes": 64345
+        },
+        "wayProperties": {
+          "bytes": 50579,
+          "zstdBytes": 12484
+        },
+        "csr": {
+          "bytes": 172701,
+          "zstdBytes": 60367
+        },
+        "labels": {
+          "bytes": 78936,
+          "zstdBytes": 13355
+        }
+      }
+    },
+    {
+      "name": "Northern Fujian mountains",
+      "lon": 117.995,
+      "lat": 27.721,
+      "cellWindow": "13 × 13 cells at 0.01 degree",
+      "vertices": 7476,
+      "edges": 7805,
+      "arcs": 14613,
+      "ways": 583,
+      "strings": 133,
+      "flatBytes": 267894,
+      "flatGzipBytes": 138799,
+      "flatZstdBytes": 137953,
+      "columnBytes": 95812,
+      "columnsZstdBytes": 46415,
+      "improvementVsFlatZstdPct": 66.35448304857452,
+      "columns": {
+        "vertices": {
+          "bytes": 38666,
+          "zstdBytes": 34223
+        },
+        "edges": {
+          "bytes": 24741,
+          "zstdBytes": 4809
+        },
+        "wayProperties": {
+          "bytes": 3579,
+          "zstdBytes": 974
+        },
+        "csr": {
+          "bytes": 23362,
+          "zstdBytes": 5199
+        },
+        "labels": {
+          "bytes": 5464,
+          "zstdBytes": 1210
+        }
+      }
+    },
+    {
+      "name": "Hiroshima urban",
+      "lon": 132.459,
+      "lat": 34.394,
+      "cellWindow": "13 × 13 cells at 0.01 degree",
+      "vertices": 98729,
+      "edges": 109975,
+      "arcs": 208424,
+      "ways": 17803,
+      "strings": 579,
+      "flatBytes": 3733740,
+      "flatGzipBytes": 1872378,
+      "flatZstdBytes": 1840222,
+      "columnBytes": 1446862,
+      "columnsZstdBytes": 727262,
+      "improvementVsFlatZstdPct": 60.4796595193406,
+      "columns": {
+        "vertices": {
+          "bytes": 510682,
+          "zstdBytes": 382944
+        },
+        "edges": {
+          "bytes": 410135,
+          "zstdBytes": 153303
+        },
+        "wayProperties": {
+          "bytes": 110258,
+          "zstdBytes": 18193
+        },
+        "csr": {
+          "bytes": 379621,
+          "zstdBytes": 167714
+        },
+        "labels": {
+          "bytes": 36166,
+          "zstdBytes": 5108
+        }
+      }
+    },
+    {
+      "name": "Cape Town coastal",
+      "lon": 18.425,
+      "lat": -33.926,
+      "cellWindow": "13 × 13 cells at 0.01 degree",
+      "vertices": 67768,
+      "edges": 71901,
+      "arcs": 126885,
+      "ways": 11885,
+      "strings": 4037,
+      "flatBytes": 2699492,
+      "flatGzipBytes": 1264953,
+      "flatZstdBytes": 1223953,
+      "columnBytes": 1166748,
+      "columnsZstdBytes": 473946,
+      "improvementVsFlatZstdPct": 61.27743467273662,
+      "columns": {
+        "vertices": {
+          "bytes": 341716,
+          "zstdBytes": 250370
+        },
+        "edges": {
+          "bytes": 257277,
+          "zstdBytes": 87634
+        },
+        "wayProperties": {
+          "bytes": 76703,
+          "zstdBytes": 19847
+        },
+        "csr": {
+          "bytes": 229747,
+          "zstdBytes": 84530
+        },
+        "labels": {
+          "bytes": 261305,
+          "zstdBytes": 31565
+        }
+      }
+    }
+  ]
+}

@@ -14,7 +14,7 @@ import * as netFetch from '../main/routing/net-fetch'
 import { followedNationalRoad } from '../main/routing/national-roads'
 import { auditStructureAccess, structureRetryNogos } from '../main/routing/structure-access'
 import { structureClosures } from '../main/routing/structure-restrictions'
-import { detectSteepGradeRisks, resolveRiskDistanceSpan } from '../shared/geo'
+import { computeElevationStats, computeGeodesicLengthMeters, detectSteepGradeRisks, resolveRiskDistanceSpan } from '../shared/geo'
 import { useAppStore } from '../renderer/src/store/useAppStore'
 import type { Coord, FootprintSegment, RouteLeg } from '../shared/types'
 
@@ -23,6 +23,12 @@ function roadMessages(lon: number, lat: number) {
     ['Longitude', 'Latitude', 'Elevation', 'Distance', 'CostPerKm', 'ElevCost', 'TurnCost', 'NodeCost', 'InitialCost', 'WayTags'],
     [Math.round(lon * 1e6), Math.round(lat * 1e6), 12, 1000, 1100, 0, 0, 0, 0, 'highway=tertiary']
   ]
+}
+
+function routeResponse(coordinates: Coord[], edgeTags: (edge: number) => string): Response {
+  const messages = [roadMessages(0, 0)[0], ...coordinates.slice(1).map(([lon, lat], i) =>
+    [Math.round(lon * 1e6), Math.round(lat * 1e6), 0, 100, 1000, 0, 0, 0, 0, edgeTags(i)])]
+  return new Response(JSON.stringify({ features: [{ properties: { messages }, geometry: { type: 'LineString', coordinates } }] }))
 }
 
 function profileAssignment(profile: string, name: string): string {
@@ -433,6 +439,105 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
     expect(res.coordinates.length).toBe(2)
 
     fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  it('uses the two mapped portals across tunnel rows and route chunks in both directions', async () => {
+    const coords: Coord[] = Array.from({ length: 13 }, (_, i): Coord => [20 + i / 1000, i === 3 ? 40.0005 : 40,
+      i <= 1 ? 10 : i >= 11 ? 15 : i % 2 ? 220 : -30])
+    const point = (i: number): [number, number] => [coords[i][0], coords[i][1]]
+    const mockRoute = vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url) => {
+      const stops = new URL(url).searchParams.get('lonlats')!.split('|')
+      const index = (stop: string) => Math.round((Number(stop.split(',')[0]) - 20) * 1000)
+      const start = index(stops[0]), end = index(stops.at(-1)!)
+      const line = coords.slice(Math.min(start, end), Math.max(start, end) + 1)
+      if (start > end) line.reverse()
+      if (start === 6 && end === 12) line[0] = [coords[6][0] + 0.000005, coords[6][1], coords[6][2]!]
+      return routeResponse(line, (i) => {
+        const edge = start < end ? start + i : start - i - 1
+        return edge === 0 || edge === 11 ? 'highway=cycleway' :
+          edge < 6 ? 'highway=cycleway tunnel=yes' : 'highway=cycleway tunnel=yes lit=yes'
+      })
+    })
+    const service = new BRouterService(os.tmpdir(), profilesDir)
+    const out = await service.route([point(0), point(2), point(6), point(12)], 'cycle-frontage')
+    expect(mockRoute).toHaveBeenCalledTimes(2)
+    expect(out.coordinates.map(([lon, lat]) => [lon, lat])).toEqual(coords.map(([lon, lat]) => [lon, lat]))
+    expect(out).toMatchObject({ ascentM: 5, descentM: 0 })
+    expect(out.risks?.some(({ kind }) => kind === 'steep')).toBe(false)
+    const expectedGrade = 500 / computeGeodesicLengthMeters(coords.slice(1, 12))
+    for (const sample of computeElevationStats(out.coordinates).samples.slice(2, 12)) {
+      expect(sample.gradePct).toBeCloseTo(expectedGrade, 8)
+    }
+
+    const backward = await service.route([point(12), point(0)], 'cycle-frontage')
+    expect(backward).toMatchObject({ ascentM: 0, descentM: 5 })
+    expect(computeElevationStats(backward.coordinates).samples[3].gradePct).toBeCloseTo(-expectedGrade, 8)
+
+    const clipped = await service.route([point(4), point(12)], 'cycle-frontage')
+    expect(clipped.coordinates.slice(0, -2).every((point) => point[2] === undefined)).toBe(true)
+    expect(clipped.coordinates.at(-2)?.[2]).toBe(15)
+    expect(clipped).toMatchObject({ ascentM: 0, descentM: 0, auditIncomplete: true })
+  })
+
+  it('uses the bridge deck endpoints above a canyon and the shared entrance of the next tunnel', async () => {
+    const coords: Coord[] = [
+      [20.000, 45, 120], [20.001, 45, 120], [20.006, 45, 20], [20.011, 45, 132],
+      [20.013, 45, 200], [20.021, 45, 108], [20.022, 45, 108]
+    ]
+    const tags = ['', ' bridge=yes', ' bridge=yes', ' tunnel=yes', ' tunnel=yes', '']
+    vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async () => routeResponse(coords, (i) => `highway=cycleway${tags[i]}`))
+    const service = new BRouterService(os.tmpdir(), profilesDir)
+    const result = await service.route([[20.000, 45], [20.022, 45]], 'cycle-frontage')
+
+    expect(computeElevationStats(coords).samples[2].gradePct).toBeLessThan(-25)
+    expect(result).toMatchObject({ ascentM: 12, descentM: 24 })
+    expect(result.coordinates[2][2]).toBeCloseTo(126, 8)
+    expect(result.coordinates[3]).toEqual([20.011, 45, 132])
+    const samples = computeElevationStats(result.coordinates).samples
+    expect(samples[2].gradePct).toBeCloseTo(1200 / computeGeodesicLengthMeters(coords.slice(1, 4)), 8)
+    expect(samples[3].gradePct).toBeCloseTo(samples[2].gradePct!, 8)
+    expect(samples[4].gradePct).toBeCloseTo(-2400 / computeGeodesicLengthMeters(coords.slice(3, 6)), 8)
+    expect(samples[5].gradePct).toBeCloseTo(samples[4].gradePct!, 8)
+    expect(result.risks?.some(({ kind }) => kind === 'steep')).toBe(false)
+  })
+
+  it('uses the modeled native slope when both waypoints are inside a tunnel', async () => {
+    const coordinates: Coord[] = [[20, 40, 10], [20.001, 40, 11.75], [20.002, 40, 13.5]]
+    const points: [number, number][] = [[20, 40], [20.002, 40]]
+    const fetch = vi.spyOn(netFetch, 'fetchWithProxy')
+    const response = () => routeResponse(coordinates, () => 'highway=cycleway tunnel=yes roadplan:structure_grade=0.02')
+    fetch.mockImplementation(async () => response())
+    const service = new BRouterService(os.tmpdir(), profilesDir)
+    const localService = service as unknown as { localRunning: boolean }
+    localService.localRunning = true
+    const local = await service.route(points, 'cycle-frontage')
+    expect(local).toMatchObject({ source: 'local-brouter', ascentM: 3, descentM: 0 })
+    expect(local.auditIncomplete).toBeUndefined()
+    const { samples } = computeElevationStats(local.coordinates)
+    expect(samples[1].gradePct).toBeCloseTo(2, 8)
+    expect(samples[2].gradePct).toBeCloseTo(2, 8)
+
+    localService.localRunning = false
+    const online = await service.route(points, 'cycle-frontage')
+    expect(online.source).toBe('online-brouter')
+    expect(online.coordinates.every((point) => point[2] === undefined)).toBe(true)
+  })
+
+  it('computes separate slopes on either side of the shared endpoint of two bridges', async () => {
+    const coordinates: Coord[] = [
+      [20, 40, 100], [20.001, 40, 100], [20.002, 40, 110], [20.003, 40, 130],
+      [20.004, 40, 120], [20.005, 40, 100], [20.006, 40, 100]
+    ]
+    vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async () => routeResponse(coordinates, (i) =>
+      i === 0 || i === 5 ? 'highway=cycleway' : `highway=cycleway bridge=yes roadplan:structure_grade=${i < 3 ? 0.176 : -0.176}`))
+    const service = new BRouterService(os.tmpdir(), profilesDir)
+    const localService = service as unknown as { localRunning: boolean }
+    localService.localRunning = true
+    const result = await service.route([[20, 40], [20.006, 40]], 'cycle-frontage')
+    expect(result).toMatchObject({ source: 'local-brouter', ascentM: 30, descentM: 30 })
+    expect(result.coordinates[3][2]).toBe(130)
+    expect(result.coordinates[2][2]).toBeCloseTo(115, 7)
+    expect(result.coordinates[4][2]).toBeCloseTo(115, 7)
   })
 
   it('dismisses individual bridge and steep risks cleanly and updates focusedRisk & needsManualVerify', () => {

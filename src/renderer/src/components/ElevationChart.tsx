@@ -17,7 +17,7 @@ import {
 } from 'chart.js'
 import { Line } from 'react-chartjs-2'
 import { AlertTriangle, Check, ChevronDown, ChevronUp, Mountain, X } from 'lucide-react'
-import { detectSteepGradeRisks, resolveRiskDistanceSpan } from '@shared/geo'
+import { detectSteepGradeRisks, resolveRiskDistanceSpan, unknownGradeEdges } from '@shared/geo'
 import { measureCompletedRoutes, measuredRiskSpan } from '@shared/route-measurements'
 import type { ElevationSample, FocusedRiskHighlight, RouteLeg, RouteRiskSegment } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
@@ -41,7 +41,7 @@ export function collectSteepBands(legs: RouteLeg[]): SteepBandItem[] {
   legs.forEach((leg, legIndex) => {
     if (!measurements.legs[legIndex].hasPath) return
     const legRisks =
-      leg.risks !== undefined ? leg.risks : detectSteepGradeRisks(leg.coordinates)
+      leg.risks !== undefined ? leg.risks : detectSteepGradeRisks(leg.coordinates, unknownGradeEdges(leg.parts))
     for (const r of legRisks) {
       if (r.kind !== 'steep') continue
       const span = measuredRiskSpan({ ...resolveRiskDistanceSpan(legs, legIndex, r), legIndex }, measurements)
@@ -360,7 +360,7 @@ export const ElevationChart: React.FC = () => {
             chartArea.left + 4,
             Math.min(chartArea.right - 4, (fx1 + fx2) / 2)
           )
-          const midEle = Math.round(interpolateEleAtDist(pts, midDistM))
+          const midEle = interpolateEleAtDist(pts, midDistM)
           const midY = Math.max(
             chartArea.top + 6,
             Math.min(chartArea.bottom - 6, yScale.getPixelForValue(midEle))
@@ -435,13 +435,14 @@ export const ElevationChart: React.FC = () => {
         label: '海拔 (m)',
         data: sampled.map((s, i) => ({
           x: (s?.distanceM ?? sampled[i - 1]?.distanceM ?? 0) / 1000,
-          y: s ? Math.round(s.ele) : Number.NaN
+          y: s?.ele ?? Number.NaN
         })),
         fill: true,
         borderColor: '#10b981',
         backgroundColor: 'rgba(16, 185, 129, 0.16)',
         borderWidth: 2,
-        pointRadius: 0,
+        pointRadius: ({ dataIndex }: { dataIndex: number }) =>
+          sampled[dataIndex] && !sampled[dataIndex - 1] && !sampled[dataIndex + 1] ? 3 : 0,
         pointHoverRadius: 4,
         tension: 0,
         spanGaps: false,
@@ -519,7 +520,8 @@ export const ElevationChart: React.FC = () => {
             const steepHit = steepBands.find(
               (b) => s.distanceM >= b.startDistM && s.distanceM <= b.endDistM
             )
-            const base = `海拔 ${Math.round(s.ele)} m · 坡度 ${s.gradePct.toFixed(1)}%`
+            const grade = s.gradePct === null ? '坡度未知' : `坡度 ${s.gradePct.toFixed(1)}%`
+            const base = `海拔 ${Math.round(s.ele)} m · ${grade}`
             return steepHit ? `${base} · ⚠ ${steepHit.risk.label}` : base
           }
         }

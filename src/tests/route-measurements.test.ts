@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { completedRouteParts, computeGeodesicLengthMeters } from '../shared/geo'
+import { completedRouteParts, computeElevationStats, computeGeodesicLengthMeters, detectSteepGradeRisks, unknownGradeEdges } from '../shared/geo'
 import { footprintDraftRuns, measureCompletedRoutes, measuredRiskSpan, projectOnCompletedRoute } from '../shared/route-measurements'
 import type { Coord, RouteLeg } from '../shared/types'
 
@@ -83,5 +83,47 @@ describe('confirmed route metrics and profiles', () => {
     expect(metrics.profiles.map((p) => p.map((s) => s.ele))).toEqual([[1, 5], [40, 42]])
     expect(metrics).toMatchObject({ ascentM: 6, descentM: 0, partialElevation: true })
     expect(metrics.profiles[1][0].distanceM).toBeGreaterThan(metrics.profiles[0][1].distanceM)
+  })
+
+  it('keeps both portal heights and the traveled mileage when only their connecting slope is unknown', () => {
+    const coords: Coord[] = [[0, 0, 100], [0.00091, 0, 103], [0.0011, 0, 145], [0.00291, 0, 149], [0.00381, 0, 146]]
+    const distanceM = Math.round(computeGeodesicLengthMeters(coords))
+    const route = leg({ coordinates: coords, distanceM, parts: [
+      { startIndex: 0, endIndex: 1, source: 'local-brouter' },
+      { startIndex: 1, endIndex: 2, source: 'local-brouter', gradeUnknown: true },
+      { startIndex: 2, endIndex: 4, source: 'local-brouter' }
+    ] })
+    const unknown = unknownGradeEdges(route.parts)
+    expect(unknown).toEqual(new Set([2]))
+    const stats = computeElevationStats(coords, unknown)
+    expect(stats).toMatchObject({ ascentM: 7, descentM: 3 })
+    expect(stats.samples[2]).toMatchObject({ ele: 145, gradePct: null })
+    expect(detectSteepGradeRisks(coords)).toHaveLength(1)
+    expect(detectSteepGradeRisks(coords, unknown)).toEqual([])
+
+    const metrics = measureCompletedRoutes([route])
+    expect(metrics).toMatchObject({ distanceM, ascentM: 7, descentM: 3, partialElevation: true,
+      legs: [{ distanceM, ascentM: 7, descentM: 3, complete: true }] })
+    expect(metrics.profiles.map((profile) => profile.map((sample) => sample.ele))).toEqual([[100, 103], [145, 149, 146]])
+    expect(metrics.profiles[1][0]).toMatchObject({ ele: 145, gradePct: null })
+    expect(metrics.profiles[1][0].distanceM).toBeCloseTo(computeGeodesicLengthMeters(coords.slice(0, 3)))
+    expect(metrics.profiles[1][1].gradePct).toBeGreaterThan(0)
+    expect(metrics.profiles[1][2].gradePct).toBeLessThan(0)
+    expect(projectOnCompletedRoute([route], 0.001, 0)?.distanceM).toBeGreaterThan(101)
+  })
+
+  it('sums precise known gains across the gap and keeps isolated endpoint samples', () => {
+    const coords: Coord[] = [[0, 0, 2], [0.001, 0, 3.6], [0.002, 0, 10], [0.003, 0, 11.6]]
+    const metrics = measureCompletedRoutes([leg({ coordinates: coords, parts: [
+      { startIndex: 0, endIndex: 1, source: 'local-brouter' },
+      { startIndex: 1, endIndex: 2, source: 'local-brouter', gradeUnknown: true },
+      { startIndex: 2, endIndex: 3, source: 'local-brouter' }
+    ] })])
+    expect(metrics.ascentM).toBe(3)
+    expect(metrics.legs[0].ascentM).toBe(3)
+    const isolated = measureCompletedRoutes([leg({ coordinates: coords.slice(1, 3),
+      parts: [{ startIndex: 0, endIndex: 1, source: 'local-brouter', gradeUnknown: true }] })])
+    expect(isolated.profiles).toMatchObject([[{ ele: 3.6, gradePct: null }], [{ ele: 10, gradePct: null }]])
+    expect(isolated).toMatchObject({ ascentM: 0, descentM: 0, partialElevation: true })
   })
 })

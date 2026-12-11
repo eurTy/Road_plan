@@ -9,8 +9,7 @@
 import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
-import { createRequire } from 'module'
-import initSqlJs, { type Database, type SqlJsStatic } from 'sql.js'
+import type { Database } from 'sql.js'
 import wkx from 'wkx'
 import { computeGeodesicLengthMeters, computeGeometryHash } from '../../shared/geo'
 import type {
@@ -26,20 +25,7 @@ import type {
   Visit
 } from '../../shared/types'
 import { GPKG_SCHEMA_SQL } from './migrations'
-
-const require = createRequire(import.meta.url)
-
-let sqlJsPromise: Promise<SqlJsStatic> | null = null
-
-async function getSqlJs(): Promise<SqlJsStatic> {
-  if (!sqlJsPromise) {
-    const wasmPath = require.resolve('sql.js/dist/sql-wasm.wasm')
-    sqlJsPromise = initSqlJs({
-      locateFile: () => wasmPath
-    })
-  }
-  return sqlJsPromise
-}
+import { getSqlJs } from './sqlite'
 
 /**
  * Encodes a 2D WGS-84 LineString into OGC GeoPackage Binary format:

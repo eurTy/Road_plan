@@ -14,6 +14,8 @@ export interface StructureAuditRow {
   distM: number
   tags: string
   nodeTags?: string
+  structureSlope?: number
+  gradeUnknown?: true
   slice: Coord[]
 }
 

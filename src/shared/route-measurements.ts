@@ -1,4 +1,4 @@
-import { completedRouteParts, computeDistanceAlongRouteMeters, computeElevationStats, fastHaversineMeters } from './geo'
+import { completedRouteParts, computeDistanceAlongRouteMeters, computeElevationGain, fastHaversineMeters, sampleElevationProfile } from './geo'
 import { isCyclingMode } from './route-choices'
 import { ferryStatus, FERRY_LABELS } from './route-ferry'
 import type { Coord, ElevationSample, RouteLeg, RoadRole, SegmentKind } from './types'
@@ -66,16 +66,20 @@ export function measureCompletedRoutes(legs: RouteLeg[]): RouteMeasurements {
     const startM = chartM
     const startAscent = result.ascentM, startDescent = result.descentM
     let partIndex = 0, edges = 0, runStartM = 0
+    let partialElevation = false, firstGradeUnknown = false
     let range: MeasuredRange | undefined
     let elevations: Coord[] = []
     const finishProfile = () => {
-      if (elevations.length < 2) return
-      const { samples, ascentM, descentM } = computeElevationStats(elevations)
+      if (!elevations.length) return
+      const samples = sampleElevationProfile(elevations)
+      if (firstGradeUnknown) samples[0].gradePct = null
+      const { ascentM, descentM } = computeElevationGain(elevations)
       for (const sample of samples) sample.distanceM += runStartM
       result.profiles.push(samples)
       result.ascentM += ascentM
       result.descentM += descentM
       elevations = []
+      firstGradeUnknown = false
     }
     for (let i = 1; i < leg.coordinates.length; i++) {
       while (partIndex < parts.length && parts[partIndex].endIndex < i) partIndex++
@@ -89,11 +93,24 @@ export function measureCompletedRoutes(legs: RouteLeg[]): RouteMeasurements {
         }
         range.originalEndM = originalM + edgeM
         range.endIndex = i
-        if (Number.isFinite(a[2]) && Number.isFinite(b[2])) {
+        if (part.gradeUnknown) {
+          partialElevation ||= edgeM > 0
+          if (!elevations.length && Number.isFinite(a[2])) {
+            runStartM = chartM
+            elevations.push(a)
+            firstGradeUnknown = true
+          }
+          finishProfile()
+          if (Number.isFinite(b[2])) {
+            runStartM = chartM + edgeM
+            elevations.push(b)
+            firstGradeUnknown = true
+          }
+        } else if (Number.isFinite(a[2]) && Number.isFinite(b[2])) {
           if (!elevations.length) { runStartM = chartM; elevations.push(a) }
           elevations.push(b)
         } else {
-          result.partialElevation ||= edgeM > 0
+          partialElevation ||= edgeM > 0
           finishProfile()
         }
         edges++
@@ -107,10 +124,14 @@ export function measureCompletedRoutes(legs: RouteLeg[]): RouteMeasurements {
     finishProfile()
     const complete = edges > 0 && edges === leg.coordinates.length - 1
     const distanceM = complete ? leg.distanceM : Math.round(chartM - startM)
-    result.legs.push({ distanceM, ascentM: complete ? leg.ascentM : result.ascentM - startAscent,
-      descentM: complete ? leg.descentM : result.descentM - startDescent, hasPath: edges > 0, complete })
+    const completeElevation = complete && !partialElevation
+    result.legs.push({ distanceM, ascentM: completeElevation ? leg.ascentM : Math.round(result.ascentM - startAscent),
+      descentM: completeElevation ? leg.descentM : Math.round(result.descentM - startDescent), hasPath: edges > 0, complete })
     result.distanceM += distanceM
+    result.partialElevation ||= partialElevation
   }
+  result.ascentM = Math.round(result.ascentM)
+  result.descentM = Math.round(result.descentM)
   measured.set(legs, result)
   return result
 }

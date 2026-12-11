@@ -1,0 +1,153 @@
+{
+  "platform": "Windows-11-10.0.26300-SP0",
+  "method": "Same disk files and route; one unmeasured route warm-up per fresh worker, then alternating worker order within 7 rounds. No OS cache flush; wall time includes stdio serialization. Wire replies compared in UTF-8 byte-for-byte with verified-repeat.json from Step 1.",
+  "graph": "dist\\memory-benchmark\\compact-cache-verified\\5ef542c1deeaaba3e15038df67c5cae293261e4d524789e51c76c69d1b0d745a.rpg",
+  "graphBytes": 589688109,
+  "graphSHA256": "a831432746b2abe42609f4d707d85df633746d4c773647b2a87906924fb379fd",
+  "referenceReplySHA256": "86c4255bbfb288f9fd204ec99fab48bf86769acf3e147ae3ff3e0fb2c43a414f",
+  "request": {
+    "points": [
+      [
+        119.31161,
+        26.05336
+      ],
+      [
+        118.4663,
+        24.63825
+      ]
+    ],
+    "mode": "major"
+  },
+  "schedule": [
+    [
+      {
+        "worker": "control",
+        "wallMs": 1047.939
+      },
+      {
+        "worker": "reuse",
+        "wallMs": 1045.571
+      }
+    ],
+    [
+      {
+        "worker": "reuse",
+        "wallMs": 975.896
+      },
+      {
+        "worker": "control",
+        "wallMs": 1024.985
+      }
+    ],
+    [
+      {
+        "worker": "control",
+        "wallMs": 1042.13
+      },
+      {
+        "worker": "reuse",
+        "wallMs": 1015.531
+      }
+    ],
+    [
+      {
+        "worker": "reuse",
+        "wallMs": 1008.923
+      },
+      {
+        "worker": "control",
+        "wallMs": 1046.581
+      }
+    ],
+    [
+      {
+        "worker": "control",
+        "wallMs": 1062.133
+      },
+      {
+        "worker": "reuse",
+        "wallMs": 1006.64
+      }
+    ],
+    [
+      {
+        "worker": "reuse",
+        "wallMs": 1005.688
+      },
+      {
+        "worker": "control",
+        "wallMs": 1072.349
+      }
+    ],
+    [
+      {
+        "worker": "control",
+        "wallMs": 1050.118
+      },
+      {
+        "worker": "reuse",
+        "wallMs": 1053.931
+      }
+    ]
+  ],
+  "workers": [
+    {
+      "name": "control",
+      "exeSHA256": "b3f757768324f8b8881a7ade0a1bd22e4ea55743f5b7a002cb1b2bf1ed7b3897",
+      "warmupMs": 1202.502,
+      "queryMs": [
+        1047.939,
+        1024.985,
+        1042.13,
+        1046.581,
+        1062.133,
+        1072.349,
+        1050.118
+      ],
+      "minMs": 1024.985,
+      "medianMs": 1047.939,
+      "maxMs": 1072.349,
+      "belowOneSecond": 0,
+      "allExact": true,
+      "map": {
+        "sources": [
+          "fujian.osm.pbf",
+          "hiroshima.osm.pbf",
+          "capetown.osm.pbf"
+        ],
+        "nodes": 13243032,
+        "segments": 13789050,
+        "elevation": "OSM / HGT"
+      }
+    },
+    {
+      "name": "reuse",
+      "exeSHA256": "5fb8f7ed60028678a3d2c2694798c94df20ac0a6ea7a39985a5736eabae85851",
+      "warmupMs": 1064.983,
+      "queryMs": [
+        1045.571,
+        975.896,
+        1015.531,
+        1008.923,
+        1006.64,
+        1005.688,
+        1053.931
+      ],
+      "minMs": 975.896,
+      "medianMs": 1008.923,
+      "maxMs": 1053.931,
+      "belowOneSecond": 1,
+      "allExact": true,
+      "map": {
+        "sources": [
+          "fujian.osm.pbf",
+          "hiroshima.osm.pbf",
+          "capetown.osm.pbf"
+        ],
+        "nodes": 13243032,
+        "segments": 13789050,
+        "elevation": "OSM / HGT"
+      }
+    }
+  ]
+}

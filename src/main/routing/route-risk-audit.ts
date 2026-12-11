@@ -6,7 +6,8 @@ export function auditMappedRoute(
   rows: readonly (StructureAuditRow | null)[],
   coords: Coord[],
   accessRisks = auditStructureAccess(rows, coords),
-  strict = false
+  strict = false,
+  unknownGrades?: ReadonlySet<number>
 ): { risks: RouteRiskSegment[]; needsManualVerify: boolean; riskSummary?: string } {
   const risks: RouteRiskSegment[] = []
   let runDist = 0
@@ -40,7 +41,7 @@ export function auditMappedRoute(
     }
   }
   flushContraflow()
-  risks.push(...accessRisks, ...detectSteepGradeRisks(coords))
+  risks.push(...accessRisks, ...detectSteepGradeRisks(coords, unknownGrades))
   const importantRisks = risks.filter(
     (risk) => risk.kind === 'tunnel' || risk.kind === 'bridge' || (risk.kind === 'contraflow' && risk.distanceM >= 150)
   )

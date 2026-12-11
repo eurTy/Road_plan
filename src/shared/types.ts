@@ -229,6 +229,8 @@ export interface RoutePart {
   profile?: string
   roadRef?: string
   warning?: string
+  /** The points retain their elevations, but slope between them is unknown. */
+  gradeUnknown?: true
   /** Mapped boarding-to-landing interval. Bicycle carriage and current sailing times are independent. */
   ferry?: { bicycle: 'allowed' | 'dismount' | 'unknown'; name?: string }
 }
@@ -366,7 +368,7 @@ export interface CuePoint {
 export interface ElevationSample {
   distanceM: number
   ele: number
-  gradePct: number
+  gradePct: number | null
   lon: number
   lat: number
 }

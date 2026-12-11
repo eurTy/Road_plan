@@ -1,12 +1,14 @@
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { copyFile, mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, open, readFile, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import JSZip from 'jszip'
+import { patchStructureSource, upstreamSources } from './brouter-structure-patch.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const dist = path.join(root, 'dist')
@@ -100,8 +102,20 @@ async function buildRuntime(destination) {
   const archive = await JSZip.loadAsync(await readFile(archivePath))
   const jar = path.join(destination, 'brouter.jar')
   await writeFile(jar, await archive.file(`${release}/${release}-ro.jar`).async('nodebuffer'))
+  const sources = path.join(destination, 'upstream-sources')
+  await mkdir(sources)
+  const patchedSources = await Promise.all(Object.entries(upstreamSources).map(async ([sourcePath, sha256]) => {
+    const name = path.basename(sourcePath)
+    const url = `https://raw.githubusercontent.com/abrensch/brouter/v${version}/${sourcePath}`
+    const original = await ensureAsset(`${release}-${name}`, url, verifyHash(sha256))
+    const target = path.join(sources, name)
+    await writeFile(target, patchStructureSource(name, await readFile(original, 'utf8')))
+    return target
+  }))
   run(jdkTool('javac'), ['--release', '17', '-g:none', '-classpath', jar, '-d', launcher,
-    path.join(root, 'scripts', 'ParentBoundRouteServer.java')])
+    path.join(root, 'scripts', 'ParentBoundRouteServer.java'), path.join(root, 'scripts', 'BRouterStructureGrades.java'), ...patchedSources])
+  await Promise.all(patchedSources.map((file) => rm(file)))
+  await rmdir(sources)
   const profiles = path.join(destination, 'profiles2')
   const lookups = await archive.file(`${release}/profiles2/lookups.dat`).async('nodebuffer')
   const lookupText = lookups.toString('utf8')
@@ -163,6 +177,7 @@ async function buildRuntime(destination) {
   await writeFile(path.join(destination, 'asset-manifest.json'), `${JSON.stringify({
     brouter: { version, source: releaseUrl, archiveSha256: releaseHash, artifact: `${release}-ro.jar`, ...(await describeFile(jar)) },
     launcher: await describeFile(path.join(launcher, 'roadplan', 'routing', 'ParentBoundRouteServer.class')),
+    structureGrades: await describeFile(path.join(launcher, 'btools', 'router', 'BRouterStructureGrades.class')),
     java: { version: javaVersion, modules: [modules], sourceRevision: sourceReference },
     lookupVersion: { major: lookupVersion, minor: lookupMinorVersion },
     tiles
@@ -176,6 +191,20 @@ async function removeStaging(directory) {
   await rm(directory, { recursive: true, force: true })
 }
 
+async function moveRuntime(from, to) {
+  // Windows can briefly keep freshly generated Java runtime files open.
+  for (const delay of [100, 250, 500, 1000, 2000]) {
+    try {
+      await rename(from, to)
+      return
+    } catch (error) {
+      if (error.code !== 'EPERM' && error.code !== 'EBUSY') throw error
+      await sleep(delay)
+    }
+  }
+  await rename(from, to)
+}
+
 if (process.platform !== 'win32' || process.arch !== 'x64') {
   throw new Error('The current Windows desktop build requires an x64 Windows build host')
 }
@@ -185,15 +214,15 @@ const backup = path.join(dist, `.brouter-backup-${randomUUID()}`)
 try {
   await buildRuntime(staging)
   try {
-    await rename(output, backup)
+    await moveRuntime(output, backup)
   } catch (error) {
     if (error.code !== 'ENOENT') throw error
   }
   try {
-    await rename(staging, output)
+    await moveRuntime(staging, output)
   } catch (error) {
     try {
-      await rename(backup, output)
+      await moveRuntime(backup, output)
     } catch (restoreError) {
       if (restoreError.code !== 'ENOENT') throw new AggregateError([error, restoreError], `See ${backup}`)
     }

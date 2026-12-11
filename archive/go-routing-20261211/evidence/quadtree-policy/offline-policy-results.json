@@ -1,0 +1,84 @@
+{
+  "nativeWithoutRegistry": {
+    "distanceM": 2134.9357029571684,
+    "tag": "highway=primary tunnel=yes"
+  },
+  "registeredTunnel": {
+    "issue": "blocked-crossing",
+    "geometryPoints": 0,
+    "exportIssue": "路线包含禁骑或通行待核实的桥隧，请绕行或使用 GeoJSON 保存草稿"
+  },
+  "unknownBridge": {
+    "providerStatus": "missing-key",
+    "riskCount": 0,
+    "geometryPoints": 4,
+    "exportIssue": null
+  },
+  "mainRoadForThreeWeights": [
+    {
+      "distanceM": 973,
+      "ascentM": 19,
+      "coordinates": [
+        [
+          121,
+          29,
+          10
+        ],
+        [
+          121.005,
+          29,
+          29
+        ],
+        [
+          121.01,
+          29,
+          10
+        ]
+      ]
+    },
+    {
+      "distanceM": 973,
+      "ascentM": 19,
+      "coordinates": [
+        [
+          121,
+          29,
+          10
+        ],
+        [
+          121.005,
+          29,
+          29
+        ],
+        [
+          121.01,
+          29,
+          10
+        ]
+      ]
+    },
+    {
+      "distanceM": 973,
+      "ascentM": 19,
+      "coordinates": [
+        [
+          121,
+          29,
+          10
+        ],
+        [
+          121.005,
+          29,
+          29
+        ],
+        [
+          121.01,
+          29,
+          10
+        ]
+      ]
+    }
+  ],
+  "networkRequests": 0,
+  "note": "small local OSM fixture from public coordinates, no external calls"
+}
