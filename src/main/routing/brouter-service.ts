@@ -20,18 +20,20 @@ import {
   computeGeodesicLengthMeters,
   fastHaversineMeters,
   interpolateRouteCoordinate,
-  isPointInPolygonRing,
+  isPointInsidePrivacyZone,
   pointToSegmentMeters,
   unknownGradeEdges,
   ROUTE_LEG_LIMIT_M,
   ROUTE_LEG_LIMIT_MESSAGE
 } from '../../shared/geo'
+import { projectBends, retracedBends } from '../../shared/route-bends'
 import { PREVIEW_MAX_SPAN_M } from '../../shared/route-preview'
 import { AMAP_BICYCLING_PROFILE, canReconstructCorridor, isCyclingMode, routeGeometry } from '../../shared/route-choices'
 import { divergentRuns, graphGuide, type CorridorGuide } from './corridor-reconstruction'
 import type {
   BRouterAttempt,
   BRouterProbe,
+  StartupRoutingCheck,
   BRouterTarget,
   RouteDiagnostics, RouteReviewUpdate, ReviewIdentity, RouteTimings,
   PreviewSegment,
@@ -202,18 +204,6 @@ function roundedPoint([lon, lat]: [number, number]): [number, number] {
   return [Number(lon.toFixed(6)), Number(lat.toFixed(6))]
 }
 
-function isPointInsidePrivacyZone(pt: [number, number], zone: PrivacyZone): boolean {
-  if (!zone.enabled) return false
-  if (zone.shapeType === 'circle' && zone.coordinates.length >= 1) {
-    const center = zone.coordinates[0]
-    return fastHaversineMeters(center[0], center[1], pt[0], pt[1]) <= zone.radiusM
-  }
-  if (zone.shapeType === 'polygon' && zone.coordinates.length >= 3) {
-    return isPointInPolygonRing(pt, zone.coordinates)
-  }
-  return false
-}
-
 function isPrivateWaypoint(point: [number, number], zones?: PrivacyZone[] | null): boolean {
   const rounded = roundedPoint(point)
   return !!zones?.some((zone) =>
@@ -273,28 +263,9 @@ function matchRouteWaypoints(coords: Coord[], waypoints: [number, number][], rad
   if (startDistance > radiusM || endDistance > radiusM) return
 
   const matches: MatchedRoutePoint[] = [{ index: 0, segmentEnd: 1, distanceM: startDistance, point: [start[0], start[1]] }]
-  let segment = 1
-  let fraction = 0
-  for (const [lon, lat] of waypoints.slice(1, -1)) {
-    let best: { segment: number; fraction: number; distanceM: number } | undefined
-    for (let i = segment; i < coords.length; i++) {
-      const offset = i === segment ? fraction : 0
-      const a = offset > 0 ? interpolateRouteCoordinate(coords[i - 1], coords[i], offset) : coords[i - 1]
-      const b = coords[i]
-      const distanceM = pointToSegmentMeters(lon, lat, a[0], a[1], b[0], b[1])
-      if (distanceM > radiusM) continue
-      if (best && distanceM >= best.distanceM) continue
-      const nearest = computeDistanceAlongRouteMeters([{ coordinates: [a, b] }], lon, lat)
-      best = { segment: i, fraction: offset + (1 - offset) * nearest.fraction, distanceM }
-      if (distanceM <= 0.1) break
-    }
-    if (!best) return
-    segment = best.segment
-    fraction = best.fraction
-    const position = interpolateRouteCoordinate(coords[segment - 1], coords[segment], fraction)
-    matches.push({ index: fraction < 0.5 ? segment - 1 : segment, segmentEnd: segment,
-      distanceM: best.distanceM, point: [position[0], position[1]] })
-  }
+  const interior = projectBends(coords, waypoints.slice(1, -1), radiusM)
+  if (!interior) return
+  matches.push(...interior)
   matches.push({ index: coords.length - 1, segmentEnd: coords.length - 1, distanceM: endDistance, point: [end[0], end[1]] })
   return matches
 }
@@ -616,7 +587,8 @@ interface RouteSearchOptions extends RouteComputeOptions {
   snapWaypoints?: boolean
   workerScope?: number
   onlineBase?: string
-  publicGraphs?: { remaining: number; limited: boolean; signal: AbortSignal; replies: Map<string, Promise<GeoJSON.FeatureCollection>> }
+  publicGraphs?: { remaining: number; limited: boolean; requiredFailure?: BRouterAttempt['result']; signal: AbortSignal; replies: Map<string, Promise<GeoJSON.FeatureCollection>> }
+  requiredStrategy?: boolean
   /** Only speculative probes yield the last public slots to pending endpoint proofs. */
   reserveEndpoints?: boolean
   onlineAllowed?: boolean
@@ -740,6 +712,8 @@ export class BRouterService {
   private readonly backupSettingsPath: string
   private backupUrl?: string
   private probing = false
+  private startupJob?: Promise<void>
+  private readonly startupChecks: StartupRoutingCheck[] = []
   private nextProbeAt = 0
   private readonly onlineChecks = new Map<string, BRouterOnlineCheck>()
   private readonly uploadedProfiles = new Map<string, string>()
@@ -870,6 +844,7 @@ export class BRouterService {
       routingBackend: this.native?.available ? 'go' : 'electron',
       workerStats,
       online: {
+        startupChecks: [...this.startupChecks],
         publicUrl: resolveOnlineBRouterUrl(),
         publicCheck: this.onlineChecks.get(resolveOnlineBRouterUrl()),
         backupUrl: this.backupUrl,
@@ -1161,23 +1136,46 @@ export class BRouterService {
     return { key, getId: () => this.uploadOnlineProfile(base, key, hash, script) }
   }
 
-  /** Explicit diagnostic. Never accept caller-supplied URLs, coordinates, keys or route options. */
-  async testOnline(target: BRouterTarget, zones?: PrivacyZone[] | null): Promise<BRouterProbe> {
+  probeOnStartup(zones: PrivacyZone[] | null): Promise<void> {
+    return this.startupJob ??= this.runStartupChecks(zones)
+  }
+
+  private async runStartupChecks(zones: PrivacyZone[] | null) {
+    for (const target of ['public', 'backup'] as const) {
+      const address = target === 'public' ? resolveOnlineBRouterUrl() : this.backupUrl
+      if (!address || this.closing || target === 'backup' && address === resolveOnlineBRouterUrl()) return
+      const start = Date.now()
+      const result = await this.probe(target, zones, true)
+      const check = this.onlineChecks.get(address)
+      const checkedAt = Date.now()
+      const outcome = result.skipped ?? check?.outcome ?? 'invalid-response'
+      this.startupChecks.push({ target, checkedAt, elapsedMs: checkedAt - start, outcome,
+        httpStatus: result.skipped ? undefined : check?.httpStatus, uploadMs: result.uploadMs, routeMs: result.routeMs })
+      if (result.skipped || !result.error) return
+    }
+  }
+
+  testOnline(target: BRouterTarget, zones?: PrivacyZone[] | null): Promise<BRouterProbe> {
+    return this.probe(target, zones, false)
+  }
+
+  private async probe(target: BRouterTarget, zones: PrivacyZone[] | null | undefined,
+    startup: boolean): Promise<BRouterProbe & { skipped?: 'privacy' | 'offline' }> {
     const address = target === 'public' ? resolveOnlineBRouterUrl() : this.backupUrl
     const result: BRouterProbe = { target, address: address ?? '' }
     if (!address) return { ...result, error: '请先保存备用地址' }
     const points: [number, number][] = [[6.363631, 43.734857], [6.367347, 43.735509]]
-    if (zones === null || points.some((p) => isPrivateWaypoint(p, zones))) return { ...result, error: '隐私保护已阻止测试' }
-    if (this.offlineOnly || !onlineNetworkAvailable()) return { ...result, error: '当前处于离线状态' }
-    const retryAt = Math.max(this.nextProbeAt, this.onlineChecks.get(address)?.retryAt ?? 0)
+    if (zones === null || points.some((p) => isPrivateWaypoint(p, zones))) return { ...result, skipped: 'privacy', error: '隐私保护已阻止测试' }
+    if (this.offlineOnly || !onlineNetworkAvailable()) return { ...result, skipped: 'offline', error: '当前处于离线状态' }
+    const retryAt = Math.max(startup ? 0 : this.nextProbeAt, this.onlineChecks.get(address)?.retryAt ?? 0)
     if (this.probing || retryAt > Date.now()) return { ...result, retryAt, error: '正在测试或冷却中' }
     this.probing = true
-    let started = Date.now()
+    const begin = Date.now()
+    let started = begin
     try {
-      // Force a real POST even when regular route planning has a warm profile cache.
-      const script = this.readBrf(strategyProfile + '.brf')
-      const hash = crypto.createHash('sha256').update(script).digest('hex')
-      const id = await this.onlineRequest(address, address + '/profile/custom_' + hash, parseProfileId, undefined, script)
+      const distance = this.onlineProfile(address, 'cycle-shortest')
+      if (!startup) this.uploadedProfiles.delete(distance.key)
+      const id = await distance.getId()
       result.uploadMs = Date.now() - started
       started = Date.now()
       const url = address + '?lonlats=' + points.map((point) => point.join(',')).join('|') +
@@ -1187,8 +1185,9 @@ export class BRouterService {
         if (line.length < 2 || !matchRouteWaypoints(line, points)) throw new Error('No route')
       })
       result.routeMs = Date.now() - started
+      if (startup) await this.onlineProfile(address, 'cycle-main').getId()
     } catch (error) {
-      const upload = result.uploadMs === undefined
+      const upload = result.uploadMs === undefined || result.routeMs !== undefined
       const check = error instanceof OnlineFailure ? error.check : undefined
       const reason = check?.outcome === 'timeout' ? '请求超时' : check?.outcome === 'network-error' ? '网络连接失败' :
         check?.httpStatus && check.httpStatus >= 400 ? 'HTTP ' + check.httpStatus :
@@ -1197,6 +1196,14 @@ export class BRouterService {
     } finally {
       this.probing = false
       this.nextProbeAt = Date.now() + 5000
+      const checkedAt = Date.now()
+      const check = this.onlineChecks.get(address)
+      const failure = check && check.outcome !== 'route' ? check.outcome : 'invalid-response'
+      this.onlineChecks.set(address, {
+        outcome: result.error ? failure : 'route',
+        checkedAt, elapsedMs: checkedAt - begin, httpStatus: check?.httpStatus,
+        retryAt: check?.retryAt ?? (startup && result.error ? checkedAt + HTTP_DENIAL_BACKOFF_MS : undefined)
+      })
     }
     result.retryAt = Math.max(this.nextProbeAt, this.onlineChecks.get(address)?.retryAt ?? 0)
     return result
@@ -1363,6 +1370,16 @@ export class BRouterService {
     }
   }
 
+  private recordCoverage(route: Pick<RouteResult, 'coordinates' | 'parts'>, diagnostics: RouteDiagnostics) {
+    if (!this.tiles || !route.parts?.some(p => p.source === 'local-brouter')) return
+    const bundled = new Set(this.bundledSegments())
+    for (const [lon, lat] of route.coordinates) {
+      if (bundled.has(brouterTileName(lon, lat))) diagnostics.bundled = true
+      else diagnostics.cached = true
+      if (diagnostics.bundled && diagnostics.cached) break
+    }
+  }
+
   /** A rider action, independent of the six requests available to the original leg.
    * Never splice provider coordinates, inherit a provider clearance or call AMap. */
   async reconstructCorridor(input: CorridorRequest, zones: PrivacyZone[] | null): Promise<CorridorResult> {
@@ -1492,7 +1509,10 @@ export class BRouterService {
         return { error: '未得到与原线同端点、无折返的独立 3D 方案' }
       }
       if (computeGeodesicLengthMeters(alternative.path.coordinates) > ROUTE_LEG_LIMIT_M) return { error: ROUTE_LEG_LIMIT_MESSAGE }
-      return { alternative }
+      const diagnostics: RouteDiagnostics = { policy: onlineBase ? 'online' : 'covered', attempts: onlineBase ?
+        [{ target: onlineBase === resolveOnlineBRouterUrl() ? 'public' : 'backup', result: 'route' }] : [] }
+      this.recordCoverage(alternative.path, diagnostics)
+      return { alternative, diagnostics }
     } catch {
       return { error: controller.signal.aborted ? '试算已取消' : signal.aborted ? '走廊试算超时，请稍后重试' : '路网试算失败，请检查路网与连接' }
     } finally {
@@ -1512,11 +1532,20 @@ export class BRouterService {
     onProgress?: (stage: RouteProgressStage, tile?: RoutingTileProgress) => void,
     onReview?: (update: RouteReviewUpdate) => void
   ): Promise<SingleRouteResult> {
+    const input = typeof requestKeyOrOpts === 'string' ? { requestKey: requestKeyOrOpts } : requestKeyOrOpts
+    return this.solveLeg(waypoints, mode, input, privacyZones, onProgress, onReview, PUBLIC_GRAPH_GET_LIMIT, performance.now())
+  }
+
+  private async solveLeg(
+    waypoints: [number, number][], mode: RoutingMode, input: RouteComputeOptions | undefined,
+    privacyZones: PrivacyZone[] | null | undefined,
+    onProgress: ((stage: RouteProgressStage, tile?: RoutingTileProgress) => void) | undefined,
+    onReview: ((update: RouteReviewUpdate) => void) | undefined,
+    remainingGets: number, started: number, retainPrivacy = false
+  ): Promise<SingleRouteResult> {
     if (waypoints.length < 2 || !isCyclingMode(mode)) return directResult(waypoints)
     if (waypoints.some(([lon, lat]) => !Number.isFinite(lon) || !Number.isFinite(lat) ||
       Math.abs(lon) > 180 || Math.abs(lat) > 90)) return directResult([], '路线点位无效')
-    const started = performance.now()
-    const input = typeof requestKeyOrOpts === 'string' ? { requestKey: requestKeyOrOpts } : requestKeyOrOpts
     const cycling = isCyclingMode(mode)
     const strategy = cycling && mode !== 'cycle-frontage' ? mode : undefined
     const baselineMode = strategy ? 'cycle-shortest' : mode
@@ -1537,7 +1566,7 @@ export class BRouterService {
       timings, phase: identity ? 'first' : undefined, localSolves: identity ? new Map() : undefined,
       strictBikeAccess: Boolean(strategy)
     }
-    const privacy = privacyZones === null || waypoints.some((point) => isPrivateWaypoint(point, privacyZones))
+    const privacy = retainPrivacy || privacyZones === null || waypoints.some((point) => isPrivateWaypoint(point, privacyZones))
     const onlineAllowed = !this.offlineOnly && !privacy && onlineNetworkAvailable()
     const diagnostics: RouteDiagnostics = {
       policy: privacy ? 'privacy' : !onlineAllowed ? 'offline' : opts.onlineFallback === 'never' ? 'local-only' : 'covered',
@@ -1551,7 +1580,7 @@ export class BRouterService {
     if (typeof requestKey === 'string') this.cancelRoute(requestKey)
     const controller = new AbortController()
     const publicGraphs: NonNullable<RouteSearchOptions['publicGraphs']> = {
-      remaining: PUBLIC_GRAPH_GET_LIMIT, limited: false, signal: controller.signal, replies: new Map()
+      remaining: remainingGets, limited: false, signal: controller.signal, replies: new Map()
     }
     opts.publicGraphs = publicGraphs
     this.activeRouteControllers.set(requestKey, controller)
@@ -1637,18 +1666,23 @@ export class BRouterService {
         res = { ...res, review: { ...res.review, alternatives: res.review.alternatives.filter((choice) => choice.path.distanceM <= ROUTE_LEG_LIMIT_M) } }
       }
       const { auditRows, accessDataMissing, reviewWindows, deniedSailing, dynamicSnap, objective, elevationSource, graphFailure, ...result } = res
-      if (tiles && result.parts?.some((part) => part.source === 'local-brouter')) {
-        const bundled = new Set(this.bundledSegments())
-        for (const [lon, lat] of result.coordinates) {
-          if (bundled.has(brouterTileName(lon, lat))) diagnostics.bundled = true
-          else diagnostics.cached = true
-          if (diagnostics.bundled && diagnostics.cached) break
-        }
-      }
+      this.recordCoverage(result, diagnostics)
       return { ...result, diagnostics }
     }
-    const finish = (route: RouteSpanResult): SingleRouteResult => {
+    const finish = (route: RouteSpanResult): SingleRouteResult | Promise<SingleRouteResult> => {
       const first = finalize(route)
+      if (input?.shapeIndices?.length && !controller.signal.aborted && this.isResolvedRoute(first) && !first.blockedByProhibition) {
+        const via = waypoints.slice(1, -1)
+        const remove = retracedBends(first.coordinates, via, first.parts).filter(i => input.shapeIndices!.includes(i))
+        if (remove.length) {
+          const kept = via.filter((_, i) => !remove.includes(i))
+          const stops = [waypoints[0], ...kept, waypoints.at(-1)!]
+          // Drop all proven spikes in one pass, sharing the original GET budget. Only the final route may start review.
+          const retry: RouteComputeOptions = { ...input, shapeIndices: undefined, onlineFallback: privacy ? 'never' : input.onlineFallback }
+          return this.solveLeg(stops, mode, retry, privacyZones, onProgress, onReview, publicGraphs.remaining, started, privacy)
+            .then(result => ({ ...result, removedShapeIndices: remove }))
+        }
+      }
       if (!timings || !identity || !onReview) return first
       timings.firstRouteVisibleMs = Math.round(performance.now() - started)
       timings.finalReviewMs = timings.firstRouteVisibleMs
@@ -1684,6 +1718,7 @@ export class BRouterService {
           }
           if (controller.signal.aborted) return aborted()
           onProgress?.('routing-online')
+          publicGraphs.requiredFailure = undefined
           const routeOptions = { ...opts, onlineBase, onlineAttempt: attempt }
           const deadline = AbortSignal.any([controller.signal, AbortSignal.timeout(ONLINE_PHASE_MS)])
           // Main-road selection uses a separate distance baseline. Verify that
@@ -1709,14 +1744,16 @@ export class BRouterService {
             const tunnels = publicGraphs.limited ? exposedTunnels(base) : []
             const needsLocalProof = tunnels.length > 0 && !(completeGraphRoute(checked) && avoidsExposedTunnels(base, tunnels, checked))
             const denied = (this.onlineChecks.get(onlineBase)?.retryAt ?? 0) > Date.now()
-            if (!denied && (!tiles || this.isResolvedRoute(checked) && !checked.accessDataMissing && !needsLocalProof)) {
+            if (!denied && (!tiles && !this.localRunning || !publicGraphs.requiredFailure &&
+                this.isResolvedRoute(checked) && !checked.accessDataMissing && !needsLocalProof)) {
               attempt.result = 'route'
               return checked
             }
-            if (!denied) attempt.result = needsLocalProof ? 'limit' : 'audit'
+            if (!denied) attempt.result = publicGraphs.requiredFailure ?? (needsLocalProof ? 'limit' : 'audit')
             failedOnline = checked
             continue
           }
+          if (publicGraphs.limited && !publicGraphs.remaining) attempt.result = 'limit'
           failedOnline = acceptsProfile ? base : {
             ...directResult(waypoints, '在线 BRouter 未能使用本段的自定义策略'), transientFailure: true
           }
@@ -1726,7 +1763,7 @@ export class BRouterService {
       lease = tiles?.reserve(corridorTiles)
       let onlineResult: RouteSpanResult | undefined
       if (onlineAllowed && opts.onlineFallback !== 'never' &&
-          (!tiles || !(await timed(timings, 'tileCheckMs', () => Promise.all(corridorTiles.map((name) => tiles.has(name))))).every(Boolean))) {
+          (!opts.preferLocal || !tiles || !(await timed(timings, 'tileCheckMs', () => Promise.all(corridorTiles.map((name) => tiles.has(name))))).every(Boolean))) {
         onlineResult = await tryOnline()
         if (onlineResult) return finish(onlineResult)
       }
@@ -1753,6 +1790,7 @@ export class BRouterService {
           if (cached) continue
           // Even a tile name reveals the region of a detour when privacy settings cannot be read.
           if (privacyZones === null) throw new Error(`隐私区配置读取失败，仅可使用本机路网，缺少 ${name}`)
+          if (privacy) throw new Error('隐私区仅使用本机已有路网')
           // A graph detour can leave the initial corridor. Offer the missing area online before downloading it.
           onlineResult = await tryOnline()
           if (onlineResult) return false
@@ -1843,6 +1881,7 @@ export class BRouterService {
       // An explicit bicycle refusal is not a service outage. A usable graph detour
       // can still win above, but an unaudited whole-leg fallback cannot clear it.
       if (localFailed && refusedFerry && !this.isResolvedRoute(result)) return finish(refusedFerry)
+      if (localFailed && !this.isResolvedRoute(result) && failedOnline?.blockedByProhibition) return finish(failedOnline)
       if (localFailed && !this.isResolvedRoute(result) && amapAvailable && amapKey) {
         const fallbackSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(AMAP_FALLBACK_BUDGET_MS)])
         const fallback = await this.routeWithAmap(waypoints, mode, amapKey, localOptions, privacyZones ?? undefined,
@@ -1914,7 +1953,7 @@ export class BRouterService {
       const first = await initialClimb
       if (signal.aborted) return
       if (first?.objective === 'climb' && fixed(first)) return first
-      const opt = { ...opts, background: true }
+      const opt = { ...opts, background: true, requiredStrategy: true }
       return timed(opts.timings, 'strategySolveMs', async () => {
         // Under a binding leg cap, spend the metered comparison on a bounded
         // distance-profile candidate first. Never promote it without main-road scoring.
@@ -3522,6 +3561,10 @@ export class BRouterService {
       }, background, review)
     } catch (error) {
       recordFailure(options?.onlineAttempt, error)
+      if (options?.publicGraphs && options.phase !== 'review' && (!options.background || options.requiredStrategy) &&
+          !options.reserveEndpoints && (error instanceof PublicGraphLimit || error instanceof OnlineFailure && error.check.outcome !== 'no-route')) {
+        options.publicGraphs.requiredFailure = error instanceof PublicGraphLimit ? 'limit' : error.check.outcome
+      }
       if (error instanceof PublicGraphLimit) return { ...unavailable(error.message), graphFailure: 'budget' }
       const message = String(error)
       if (externalSignal?.aborted) return externalSignal.reason?.name === 'TimeoutError'

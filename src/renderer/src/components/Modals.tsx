@@ -7,7 +7,7 @@ import React, { useEffect, useState } from 'react'
 import { CheckCircle2, Cpu, Download, History, Shield, Trash2, X } from 'lucide-react'
 import { canPrepareRoutingCoverage } from '@shared/route-choices'
 import type { LocalRoutingStatus, PrivacyZone, RoutingCacheLimitMiB } from '@shared/types'
-import { OnlineProbe } from './RoutingDetails'
+import { OnlineProbe, RoutingLogs, RoutingPreference } from './RoutingDetails'
 import { movablePanel } from './movable-panel'
 import { useAppStore } from '../store/useAppStore'
 
@@ -276,6 +276,7 @@ export const Modals: React.FC = () => {
 
         {activeModal === 'local-routing' && (
           <div className="space-y-3">
+            <RoutingPreference />
             <div className="space-y-1.5 rounded-md border border-line bg-panel p-3">
               <div data-testid="local-road-map-status" role="status"
                 className="flex items-center gap-2 font-medium">
@@ -318,6 +319,7 @@ export const Modals: React.FC = () => {
             </form>
             {localRouting?.online && <OnlineProbe key={localRouting.online.backupUrl ?? ''}
               online={localRouting.online} disabled={routingBusy} />}
+            <RoutingLogs />
             {cache && <div className="space-y-2 rounded-md border border-line bg-panel p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="font-medium tabular-nums text-ink">非内置缓存 {formatCacheSize(cache.usageBytes)}</p>

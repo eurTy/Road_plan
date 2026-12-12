@@ -23,5 +23,6 @@ it('deduplicates clipped features, offers tied alternatives and honors an unambi
   expect(pick([['a', 0], ['a', 0], ['b', 1]])?.map((h) => h.choiceId)).toEqual(['a', 'b'])
   expect(pick([['', 4, true], ['a', 0]])?.map((h) => h.choiceId)).toEqual(['a'])
   expect(pick([['', 0, true], ['a', 4]])).toBeUndefined()
+  expect(pick([['a', 0, true]])).toMatchObject([{ active: true, choiceId: 'a' }])
   expect(pick([['a', 8]])).toBeUndefined()
 })

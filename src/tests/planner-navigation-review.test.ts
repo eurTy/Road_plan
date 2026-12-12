@@ -1,8 +1,6 @@
-import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it } from 'vitest'
 import { useAppStore } from '../renderer/src/store/useAppStore'
-import { navigationExportIssue, navigationExportReviewCrossings } from '../shared/geo'
+import { navigationExportIssue } from '../shared/geo'
 import { routeGeometry } from '../shared/route-choices'
 import type { Coord, RouteLeg, RouteRiskSegment, RouteWaypoint } from '../shared/types'
 
@@ -35,24 +33,18 @@ afterEach(() => {
 })
 
 describe('planner navigation review', () => {
-  it('highlights a non-dismissable draft-only bridge and retains it after inserting a waypoint', async () => {
-    const module = '../renderer/src/components/PlannerSidebar.tsx'
-    const { LegNavigationHold } = await import(module)
+  it('preserves an untagged bridge without blocking navigation and retains it after inserting a waypoint', async () => {
     const whole = { ...leg(0, 2), toIndex: 1, risks: [risk],
       parts: [{ startIndex: 0, endIndex: 2, source: 'local-brouter' as const }] }
     useAppStore.setState({ waypoints: [waypoints[0], waypoints[2]], legs: [whole], cuePoints: [] })
-    const banner = renderToStaticMarkup(createElement(LegNavigationHold, { leg: whole, index: 0 }))
-    expect(banner).toContain('leg-bridge-tunnel-hold-0')
-    expect(banner).toContain('仅可保存草稿')
-    expect(renderToStaticMarkup(createElement(LegNavigationHold, { leg: leg(0, 1), index: 0 }))).toBe('')
-
+    expect(navigationExportIssue([whole])).toBeUndefined()
     useAppStore.getState().dismissLegRisk(0, risk)
     expect(useAppStore.getState().legs[0].risks).toEqual([risk])
     await useAppStore.getState().insertWaypointAtLeg(0, waypoints[1].lon, waypoints[1].lat)
     const split = useAppStore.getState().legs
     expect(split).toHaveLength(2)
     expect(split[0].risks?.[0]?.access).toBe('unverified')
-    expect(navigationExportIssue(split)).toContain('通行待核实')
+    expect(navigationExportIssue(split)).toBeUndefined()
   })
 
   it('keeps online source ranges after merging, including locally computed neighbor parts', () => {
@@ -66,18 +58,16 @@ describe('planner navigation review', () => {
     expect(navigationExportIssue(merged)).toBeUndefined()
   })
 
-  it('keeps a missing-tag crossing highlighted and reviewable after splitting the geometry', async () => {
-    const module = '../renderer/src/components/PlannerSidebar.tsx'
-    const { LegNavigationHold } = await import(module)
+  it('keeps a missing-tag crossing in the audit without blocking export after splitting the geometry', async () => {
     const reviewRisk = { ...risk, requiresExportReview: true as const }
     const whole = { ...leg(0, 2), toIndex: 1, risks: [reviewRisk],
       parts: [{ startIndex: 0, endIndex: 2, source: 'local-brouter' as const }] }
-    expect(renderToStaticMarkup(createElement(LegNavigationHold, { leg: whole, index: 0 }))).toContain('导出导航时需逐项核验')
+    expect(navigationExportIssue([whole])).toBeUndefined()
     useAppStore.setState({ waypoints: [waypoints[0], waypoints[2]], legs: [whole], cuePoints: [] })
     useAppStore.getState().dismissLegRisk(0, reviewRisk)
     await useAppStore.getState().insertWaypointAtLeg(0, waypoints[1].lon, waypoints[1].lat)
     const split = useAppStore.getState().legs
-    expect(navigationExportReviewCrossings(split)).toEqual([{ legIndex: 0, risk: reviewRisk }])
+    expect(split[0].risks).toEqual([reviewRisk])
     expect(navigationExportIssue(split)).toBeUndefined()
   })
 

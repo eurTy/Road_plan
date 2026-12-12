@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { navigationExportIssue, REVIEW_EXPORT_HOLD } from '../shared/geo'
+import { navigationExportIssue } from '../shared/geo'
 import type { Coord, CorridorRequest, CorridorResult, ProjectStatePayload, RouteComputeOptions, RouteResult, RouteReviewUpdate, RoutingMode } from '../shared/types'
 import { useAppStore, clearLegCacheForTests, interruptLegReview } from '../renderer/src/store/useAppStore'
 
@@ -35,7 +35,8 @@ const settled = () => vi.waitFor(() => expect(state().isRouting).toBe(false))
 beforeEach(() => {
   clearLegCacheForTests()
   state().clearRoute()
-  useAppStore.setState({ defaultRoutingMode: 'cycle-main', nogoPoints: [], amapKey: '' })
+  useAppStore.setState({ defaultRoutingMode: 'cycle-main', nogoPoints: [], amapKey: '',
+    routingLogs: [], preferLocal: false, localRoutingStatus: null })
   early = false
   replies.length = 0
   vi.clearAllMocks()
@@ -47,11 +48,81 @@ beforeEach(() => {
 afterEach(() => { state().clearRoute(); vi.unstubAllGlobals(); vi.useRealTimers() })
 
 describe('progressive planner', () => {
+  it('keeps the corrected route identity through name enrichment and the asynchronous review', async () => {
+    await plan()
+    const original = state().legs[0]
+    const baseline = computeRoute.getMockImplementation()!
+    computeRoute.mockImplementationOnce(async (points, mode, opts) => {
+      expect(opts.shapeIndices).toEqual([0])
+      return { ...await baseline([points[0], points.at(-1)!], mode, opts), removedShapeIndices: [0] }
+    })
+    await state().reshapeLeg(original, 0, false, [114.205, 30.502])
+    expect(state().legs[0].viaCoords).toBeUndefined()
+    expect(state().legs[0].reviewPending?.requestKey).toBe(replies[1].requestKey)
+    useAppStore.setState(s => ({ waypoints: s.waypoints.map(w => ({ ...w, place: { title: '镇', subtitle: '县' } })) }))
+    deliver(replies[0])
+    expect(state().legs[0].distanceM).toBe(1000)
+    deliver(replies[1])
+    expect(state().legs[0].distanceM).toBe(999)
+    expect(state().legs[0].viaCoords).toBeUndefined()
+    expect(state().legs[0].reviewPending).toBeUndefined()
+  })
+
+  it('retains 30 newest computations and never resurrects cleared or evicted logs on a late update', async () => {
+    await plan(33)
+    expect(state().routingLogs.map(l => l.id)).toEqual(replies.slice(-30).reverse().map(r => r.requestKey))
+    deliver(replies[0])
+    expect(state().routingLogs.some(l => l.id === replies[0].requestKey)).toBe(false)
+    state().clearRoutingLogs()
+    deliver(replies.at(-1)!)
+    expect(state().routingLogs).toEqual([])
+    expect(state().legs.at(-1)?.distanceM).toBe(999)
+  })
+
+  it('never copies server messages, provider URLs, unknown profile strings or private coordinates into logs', async () => {
+    await plan()
+    const packet = replies[0]
+    const opaque = 'secret-test-key'
+    deliver({ ...packet, result: { ...packet.result, diagnostics: { policy: 'privacy', attempts: [] },
+      warning: opaque, review: { ...state().legs[0].review!, amapUrl: 'https://example.org/?key=' + opaque },
+      parts: [{ ...packet.result.parts![0], profile: opaque }] } })
+    const text = JSON.stringify(state().routingLogs)
+    expect(text).toContain('隐私保护')
+    expect(text).not.toMatch(/114\.2|30\.5|secret-test-key|example\.org/)
+  })
+
+  it('reconciles nearby 2D provider snaps at shared pins without assigning heights, then restores on a second click', async () => {
+    await plan(3)
+    const original = state().legs[0]
+    const pins = state().waypoints
+    const choice = original.review!.alternatives![0]
+    const coordinates: Coord[] = [[114.2,30.5], [114.2099,30.5]]
+    const option = { ...choice, source: 'amap' as const, reviewOnly: true, path: { ...choice.path, coordinates,
+      ascentM: 0, descentM: 0, auditIncomplete: true, parts: [{ source: 'amap-cycling' as const, startIndex: 0, endIndex: 1 }] } }
+    useAppStore.setState(s => ({ legs: [{ ...original, review: { ...original.review!, alternatives: [option] } }, s.legs[1]] }))
+    state().selectRouteAlternative(original.id, choice.id)
+    const selected = state().legs[0]
+    expect(selected.coordinates).toEqual([...coordinates, state().legs[1].coordinates[0].slice(0,2)])
+    expect(selected.parts?.at(-1)?.gradeUnknown).toBe(true)
+    expect(navigationExportIssue(state().legs)).toBeUndefined()
+    expect(selected.distanceM).toBeGreaterThan(option.path.distanceM)
+    expect(coordinates).toHaveLength(2)
+    state().selectRouteAlternative(original.id, choice.id)
+    expect(state().legs[0].coordinates).toEqual(original.coordinates)
+    expect(state().waypoints).toEqual(pins)
+    const nearCap = { ...option, path: { ...option.path, distanceM: 249999 } }
+    useAppStore.setState(s => ({ legs: [{ ...s.legs[0], review: { ...original.review!, alternatives: [nearCap] } }, s.legs[1]] }))
+    state().selectRouteAlternative(original.id, choice.id)
+    expect(state().legs[0].selectedAlternativeId).toBeUndefined()
+    expect(state().legs[0].coordinates).toEqual(original.coordinates)
+  })
+
   it('unblocks editing immediately, checks all five fields and caches only the reviewed route', async () => {
     await plan()
     expect(state().isRouting).toBe(false)
     expect(state().getRoutePlan().totalDistanceM).toBe(1000)
-    expect(navigationExportIssue(state().legs)).toBe(REVIEW_EXPORT_HOLD)
+    expect(navigationExportIssue(state().legs)).toBeUndefined()
+    expect(state().routingLogs[0].review).toBe('后台补齐中')
     for (const field of ['projectRevision', 'requestKey', 'legId', 'legRevision', 'inputHash']) {
       deliver({ ...replies[0], [field]: 'stale' })
       expect(state().legs[0].distanceM).toBe(1000)
@@ -62,6 +133,8 @@ describe('progressive planner', () => {
     deliver(replies[1])
     expect(state().legs[0].distanceM).toBe(999)
     expect(navigationExportIssue(state().legs)).toBeUndefined()
+    expect(state().routingLogs.filter(log => log.id === replies[1].requestKey)).toHaveLength(1)
+    expect(state().routingLogs.find(log => log.id === replies[1].requestKey)?.details.join(' ')).toContain('全程')
     await state().removeWaypoint(1)
     await add(1)
     expect(computeRoute).toHaveBeenCalledTimes(2)
@@ -113,6 +186,7 @@ describe('progressive planner', () => {
     await plan()
     await vi.advanceTimersByTimeAsync(23000)
     expect(state().legs[0].reviewPending).toBeUndefined()
+    expect(state().routingLogs[0].review).toBe('后台已取消')
     expect(cancel).toHaveBeenCalledWith(replies[0].requestKey)
     deliver(replies[0])
     expect(state().legs[0].distanceM).toBe(1000)
@@ -162,6 +236,7 @@ describe('progressive planner', () => {
   it('attaches a manual graph choice without moving the main line, then switches and restores', async () => {
     const { done, leg } = await trial()
     await done()
+    expect(state().routingLogs[0].title).toContain('3D 试算')
     expect(state().legs[0].coordinates).toBe(leg.coordinates)
     expect(state().corridorJobs).toEqual({})
     expect(state().legs[0].review?.alternatives?.find(a => a.id === 'provider')?.reviewOnly).toBe(true)

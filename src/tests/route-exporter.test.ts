@@ -8,7 +8,7 @@ import {
   generateAutoNavigationCuePoints,
   truncateUtf8Bytes
 } from '../main/io/route-exporter'
-import { computeDistanceAlongRouteMeters, computeGeodesicLengthMeters, navigationExportIssue, navigationExportReviewCrossings } from '../shared/geo'
+import { computeDistanceAlongRouteMeters, computeGeodesicLengthMeters, navigationExportIssue } from '../shared/geo'
 import { inferCueTypeFromText, formatCueDisplayText } from '../shared/opacity'
 import type { RoutePlan, RouteRiskSegment } from '../shared/types'
 
@@ -86,35 +86,56 @@ it('blocks navigation export for pending or partly connected cycling legs and pr
   expect(navigationExportIssue([{ ...leg, mode: 'ferry', parts: partial.legs[0].parts }])).toContain('手绘水上')
 })
 
-it('keeps crossing geometry in a draft and checks bicycle carriage on every ferry before navigation', () => {
+it('exports a selected 2D provider track without inventing elevations in GPX or FIT records', () => {
+  const leg = SAMPLE_PLAN.legs[0]
+  const plan: RoutePlan = { ...SAMPLE_PLAN, legs: [{ ...leg, auditIncomplete: true,
+    selectedAlternativeId: 'provider-road-review-0', coordinates: leg.coordinates.map(([x, y]) => [x, y]),
+    parts: [{ startIndex: 0, endIndex: 2, source: 'amap-cycling' }], ascentM: 0, descentM: 0 }] }
+  const xml = buildRouteGpxXml(plan)
+  expect(xml.match(/<trkpt /g)).toHaveLength(3)
+  expect(xml).not.toContain('<ele>')
+  const decoded = new Decoder(Stream.fromByteArray(Array.from(buildRouteFitBytes(plan)))).read()
+  expect(decoded.errors).toHaveLength(0)
+  expect(decoded.messages.recordMesgs).toHaveLength(3)
+  for (const record of decoded.messages.recordMesgs ?? []) {
+    expect(record.altitude).toBeUndefined()
+    expect(record.enhancedAltitude).toBeUndefined()
+  }
+})
+
+it('keeps ferry metadata and allows navigation for mapped crossings without known refusals', () => {
   const leg = SAMPLE_PLAN.legs[0]
   const plan: RoutePlan = { ...SAMPLE_PLAN, legs: [{ ...leg, parts: [
     { startIndex: 0, endIndex: 1, source: 'amap-cycling', ferry: { bicycle: 'allowed' } },
     { startIndex: 1, endIndex: 2, source: 'online-brouter', ferry: { bicycle: 'unknown' } }
   ] }] }
-  expect(() => buildRouteFitBytes(plan)).toThrow('轮渡携车条件待核')
-  expect(() => buildRouteGpxXml(plan)).toThrow('轮渡携车条件待核')
+  expect(buildRouteFitBytes(plan)).toBeInstanceOf(Uint8Array)
+  expect(buildRouteGpxXml(plan)).toContain('trkpt')
   expect(buildRouteGeoJson(plan).features[0].properties).toMatchObject({ parts: plan.legs[0].parts, ferryStatus: 'unknown' })
   expect(buildRouteGeoJson({ ...plan, legs: [{ ...leg, mode: 'ferry' }] }).features[0].properties?.ferryStatus).toBe('manual')
   plan.legs[0].parts![1].ferry!.bicycle = 'dismount'
   expect(navigationExportIssue(plan.legs)).toBeUndefined()
   expect(buildRouteGpxXml(plan)).toContain('trkpt')
-  expect(navigationExportIssue([{ ...leg, warning: '路线含轮渡，请核对班次和自行车登船条件' }])).toContain('携车条件待核')
+  expect(navigationExportIssue([{ ...leg, warning: '路线含轮渡，请核对班次和自行车登船条件' }])).toBeUndefined()
   expect(navigationExportIssue([{ ...leg, mode: 'ferry' }])).toContain('手绘水上')
   expect(navigationExportIssue([{ ...leg, mode: 'freehand' }])).toBeUndefined()
 })
 
-it.each(['unverified', 'prohibited'] as const)('keeps an %s crossing draft-only, even after online confirmation', (access) => {
+it.each(['unverified', 'prohibited'] as const)('distinguishes %s crossing access from missing geometry', (access) => {
   const leg = SAMPLE_PLAN.legs[0]
   const risk: RouteRiskSegment = { kind: 'bridge', label: '测试跨水桥梁', access,
     coordinates: leg.coordinates.slice(0, 2), distanceM: 855 }
   const plan: RoutePlan = { ...SAMPLE_PLAN, legs: [{ ...leg, risks: [risk], parts: [
     { startIndex: 0, endIndex: 2, source: 'online-brouter' }
   ] }] }
-  const reviewed = { navigationReviewed: true }
-  expect(() => exportRouteToFile(plan, 'fit', '', reviewed)).toThrow('请绕行')
-  expect(() => exportRouteToFile(plan, 'gpx', '', reviewed)).toThrow('请绕行')
-  expect(generateAutoNavigationCuePoints(plan, reviewed)).toEqual([])
+  if (access === 'unverified') {
+    expect(buildRouteFitBytes(plan)).toBeInstanceOf(Uint8Array)
+    expect(buildRouteGpxXml(plan)).toContain('trkpt')
+    return
+  }
+  expect(() => exportRouteToFile(plan, 'fit', '')).toThrow('请绕行')
+  expect(() => exportRouteToFile(plan, 'gpx', '')).toThrow('请绕行')
+  expect(generateAutoNavigationCuePoints(plan)).toEqual([])
   expect(buildRouteGeoJson(plan).features[0]).toMatchObject({ geometry: { coordinates: leg.coordinates },
     properties: { draftOnly: true, risks: [risk], navigationWarning: expect.stringContaining('请绕行') } })
 })
@@ -122,7 +143,7 @@ it.each(['unverified', 'prohibited'] as const)('keeps an %s crossing draft-only,
 it('blocks a refused bicycle ferry for both navigation formats even after crossing review', () => {
   const leg = { ...SAMPLE_PLAN.legs[0], routingIssue: { code: 'blocked-ferry' as const } }
   for (const format of ['gpx', 'fit'] as const) {
-    expect(() => exportRouteToFile({ ...SAMPLE_PLAN, legs: [leg] }, format, '', { navigationReviewed: true })).toThrow('轮渡未允许')
+    expect(() => exportRouteToFile({ ...SAMPLE_PLAN, legs: [leg] }, format, '')).toThrow('轮渡未允许')
   }
 })
 
@@ -132,7 +153,7 @@ it('blocks a prohibited crossing when the engine only has a diagnostic issue and
   expect(() => exportRouteToFile({ ...SAMPLE_PLAN, legs: [leg] }, 'gpx', '')).toThrow('禁骑')
 })
 
-it.each(['local-brouter', 'online-brouter'] as const)('requires confirmation of %s crossings with missing tags and preserves the GeoJSON draft', (source) => {
+it.each(['local-brouter', 'online-brouter'] as const)('exports %s crossings with missing tags and keeps the audit metadata', (source) => {
   const leg = SAMPLE_PLAN.legs[0]
   const risk: RouteRiskSegment = { kind: 'bridge', label: '测试跨水桥梁', access: 'unverified', requiresExportReview: true,
     coordinates: leg.coordinates.slice(0, 2), distanceM: 855 }
@@ -140,16 +161,11 @@ it.each(['local-brouter', 'online-brouter'] as const)('requires confirmation of 
     { startIndex: 0, endIndex: 2, source }
   ] }] }
   expect(navigationExportIssue(plan.legs)).toBeUndefined()
-  expect(navigationExportReviewCrossings(plan.legs)).toEqual([{ legIndex: 0, risk }])
-  expect(() => buildRouteFitBytes(plan)).toThrow('待核桥隧需先人工核验')
-  expect(() => buildRouteGpxXml(plan)).toThrow('待核桥隧需先人工核验')
-  expect(buildRouteGeoJson(plan).features[0].properties).toMatchObject({ draftOnly: true, risks: [risk] })
-  expect(buildRouteFitBytes(plan, { navigationReviewed: true })).toBeInstanceOf(Uint8Array)
-  expect(buildRouteGpxXml(plan, { navigationReviewed: true })).toContain('trkpt')
-  expect(() => buildRouteFitBytes(plan)).toThrow('待核桥隧需先人工核验')
+  expect(buildRouteGeoJson(plan).features[0].properties).toMatchObject({ draftOnly: undefined, risks: [risk] })
+  expect(buildRouteFitBytes(plan)).toBeInstanceOf(Uint8Array)
+  expect(buildRouteGpxXml(plan)).toContain('trkpt')
   const prohibited: RoutePlan = { ...plan, legs: [{ ...plan.legs[0], risks: [{ ...risk, access: 'prohibited' }] }] }
-  expect(navigationExportReviewCrossings(prohibited.legs)).toEqual([])
-  expect(() => buildRouteGpxXml(prohibited, { navigationReviewed: true })).toThrow('禁骑')
+  expect(() => buildRouteGpxXml(prohibited)).toThrow('禁骑')
 })
 
 it('exports a mixed online and local BRouter leg without an extra confirmation', () => {

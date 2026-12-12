@@ -1,3 +1,4 @@
+import { routeLog } from '../renderer/src/store/routing-log'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -403,7 +404,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     expect(compute).toHaveBeenCalledTimes(1)
     expect(cancel).not.toHaveBeenCalled()
     expect(leg).toMatchObject({ id, parts: [{ source: 'local-brouter' }] })
-    expect(await renderSourceBadge(leg)).toContain('本地离线 BRouter')
+    expect(await renderSourceBadge(leg)).not.toContain('BRouter')
     expect(useAppStore.getState().routeProgress).toEqual({})
   })
 
@@ -414,13 +415,17 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     const [leg] = useAppStore.getState().legs
     const review: RouteReview = { reason: 'structure', label: '桥梁', options: [], amapUrl: '',
       amapCheck: { status: 'detour', detail: '绕行' } }
-    const online = await renderSourceBadge({ ...leg, review, diagnostics: { policy: 'online',
-      attempts: [{ target: 'public', result: 'http-error', httpStatus: 403 }], cached: true, downloaded: true, reused: true } })
-    for (const label of ['已缓存', 'HTTP 403', '已补图', '路线复用', '高德 · 建议绕行']) expect(online).toContain(label)
-    const local = await renderSourceBadge({ ...leg, diagnostics: { policy: 'privacy', attempts: [], bundled: true },
-      review: { ...review, amapCheck: { status: 'unavailable', detail: '本段仅使用本地算路，未请求高德' } } })
-    for (const label of ['内置路网', '隐私保护', '高德 · 未请求']) expect(local).toContain(label)
-    expect(local).not.toContain('403')
+    const diagnostics = { policy: 'online' as const, attempts: [{ target: 'public' as const, result: 'http-error' as const,
+      httpStatus: 403 }], cached: true, downloaded: true }
+    const online = JSON.stringify(routeLog('route-job:1', { ...leg, review, diagnostics }, 0))
+    for (const label of ['已缓存', 'HTTP 403', '已补图', '在线回退', '高德 · 建议绕行']) expect(online).toContain(label)
+    const reused = routeLog('route-job:3', { ...leg, review, diagnostics: { ...diagnostics, reused: true } }, 0)
+    expect(reused.source).toContain('路线复用')
+    expect(reused.details.join(' ')).not.toContain('HTTP 403')
+    const local = JSON.stringify(routeLog('route-job:2', { ...leg, diagnostics: { policy: 'privacy', attempts: [], bundled: true },
+      review: { ...review, amapCheck: { status: 'unavailable', detail: '本段仅使用本地算路，未请求高德' } } }, 0))
+    for (const label of ['内置', '隐私保护', '高德 · 未完成']) expect(local).toContain(label)
+    expect(local).not.toContain('HTTP 403')
     expect(local).not.toContain('服务未完成')
   })
 
@@ -434,7 +439,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     await store.addWaypoint(...start)
     await store.addWaypoint(...end)
     const [oldRoute] = useAppStore.getState().legs
-    expect(await renderSourceBadge(oldRoute)).toContain('在线 BRouter')
+    expect(await renderSourceBadge(oldRoute)).not.toContain('BRouter')
     compute.mockResolvedValueOnce({ coordinates: [], source: 'direct', distanceM: 0, ascentM: 0, descentM: 0,
       transientFailure: true, routingIssue: { code: 'outside-coverage' } })
     await store.retryLeg(oldRoute.id)
@@ -443,7 +448,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     await store.retryLeg(oldRoute.id)
     const [local] = useAppStore.getState().legs
     expect(local.parts?.map(({ source }) => source)).toEqual(['local-brouter'])
-    expect(await renderSourceBadge(local)).toContain('本地离线 BRouter')
+    expect(await renderSourceBadge(local)).not.toContain('BRouter')
   })
 
   it('identifies drag edits for public network debounce', async () => {
@@ -686,6 +691,98 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     expect(useAppStore.getState().legs).toEqual(original.legs)
   })
 
+  it('replaces repeated drag pins, returns to the original corridor, and clears one or all pins across history', async () => {
+    const store = useAppStore.getState()
+    const leg = () => useAppStore.getState().legs[0]
+    await store.addWaypoint(118.1, 24.2)
+    await store.addWaypoint(118.15, 24.2)
+    const pos = (i: number) => leg().coordinates[i].slice(0, 2) as [number, number]
+    const origin = pos(250), returning = pos(265)
+    const first: [number, number] = [origin[0], origin[1] + 0.01]
+    const second: [number, number] = [origin[0], origin[1] + 0.015]
+    await store.reshapeLeg(leg(), 0, false, first, origin)
+    await store.reshapeLeg(leg(), 0, true, second, first)
+    expect(leg().viaCoords).toEqual([second])
+    await store.reshapeLeg(leg(), 0, true, returning, second)
+    expect(leg().viaCoords).toBeUndefined()
+    store.undoPlanner()
+    expect(leg().viaCoords).toEqual([second])
+    store.redoPlanner()
+    expect(leg().viaCoords).toBeUndefined()
+    await store.reshapeLeg(leg(), 0, false, second, origin)
+    const before: [number, number] = [118.112, 24.207]
+    await store.reshapeLeg(leg(), 0, false, before, pos(245))
+    await store.setLegMode(0, 'cycle-low-climb')
+    expect(leg().viaCoords).toEqual([before, second])
+    await store.retryLeg(leg().id)
+    expect(lastComputeRouteWaypoints.slice(1, -1)).toEqual([before, second])
+    await store.clearLegBends(leg(), 0)
+    expect(leg().viaCoords).toEqual([second])
+    await store.clearLegBends(leg())
+    expect(lastComputeRouteWaypoints).toEqual([[118.1, 24.2], [118.15, 24.2]])
+    expect(leg().viaCoords).toBeUndefined()
+    expect(leg().mode).toBe('cycle-low-climb')
+    store.undoPlanner()
+    expect(leg().viaCoords).toEqual([second])
+  })
+
+  it('drops solver-rejected pins from subsequent refreshes and from leg cache identity', async () => {
+    const store = useAppStore.getState()
+    const leg = () => useAppStore.getState().legs[0]
+    await store.addWaypoint(118.1, 24.2)
+    await store.addWaypoint(118.15, 24.2)
+    const rejected: [number, number] = [118.12, 24.21]
+    vi.spyOn(api, 'computeRoute').mockResolvedValueOnce({ coordinates: leg().coordinates,
+      distanceM: 5200, ascentM: 5, descentM: 5, source: 'local-brouter', removedShapeIndices: [0] })
+    await store.reshapeLeg(leg(), 0, false, rejected)
+    expect(leg().viaCoords).toBeUndefined()
+    await store.retryLeg(leg().id)
+    expect(lastComputeRouteWaypoints).toHaveLength(2)
+    await store.reshapeLeg(leg(), 0, false, rejected)
+    expect(leg().viaCoords).toEqual([rejected])
+  })
+
+  it('does not resurrect a deliberately cleared bend after an offline miss, retry or undo', async () => {
+    const store = useAppStore.getState()
+    const leg = () => useAppStore.getState().legs[0]
+    await store.addWaypoint(118.1, 24.2)
+    await store.addWaypoint(118.15, 24.2)
+    const tip: [number, number] = [118.12, 24.21]
+    await store.reshapeLeg(leg(), 0, false, tip)
+    vi.spyOn(api, 'computeRoute').mockRejectedValueOnce(Error('offline'))
+    await store.clearLegBends(leg())
+    expect(leg().viaCoords).toBeUndefined()
+    expect(leg().isDirectFallback).toBe(true)
+    await store.retryLeg(leg().id)
+    expect(lastComputeRouteWaypoints).toEqual([[118.1, 24.2], [118.15, 24.2]])
+    expect(leg().viaCoords).toBeUndefined()
+    store.undoPlanner()
+    expect(leg().viaCoords).toEqual([tip])
+  })
+
+  it('carries administrative levels into GeoJSON, clears moved names and suppresses private names on export', async () => {
+    const store = useAppStore.getState()
+    const project = { filePath: 'names.gpkg', privacyZones: [] } as unknown as ProjectStatePayload
+    const previous = store.project
+    try {
+      store.setProject(project)
+      await store.addWaypoint(118.1, 24.2)
+      await store.addWaypoint(118.15, 24.2)
+      const place = { title: '行政街道', subtitle: '上级区域' }
+      useAppStore.setState(s => ({ waypoints: s.waypoints.map(w => ({ ...w, place })) }))
+      expect(buildRouteGeoJson(store.getRoutePlan()).features[0].properties).toMatchObject({ fromPlace: place, toPlace: place })
+      await store.moveWaypoint(1, 118.16, 24.2)
+      expect(store.getRoutePlan().waypoints[1].place).toBeUndefined()
+      store.setProject({ ...project, privacyZones: [{ shapeType: 'circle', radiusM: 100,
+        coordinates: [[118.1, 24.2]], enabled: true, zoneId: 'home', exitGates: [], createdAt: '', name: '' }] })
+      expect(store.getRoutePlan().waypoints[0].place).toBeUndefined()
+      store.undoPlanner()
+      expect(store.getRoutePlan().waypoints[0].place).toBeUndefined()
+    } finally {
+      useAppStore.setState({ project: previous })
+    }
+  })
+
   it('keeps selected physical modes on reversal and gives an explicitly drawn departure its own mode', async () => {
     const store = useAppStore.getState()
     await store.addWaypoint(117.12, 24.21)
@@ -753,7 +850,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     expect(computeRouteCalls).toBe(2)
   })
 
-  it('keeps a provider preview out of the route plan until the alternative is verified', async () => {
+  it('switches and restores an AMap trace without a confirmation card', async () => {
     const store = useAppStore.getState()
     await store.addWaypoint(118.10, 24.20)
     await store.addWaypoint(118.20, 24.20)
@@ -768,8 +865,11 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
         alternatives: [preview, { ...preview, id: 'amap-confirmed', reviewOnly: false }] } }
     useAppStore.setState({ legs: [draft] })
     store.selectRouteAlternative(draft.id, preview.id, { x: 125, y: 210 })
-    expect(useAppStore.getState().choicePrompt).toEqual({ hits: [{ legId: draft.id, choiceId: preview.id }], at: { x: 125, y: 210 } })
-    expect(useAppStore.getState().legs[0]).toBe(draft)
+    expect(useAppStore.getState().choicePrompt).toBeNull()
+    expect(useAppStore.getState().legs[0].selectedAlternativeId).toBe(preview.id)
+    expect(navigationExportIssue(store.getRoutePlan().legs)).toBeUndefined()
+    store.selectRouteAlternative(draft.id, preview.id)
+    expect(useAppStore.getState().legs[0].selectedAlternativeId).toBeUndefined()
     expect(store.getRoutePlan().totalDistanceM).toBe(0)
     store.selectRouteAlternative(draft.id, 'amap-confirmed')
     expect(useAppStore.getState().choicePrompt).toBeNull()

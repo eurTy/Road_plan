@@ -12,6 +12,7 @@ import { PlannerSidebar } from './components/PlannerSidebar'
 import { SearchBox } from './components/SearchBox'
 import { controlsMoved, movablePanel, resetMapTools } from './components/movable-panel'
 import { useAppStore } from './store/useAppStore'
+import { openPlannerProject, watchPlannerDraft } from './store/planner-draft'
 import { isValidXyzUrl } from '@shared/map-style'
 
 const FootprintSidebar = lazy(() =>
@@ -47,7 +48,6 @@ export const App: React.FC = () => {
   const project = useAppStore((s) => s.project)
   const hasFootprints = showOfficialFootprints && project?.segments.some((s) => s.status === 'accepted' && s.coordinates.length >= 2)
   const hasDrafts = showDraftLayer && project?.segments.some((s) => s.status === 'draft' && s.coordinates.length >= 2)
-  const setProject = useAppStore((s) => s.setProject)
   const setActiveModal = useAppStore((s) => s.setActiveModal)
   const setLocalRoutingStatus = useAppStore((s) => s.setLocalRoutingStatus)
   const undoPlanner = useAppStore((s) => s.undoPlanner)
@@ -80,22 +80,26 @@ export const App: React.FC = () => {
     }
   }, [showLayerMenu])
 
+  useEffect(watchPlannerDraft, [])
+
   // Open default footprints.gpkg on startup
   useEffect(() => {
     void window.roadplan
       .openDefaultProject()
-      .then((proj) => {
-        setProject(proj)
-      })
+      .then(proj => openPlannerProject(proj))
       .catch((err) => {
         pushToast(`加载默认主档失败: ${(err as Error).message}`, 'error')
       })
   }, [])
 
   useEffect(() => {
+    const stop = window.roadplan.onRoutingStartupChecked(() => {
+      void window.roadplan.getLocalRoutingStatus().then(setLocalRoutingStatus).catch(() => undefined)
+    })
     void window.roadplan.getLocalRoutingStatus().then((status) => {
       if (!useAppStore.getState().localRoutingStatus) setLocalRoutingStatus(status)
     }).catch(() => { /* The offline-routing panel reports status errors. */ })
+    return stop
   }, [setLocalRoutingStatus])
 
   // Keyboard shortcuts Ctrl+Z / Ctrl+Y
@@ -126,8 +130,8 @@ export const App: React.FC = () => {
         <header className="workbench-head">
           <button type="button" className="brand" onClick={() => setCollapsed(true)}
             title="收起侧栏" aria-label="收起侧栏" aria-expanded="true" aria-controls="workbench">
-            <span className="brand-icon"><Compass size={17} /><PanelLeftClose size={15} /></span>
-            <span>Meridian · 子午线</span>
+            <span className="brand-icon"><Compass size={21} /><PanelLeftClose size={17} /></span>
+            <span className="brand-lockup"><strong>Meridian</strong><span>子午线</span></span>
           </button>
           <nav className="ui-segmented mode-switch" aria-label="工作区">
             <button onClick={() => setMode('planner')} aria-pressed={mode === 'planner'}>路书规划</button>
@@ -154,7 +158,7 @@ export const App: React.FC = () => {
             onClick={async () => {
               const res = await window.roadplan.openProjectDialog()
               if (res) {
-                setProject(res)
+                await openPlannerProject(res)
                 pushToast(`已打开主档 ${res.filePath}`, 'success')
               }
             }}
@@ -168,7 +172,7 @@ export const App: React.FC = () => {
             onClick={async () => {
               const res = await window.roadplan.createProjectDialog()
               if (res) {
-                setProject(res)
+                await openPlannerProject(res, true)
                 pushToast(`已新建主档 ${res.filePath}`, 'success')
               }
             }}

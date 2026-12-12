@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { BRouterService } from '../main/routing/brouter-service'
 import { divergentRuns, graphGuide } from '../main/routing/corridor-reconstruction'
 import { canReconstructCorridor } from '../shared/route-choices'
-import { computeGeodesicLengthMeters, navigationExportReviewCrossings } from '../shared/geo'
+import { computeGeodesicLengthMeters } from '../shared/geo'
 import type { Coord, CorridorRequest, RouteGeometry, RouteRiskSegment } from '../shared/types'
 
 const start: [number, number] = [10, 48], end: [number, number] = [10.04, 48]
@@ -71,7 +71,7 @@ describe('manual corridor proof', () => {
     expect(solve.mock.calls[1][4]).toMatchObject({ strictBikeAccess: true, phase: 'first', nogos: [], onlineAllowed: false })
     if ('error' in result) throw new Error(result.error)
     expect(result.alternative).toMatchObject({ source: 'brouter', reconstructedFrom: 'provider', path: { coordinates: solved } })
-    expect(navigationExportReviewCrossings([result.alternative.path])).toHaveLength(1)
+    expect(result.alternative.path.risks?.filter(r => r.access === 'unverified' && r.requiresExportReview)).toHaveLength(1)
     expect(input.choice.reviewOnly).toBe(true)
   })
 

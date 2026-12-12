@@ -132,6 +132,7 @@ async function main() {
   let overLimitDetour = false
   let fixtureAmapRequests = 0
   let graphRequests = 0
+  let bendGeometry
   const runtimeErrors = []
   try {
     const entry = path.join(rootDir, 'out/main/index.js')
@@ -192,6 +193,13 @@ async function main() {
           }
           return [pt[0], pt[1], ele]
         })
+        if (bendGeometry && pairs.length === 3) {
+          const [start, tip, end] = pairs
+          const join = [tip[0], start[1]]
+          const back = bendGeometry === 'hairpin' ? [tip[0] + 0.00009, start[1]] : join
+          const line = [start, join, tip, back, end]
+          coords.splice(0, coords.length, ...line.map(([x, y], i) => [x, y, bendGeometry === 'hairpin' ? 10 + i * 6 : 10]))
+        }
         const messages = [
           [
             'Longitude',
@@ -262,6 +270,11 @@ async function main() {
       }
     })
 
+    await app.evaluate(({ BrowserWindow, app }) => {
+      const enableFrames = win => win.webContents.setBackgroundThrottling(false)
+      BrowserWindow.getAllWindows().forEach(enableFrames)
+      app.on('browser-window-created', (_event, win) => enableFrames(win))
+    })
     const assertIsolated = async () => {
       const state = await app.evaluate(({ app, BrowserWindow }) => ({
         profile: app.getPath('userData'),
@@ -368,7 +381,7 @@ async function main() {
       }
     })
 
-    await win.waitForSelector(stressBaseline ? 'text=RoadPlan Studio' : 'text=Meridian · 子午线', { timeout: 15000 })
+    await win.waitForSelector(stressBaseline ? 'text=RoadPlan Studio' : '.brand-lockup strong', { timeout: 15000 })
     await win.waitForSelector('.maplibregl-canvas', { timeout: 15000 })
     // Let MapLibre initialize and complete first idle/style.load cycle
     await win.waitForTimeout(800)
@@ -395,6 +408,98 @@ async function main() {
         await win.locator('[data-waypoint-index="' + index + '"]').waitFor()
       }
     }
+    if (process.argv.includes('--bend-geometry')) {
+      const pins = [[9, 49.6], [9.005, 49.601], [9.01, 49.6]]
+      const solve = (shapes) => win.evaluate(({ pins, shapes }) => window.roadplan.computeRoute(pins, 'cycle-shortest',
+        { requestKey: 'desktop-geometry', dragEdit: true, shapeIndices: shapes }), { pins, shapes })
+      bendGeometry = 'spur'
+      const start = graphRequests
+      const fixed = await solve([0])
+      assert.deepEqual(fixed.removedShapeIndices, [0])
+      assert(fixed.coordinates.every(p => Math.abs(p[1] - pins[0][1]) < 1e-6))
+      assert.equal(fixed.source, 'online-brouter')
+      assert(graphRequests - start <= 6)
+      const deliberate = await solve([])
+      assert.equal(deliberate.coordinates.length, 5)
+      assert.equal(deliberate.removedShapeIndices, undefined)
+      bendGeometry = 'hairpin'
+      const retained = await solve([0])
+      assert.equal(retained.removedShapeIndices, undefined)
+      assert.equal(retained.coordinates.length, 5)
+      assert(retained.ascentM > 0)
+      assert.deepEqual(runtimeErrors, [])
+      console.log('E2E PASS: spur removed, intentional stop and climbing hairpin retained', retained.ascentM + 'm')
+      return
+    }
+    if (process.argv.includes('--places-only')) {
+      await app.evaluate(({ net }) => {
+        globalThis.placeCalls = 0
+        const fetch = net.fetch.bind(net)
+        net.fetch = async (url, options) => {
+          const u = new URL(String(url))
+          if (u.hostname !== 'photon.komoot.io' || u.pathname !== '/reverse') return fetch(url, options)
+          globalThis.placeCalls++
+          const lon = Number(u.searchParams.get('lon'))
+          const properties = { state: '山东省', city: '临沂市', district: lon < 118.40 ? '兰山区' : '河东区',
+            suburb: lon < 118.35 ? '兰山街道' : lon < 118.40 ? '柳青街道' : '九曲街道' }
+          return Response.json({ features: [{ properties }] })
+        }
+      })
+      assert.equal(await win.locator('.brand-lockup strong').innerText(), 'Meridian')
+      assert.equal(await win.locator('.brand-lockup span').innerText(), '子午线')
+      await clickReviewStops([[118.334, 35.064], [118.371, 35.119], [118.413, 35.084]])
+      const names = win.locator('.stop-title')
+      await names.nth(2).waitFor()
+      await win.getByTestId('leg-routing-details-1').waitFor()
+      const expected = ['兰山街道', '柳青街道', '九曲街道']
+      assert.deepEqual(await names.allTextContents(), expected)
+      assert.deepEqual(await win.locator('.stop-region').allTextContents(), ['山东 · 临沂 兰山区', '山东 · 临沂 兰山区', '山东 · 临沂 河东区'])
+      const firstStop = win.locator('[data-stop-coordinates]').first()
+      const coords = (await firstStop.getAttribute('data-stop-coordinates')).split(',').map(n => Number(n).toFixed(6)).join(', ')
+      assert((await firstStop.getAttribute('title')).includes(coords + ' · 右键复制坐标'))
+      await win.evaluate(() => Object.defineProperty(navigator.clipboard, 'writeText', {
+        configurable: true, value: async text => { window.copiedStop = text }
+      }))
+      await firstStop.click({ button: 'right' })
+      assert.equal(await win.evaluate(() => window.copiedStop), coords)
+      const distance = await win.getByTestId('plan-distance').innerText()
+      assert.notEqual(distance, '—')
+      for (const theme of ['light', 'dark']) {
+        if (theme === 'dark') await win.getByTestId('theme-toggle').click()
+        await win.mouse.move(box.x + 40, box.y + 70)
+        await win.waitForTimeout(250)
+        const fill = theme === 'dark' ? 'rgb(7, 131, 94)' : 'rgb(5, 150, 105)'
+        for (const selector of ['.strategy [aria-pressed=true]', '.export-fit']) {
+          assert.equal(await win.locator(selector).evaluate(el => getComputedStyle(el).backgroundColor), fill)
+        }
+        assert.equal(await win.locator('.mode-switch [aria-pressed=true]').evaluate(el => getComputedStyle(el).fontWeight), '550')
+        if (theme === 'dark') assert.equal(await win.locator('.brand-lockup span').evaluate(el => getComputedStyle(el).opacity), '1')
+        assert.deepEqual(await win.evaluate(() => [...document.querySelectorAll('.brand-lockup, .mode-switch button, .stop-title, .stop-region')]
+          .filter(el => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1).map(el => el.textContent)), [])
+        const bounds = await win.locator('aside').boundingBox()
+        const png = await app.evaluate(async ({ BrowserWindow }, box) => {
+          const contents = BrowserWindow.getAllWindows()[0].webContents
+          const image = await contents.capturePage(box, { stayHidden: true, stayAwake: true })
+          return image.toPNG().toString('base64')
+        }, { x: 0, y: 0, width: Math.round(bounds.width + 24), height: Math.round(bounds.height + 24) })
+        fs.writeFileSync(path.join(rootDir, 'dist', 'meridian-stops-' + theme + '.png'), Buffer.from(png, 'base64'))
+      }
+      assert.equal(await app.evaluate(() => globalThis.placeCalls), 3)
+      await app.evaluate(({ ipcMain }) => {
+        for (const channel of ['place:reverse', 'route:compute']) {
+          ipcMain.removeHandler(channel)
+          ipcMain.handle(channel, () => { globalThis.placeCalls++; return null })
+        }
+      })
+      await win.reload()
+      await names.nth(2).waitFor()
+      assert.deepEqual(await names.allTextContents(), expected)
+      assert.equal(await win.getByTestId('plan-distance').innerText(), distance)
+      assert.equal(await app.evaluate(() => globalThis.placeCalls), 3)
+      assert.deepEqual(runtimeErrors, [])
+      console.log('E2E PASS: branded header, names, two themes and draft reopened without lookup or routing', distance)
+      return
+    }
     const openDetails = async (details) => {
       if (!await details.evaluate((el) => el.open)) await details.locator('summary').click()
     }
@@ -417,6 +522,21 @@ async function main() {
       await win.getByRole('button', { name: '算路与缓存', exact: true }).click()
       await win.getByText('本地 BRouter 算路与缓存', { exact: true }).waitFor({ timeout: 5000 })
       await moveHandle(win, win.locator('#studio-dialog-title'), 42, 0)
+      const preference = win.getByLabel('算路优先级')
+      assert.equal(await preference.inputValue(), 'online')
+      await preference.selectOption('local')
+      assert.equal(await preference.inputValue(), 'local')
+      await preference.selectOption('online')
+      const logs = win.getByTestId('routing-logs')
+      const entries = logs.getByTestId('routing-log-entry')
+      await entries.first().waitFor()
+      assert((await entries.count()) <= 30)
+      await entries.first().locator('summary').click()
+      assert.match(await entries.first().innerText(), /首线|BRF 上传|服务暂不可用/)
+      assert.equal(await win.getByText('算路记录', { exact: true }).count(), 0)
+      assert.equal(await win.getByText('通行待核', { exact: true }).count(), 0)
+      await logs.getByRole('button', { name: '清空日志' }).click()
+      assert.equal(await entries.count(), 0)
       const localStatus = await win.evaluate(() => window.roadplan.getLocalRoutingStatus())
       const statusText = {
         ready: localStatus.running ? '本地引擎正在运行' : '本地引擎就绪', missing: '尚无本地瓦片',
@@ -606,8 +726,8 @@ async function main() {
     console.log('E2E: moving and restoring map tools without clicks passed')
     const traceWaypoints = async (stage) => {
       if (process.env.ROADPLAN_TRACE_FIXTURE_WAYPOINTS !== '1') return
-      const points = await win.evaluate(() => [...document.querySelectorAll('[title="点击定位到该途经点"] .tabular-nums')].map((el) => {
-        const [lat, lon] = el.textContent.trim().split(',').map(Number)
+      const points = await win.evaluate(() => [...document.querySelectorAll('[data-stop-coordinates]')].map((el) => {
+        const [lat, lon] = el.dataset.stopCoordinates.split(',').map(Number)
         const pixel = window.__roadplanMap.project([lon, lat])
         return { lon, lat, x: Math.round(pixel.x * 10) / 10, y: Math.round(pixel.y * 10) / 10 }
       }))
@@ -952,7 +1072,7 @@ async function main() {
     await win.waitForSelector('text=途经点 (6)', { timeout: 5000 })
     await traceWaypoints('insert-six')
 
-    const explicitStops = () => win.locator('[title="点击定位到该途经点"] .tabular-nums').allTextContents()
+    const explicitStops = () => win.locator('[data-stop-coordinates]').evaluateAll(stops => stops.map(el => el.dataset.stopCoordinates))
     const unchangedStops = await explicitStops()
     for (const finish of ['cancel', 'release']) {
       const hit = await findRouteMidpointScreen()
@@ -1394,7 +1514,7 @@ async function main() {
     reviewBridge = false
     await strategy('cycle-main').click()
     await reviewCard.waitFor({ state: 'detached', timeout: 8000 })
-    for (const [policy, text] of [['yes', '轮渡 · 可携车'], ['unknown', '轮渡 · 携车待核']]) {
+    for (const [policy, text] of [['yes', '轮渡 · 可携车'], ['unknown', '轮渡 · 携车条件未知']]) {
       mainFerry = policy
       await editLeg(0)
       await win.getByTestId('retry-leg-0').click()
@@ -1403,7 +1523,8 @@ async function main() {
       if (policy === 'unknown') {
         await win.getByText('草案里程', { exact: true }).waitFor()
         await win.getByRole('button', { name: 'GPX', exact: true }).click()
-        await win.getByText('轮渡携车条件待核，请选择可携车路线或用 GeoJSON 保存草稿').waitFor()
+        await win.getByText(/已导出 GPX/).first().waitFor()
+        assert.match(fs.readFileSync(selectedFile, 'utf8'), /<trkpt /)
       }
     }
     mainFerry = 'no'

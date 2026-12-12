@@ -483,7 +483,7 @@ async function recordDisplayedAlternatives(win, name, legs, main) {
         rows.map((row) => ({ status: row.dataset.amapStatus, text: row.innerText.trim() })))
       const mapped = card.getByTestId('amap-map-status')
       ui.push({ statuses, mapped: await mapped.count() ? await mapped.innerText() : undefined,
-        details: await card.innerText(), retryEnabled: await card.getByTestId('retry-amap-review').isEnabled() })
+        details: await card.innerText(), choices: await card.getByTestId('sidebar-amap-choice').count() })
       if (!opened) await card.locator('summary').click()
     }
     save(name + '-review-ui.json', ui)
@@ -515,7 +515,7 @@ async function recordDisplayedAlternatives(win, name, legs, main) {
     }
     if (!record.badgeVisible) continue
     assert.equal(await badge.getAttribute('data-choice-source'), 'amap')
-    assert.equal(await badge.getAttribute('data-review-only'), choice.reviewOnly ? 'true' : null)
+    assert.equal(await badge.getAttribute('data-review-only'), null)
     const planDistance = win.getByTestId('plan-distance')
     const before = await planDistance.innerText()
     const selected = () => win.evaluate(() => window.__roadplanMap.getSource('planner-route').getData())
@@ -524,13 +524,9 @@ async function recordDisplayedAlternatives(win, name, legs, main) {
     const info = win.getByTestId('route-choice-info')
     await info.getByText('高德骑行', { exact: true }).waitFor()
     await info.getByText((choice.path.distanceM / 1000).toFixed(2) + ' km', { exact: true }).waitFor()
-    assert.equal(await badge.getAttribute('aria-pressed'), choice.reviewOnly ? 'false' : 'true')
+    assert.equal(await badge.getAttribute('aria-pressed'), 'true')
     Object.assign(record, { detailsOpened: true, originalDistance: before })
-    if (choice.reviewOnly) {
-      assert.equal(await planDistance.innerText(), before)
-      assert.deepEqual(await selected(), original)
-      record.mainGeometryUnchanged = true
-    } else {
+    {
       const points = choice.path.coordinates.map(xy)
       const parts = choice.path.parts?.length ? choice.path.parts : [{ startIndex: 0, endIndex: points.length - 1 }]
       await win.waitForFunction(async ({ legIndex, points, parts }) => {
@@ -540,13 +536,13 @@ async function recordDisplayedAlternatives(win, name, legs, main) {
           g.coordinates.length === endIndex - startIndex + 1 && g.coordinates.every(([x, y], i) =>
             Math.abs(x - points[startIndex + i][0]) < 1e-7 && Math.abs(y - points[startIndex + i][1]) < 1e-7)))
       }, { legIndex: choice.legIndex, points, parts }, { timeout: 6000 })
-      if (legs.every((leg) => leg.navigable)) {
+      if (legs.every((leg) => leg.navigable) && (!choice.reviewOnly || legs.length === 1)) {
         const expectedM = legs.reduce((sum, leg, i) => sum + (i === choice.legIndex ? choice.path.distanceM : leg.distanceM), 0)
         assert.equal(await planDistance.innerText(), (expectedM / 1000).toFixed(2) + ' km')
       }
       record.selectedDistance = await planDistance.innerText()
       record.selectedGeometryMatches = true
-      await win.getByTitle('撤销 (Ctrl+Z)').click()
+      await badge.click()
       await win.waitForFunction(async (original) =>
         JSON.stringify(await window.__roadplanMap.getSource('planner-route').getData()) === JSON.stringify(original),
         original, { timeout: 6000 })
@@ -558,11 +554,10 @@ async function recordDisplayedAlternatives(win, name, legs, main) {
   if (verifyAmapMap) {
     assert(summary.bySource.amap > 0 || summary.selectedAmap.some((line) => line.selected),
       'The map must render a full AMap alternative or an AMap road confirmed and chosen as the main route')
-    if (verifyAmapMap === 'review-only') assert(summary.amapChecks.some((c) => c.reviewOnly && c.detailsOpened),
-      'Expected to open a visible AMap review-only badge while retaining the selected road')
+    if (verifyAmapMap === 'review-only') assert(summary.amapChecks.some((c) => c.reviewOnly && c.selectedGeometryMatches && c.originalRestored),
+      'Expected the raw AMap trace to switch and restore on the second click')
     if (verifyAmapMap === 'interact') assert(summary.selectedAmap.some((line) => line.selected) ||
-      summary.amapChecks.some((choice) => choice.reviewOnly ? choice.detailsOpened && choice.mainGeometryUnchanged
-        : choice.selectedGeometryMatches && choice.originalRestored),
+      summary.amapChecks.some((choice) => choice.selectedGeometryMatches && choice.originalRestored),
       'A displayed AMap option must be exercised on the real map')
   }
 }
@@ -724,7 +719,7 @@ async function testRandomRoutes(app, win, test) {
         if (test.expectedSource) assert.equal(leg.source, test.expectedSource, 'Unexpected routing provider')
         if (expectedFallback) {
           assert(leg.result.parts.every((part) => part.source === 'amap-cycling' && part.profile === 'amap-bicycling'))
-          assert(await win.getByTestId('leg-amap-fallback-' + index).isVisible())
+          assert.equal(await win.getByTestId('leg-amap-fallback-' + index).count(), 0)
           const lines = drawn.features.filter((f) => f.properties.legIndex === index && f.geometry.type === 'LineString')
           assert.equal(Math.round(lines.reduce((sum, f) => sum + length(f, { units: 'meters' }), 0)), leg.distanceM)
         }

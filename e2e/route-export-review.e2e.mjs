@@ -127,11 +127,15 @@ try {
     const unsafe = plan(`${source}-${access}`, source, access)
     await decision(1)
     const initial = (await state()).events.length
-    for (const format of ['gpx', 'fit']) await assert.rejects(exportRoute(unsafe, format), /禁骑或通行待核实/)
-    assert.equal((await state()).events.length, initial, 'hard hold precedes confirmation and save dialogs')
+    const allowed = !baseline && access === 'unverified'
+    for (const format of ['gpx', 'fit']) {
+      if (allowed) assert(fs.statSync((await exportRoute(unsafe, format)).savedPath).size > 0)
+      else await assert.rejects(exportRoute(unsafe, format), /禁骑/)
+    }
+    assert.deepEqual((await state()).events.slice(initial).map(e => e.type), allowed ? ['save','save'] : [])
     const saved = await exportRoute(unsafe, 'geojson')
     const draft = JSON.parse(fs.readFileSync(saved.savedPath, 'utf8')).features[0]
-    assert.equal(draft.properties.draftOnly, baseline ? undefined : true)
+    assert.equal(draft.properties.draftOnly, baseline || allowed ? undefined : true)
     assert.equal(draft.properties.risks[0].access, access)
     assert.deepEqual(draft.geometry.coordinates, coordinates)
   }
@@ -143,50 +147,41 @@ try {
   const fit = await exportRoute(plan('amap-route', 'amap-cycling'), 'fit')
   assert.equal(fs.readFileSync(fit.savedPath).toString('ascii', 8, 12), '.FIT')
   assert.deepEqual((await state()).events.slice(initial).map(({ type }) => type), ['save', 'save'])
-  let reviewedNavigationExports = 0
+  let directNavigationExports = 0
   if (delta) {
     const pending = plan('pending-review', 'local-brouter')
     pending.legs[0].reviewPending = { projectRevision: 1, legId: pending.legs[0].id,
       requestKey: 'pending', legRevision: 7, inputHash: 'fixture' }
     const beforeHold = (await state()).events.length
-    for (const format of ['fit', 'gpx']) await assert.rejects(exportRoute(pending, format), /桥隧复核进行中/)
-    assert.equal((await state()).events.length, beforeHold, 'pending review must precede all native dialogs')
-    for (const source of ['local-brouter', 'online-brouter']) {
+    for (const format of ['fit', 'gpx']) {
+      assert(fs.statSync((await exportRoute(pending, format)).savedPath).size > 0)
+      await assert.rejects(exportRoute({ ...pending, legs: [{ ...pending.legs[0], isPending: true }] }, format), /未完成/)
+    }
+    assert.deepEqual((await state()).events.slice(beforeHold).map(e => e.type), ['save','save'])
+    for (const source of ['local-brouter', 'online-brouter', 'amap-cycling']) {
       const crossing = plan(`${source}-crossings`, source, 'unverified')
       crossing.legs[0].risks = [
         { ...crossing.legs[0].risks[0], label: '缺标河口桥', requiresExportReview: true },
         { ...crossing.legs[0].risks[0], kind: 'tunnel', label: '缺标河口隧道', requiresExportReview: true }
       ]
       const beforeReview = (await state()).events.length
-      assert.equal(await exportRoute(crossing, 'fit'), null)
-      const review = (await state()).events.slice(beforeReview)
-      assert.equal(review.length, 1, 'cancel leaves the file chooser unopened')
-      assert.equal(review[0].prompt, '核验路线桥隧通行')
-      assert.match(review[0].detail, /缺标河口桥/)
-      assert.match(review[0].detail, /缺标河口隧道/)
-      assert.equal(review[0].defaultId, 0)
-      assert.equal(review[0].cancelId, 0)
-      await decision(1)
+      crossing.legs[0].auditIncomplete = source === 'amap-cycling'
       for (const format of ['gpx', 'fit']) {
         const saved = await exportRoute(crossing, format)
         assert(fs.statSync(saved.savedPath).size > 0)
-        reviewedNavigationExports++
+        directNavigationExports++
       }
       const draft = await exportRoute(crossing, 'geojson')
-      assert.equal(JSON.parse(fs.readFileSync(draft.savedPath, 'utf8')).features[0].properties.draftOnly, true)
+      assert.equal(JSON.parse(fs.readFileSync(draft.savedPath, 'utf8')).features[0].properties.draftOnly, undefined)
       const prohibited = plan(`${source}-flagged-prohibited`, source, 'prohibited')
       prohibited.legs[0].risks[0].requiresExportReview = true
       await assert.rejects(exportRoute(prohibited, 'gpx'), /禁骑/)
-      await decision(0)
-      assert.equal(await exportRoute(crossing, 'fit'), null)
-      assert.deepEqual((await state()).events.slice(beforeReview).map(({ type }) => type), [
-        'review', 'review', 'save', 'review', 'save', 'save', 'review'
-      ])
+      assert.deepEqual((await state()).events.slice(beforeReview).map(e => e.type), ['save','save','save'])
     }
   }
   assert.equal((await state()).blockedFetches, 0)
-  const report = { baseline, workspace, hardBlockedNavigationExports: 8, savedBridgeDrafts: 4,
-    testedSources: ['local-brouter', 'online-brouter', 'amap-cycling'], reviewedNavigationExports, pendingReviewHolds: delta ? 2 : 0,
+  const report = { baseline, workspace, hardBlockedNavigationExports: baseline ? 8 : 4, savedBridgeDrafts: 4,
+    testedSources: ['local-brouter', 'online-brouter', 'amap-cycling'], directNavigationExports, pendingReviewExports: delta ? 2 : 0,
     navigationExportsWithoutReviewableRisks: 2,
     outboundRoutingRequests: 0, localStatusPanelVerified: true, cacheLimitAndBackupVerified: Boolean(localStatus.cache),
     cacheDeletionVerified: workspace && Boolean(localStatus.cache), bundledTiles: localStatus.segments.bundled.length }

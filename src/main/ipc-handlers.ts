@@ -10,7 +10,7 @@
 import crypto from 'crypto'
 import path from 'path'
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
-import { computeGeodesicLengthMeters, navigationExportIssue, navigationExportReviewCrossings } from '../shared/geo'
+import { computeGeodesicLengthMeters, navigationExportIssue } from '../shared/geo'
 import { IPC } from '../shared/ipc'
 import type {
   BRouterStatus,
@@ -32,6 +32,7 @@ import { ingestTracksIntoStore, parseTrackFileEntries } from './io/track-importe
 import type { BRouterService } from './routing/brouter-service'
 import { generateDraftCandidates } from './routing/draft-generator'
 import { searchPlaces } from './routing/geocoder-service'
+import { ReverseGeocoder } from './routing/reverse-geocoder'
 import { fetchParallelRoadCandidates } from './routing/overpass-service'
 
 let stravaHeatmapWin: BrowserWindow | null = null
@@ -63,6 +64,7 @@ export function closeCompanionWindows(): void {
 export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterService, hiddenFixture = false): void {
   const getDefaultGpkgPath = () => path.join(app.getPath('userData'), 'workspace', 'footprints.gpkg')
   const cancelRouting = () => {
+    geocoder.reset()
     routing.cancelPreview()
     routing.cancelRoute()
   }
@@ -75,8 +77,18 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
     }
   }
 
-  ipcMain.handle(IPC.PROJECT_OPEN_DEFAULT, async () => {
+  const geocoder = new ReverseGeocoder(path.join(app.getPath('userData'), 'waypoint-places-v1.json'), routingPrivacyZones)
+  let startupScheduled = false
+  ipcMain.handle(IPC.PROJECT_OPEN_DEFAULT, async (event) => {
     await store.openOrCreate(getDefaultGpkgPath())
+    if (!startupScheduled) {
+      startupScheduled = true
+      setImmediate(() => {
+        void routing.probeOnStartup(routingPrivacyZones()).then(() => {
+          if (!event.sender.isDestroyed()) event.sender.send(IPC.ROUTING_STARTUP_CHECKED)
+        }).catch(() => undefined)
+      })
+    }
     return store.getStatePayload()
   })
 
@@ -261,34 +273,10 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
     return exportSanitizedFootprints(store, res.filePaths[0])
   })
 
-  ipcMain.handle(IPC.EXPORT_ROUTE, async (event, plan: RoutePlan, format: 'gpx' | 'fit' | 'geojson') => {
+  ipcMain.handle(IPC.EXPORT_ROUTE, async (_event, plan: RoutePlan, format: 'gpx' | 'fit' | 'geojson') => {
     // The same gate is enforced for direct IPC calls before any confirmation or file dialog.
     const issue = format === 'geojson' ? undefined : navigationExportIssue(plan.legs)
     if (issue) throw new Error(issue)
-    let navigationReviewed = false
-    const crossings = format === 'geojson' ? [] : navigationExportReviewCrossings(plan.legs)
-    if (crossings.length > 0) {
-      const crossingList = crossings.map(({ legIndex, risk }) => {
-        const start = risk.coordinates[0]
-        const location = start ? `，入口 ${start[1].toFixed(5)}, ${start[0].toFixed(5)}` : ''
-        return `第 ${legIndex + 1} 段 · ${risk.label}（约 ${Math.round(risk.distanceM)} 米${location}）`
-      }).join('\n')
-      const prompt = {
-        type: 'warning' as const,
-        title: '核验路线桥隧通行',
-        message: '导出导航前，请逐项确认待核桥隧允许骑行。',
-        detail: [crossingList, '请核对实际路线经过的跨水桥梁、隧道和禁非路段。确认可骑行后再继续本次导出。'].filter(Boolean).join('\n\n'),
-        buttons: ['返回路线复核', '已核验，继续导出'],
-        defaultId: 0,
-        cancelId: 0,
-        noLink: true
-      }
-      const parent = BrowserWindow.fromWebContents(event.sender)
-      const { response } = await (parent ? dialog.showMessageBox(parent, prompt) : dialog.showMessageBox(prompt))
-      if (response !== 1) return null
-      // IPC owns this plan snapshot. Review only applies to this export attempt.
-      navigationReviewed = true
-    }
     const extMap = { gpx: 'gpx', fit: 'fit', geojson: 'geojson' }
     const res = await dialog.showSaveDialog({
       title: `导出路书 (${format.toUpperCase()})`,
@@ -296,7 +284,7 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
       filters: [{ name: format.toUpperCase(), extensions: [extMap[format]] }]
     })
     if (res.canceled || !res.filePath) return null
-    exportRouteToFile(plan, format, res.filePath, { navigationReviewed })
+    exportRouteToFile(plan, format, res.filePath)
     return { savedPath: res.filePath }
   })
 
@@ -364,6 +352,10 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
     return fetchParallelRoadCandidates(bbox)
   })
 
+  ipcMain.handle(IPC.PLACE_REVERSE, async (_ev, point: [number, number], projectPath: string, amapKey?: string) => {
+    if (!projectPath || projectPath !== store.getFilePath()) return null
+    return geocoder.resolve(point, amapKey || process.env.AMAP_WEB_SERVICE_KEY)
+  })
   ipcMain.handle(IPC.PLACE_SEARCH, async (_ev, query: string, options) => {
     return searchPlaces(query, options)
   })

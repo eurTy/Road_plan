@@ -25,7 +25,6 @@ export function routeChoiceAt(map: RoadMap, point: Point): RouteHit[] | undefine
   const radius = 7
   const box: [PointLike, PointLike] = [[point.x - radius, point.y - radius], [point.x + radius, point.y + radius]]
   const features = map.queryRenderedFeatures(box, { layers: [reviewLayer, selectedLayer] })
-  if (!features.some((feature) => feature.layer.id === reviewLayer)) return
   const hits = new Map<string, { hit: RouteHit; distance: number }>()
   for (const { layer, geometry, properties } of features) {
     const lines = geometry.type === 'MultiLineString' ? geometry.coordinates : geometry.type === 'LineString' ? [geometry.coordinates] : []
@@ -41,5 +40,5 @@ export function routeChoiceAt(map: RoadMap, point: Point): RouteHit[] | undefine
   }
   const sorted = [...hits.values()].sort((a, b) => a.distance - b.distance)
   const near = sorted.filter((item) => item.distance <= sorted[0].distance + 1.5).map(({ hit }) => hit)
-  if (near.some((hit) => !hit.active)) return near
+  if (near.some((hit) => !hit.active || hit.choiceId)) return near
 }

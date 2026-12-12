@@ -211,19 +211,8 @@ try {
     for (const format of ['gpx', 'fit']) {
       const cancel = await attempt(format, 0)
       const confirm = await attempt(format, 1)
-      const needsReview = cancel.dialogs.some(({ type }) => type === 'review')
-      if (needsReview) {
-        assert.equal(cancel.state, 'dialog')
-        assert.deepEqual(cancel.dialogs.map(({ type }) => type), ['review'])
-        assert.equal(cancel.dialogs[0].defaultId, 0)
-        assert.equal(cancel.dialogs[0].title, '核验路线桥隧通行')
-        const listedRisks = (route.risks ?? []).filter(({ requiresExportReview, access }) =>
-          requiresExportReview && access === 'unverified')
-        assert(listedRisks.length > 0)
-        for (const { label } of listedRisks) assert(cancel.dialogs[0].detail.includes(label))
-        assert.equal(confirm.state, 'saved')
-        assert.deepEqual(confirm.dialogs.map(({ type }) => type), ['review', 'save'])
-      } else if (confirm.state === 'saved') {
+      assert(![...cancel.dialogs, ...confirm.dialogs].some(({ type }) => type === 'review'))
+      if (confirm.state === 'saved') {
         assert.equal(cancel.state, 'saved')
         assert.deepEqual(confirm.dialogs.map(({ type }) => type), ['save'])
       } else {
@@ -232,7 +221,7 @@ try {
         assert.deepEqual(confirm.dialogs, [])
       }
       if (route.risks?.some(({ access }) => access === 'prohibited')) assert.equal(confirm.state, 'blocked')
-      results[format] = { navigation: needsReview ? 'confirmed' : confirm.state === 'saved' ? 'direct' : 'draft-only', cancel, confirm }
+      results[format] = { navigation: confirm.state === 'saved' ? 'direct' : 'draft-only', cancel, confirm }
     }
     assert.equal(results.gpx.navigation, results.fit.navigation)
     results.geojson = await attempt('geojson', 0)
@@ -308,7 +297,7 @@ try {
     report.routes = measured.map(({ metrics }) => metrics)
     report.eastSea = focus.metrics
     if (delta) {
-      assert(measured.some(({ metrics }) => metrics.navigation === 'confirmed'), 'No historical route offered a crossing review')
+      assert(measured.some(({ metrics }) => metrics.navigation === 'direct' && metrics.risks.some(r => r.access === 'unverified')), 'No untagged crossing tested')
       assert(measured.some(({ metrics }) => metrics.navigation === 'direct'), 'No historical route offered direct navigation export')
     } else if (final) {
       const flagged = measured.find(({ metrics }) => metrics.source === 'local-brouter' &&
@@ -316,11 +305,11 @@ try {
       assert(flagged, 'No real routed unmarked crossing was found in the historical fixtures')
       await app.evaluate(() => { globalThis.stage3.save = true })
       const attempts = await exportAttempt(flagged.metrics, flagged.route, ['gpx', 'fit', 'geojson'])
-      assert.equal(attempts.gpx.state, 'blocked')
-      assert.equal(attempts.fit.state, 'blocked')
+      assert.equal(attempts.gpx.state, 'saved')
+      assert.equal(attempts.fit.state, 'saved')
       assert.equal(attempts.geojson.state, 'saved', JSON.stringify(attempts.geojson))
       const draft = JSON.parse(fs.readFileSync(attempts.geojson.file, 'utf8'))
-      assert(draft.features.some(({ properties }) => properties?.draftOnly))
+      assert(!draft.features.some(({ properties }) => properties?.draftOnly))
       report.realDraftGate = { label: flagged.metrics.label, variant: flagged.metrics.variant,
         gpx: attempts.gpx.state, fit: attempts.fit.state, geojson: attempts.geojson.state }
     }

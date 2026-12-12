@@ -4,9 +4,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { _electron as electron } from 'playwright-core'
-import { length } from '@turf/turf'
+import { length, lineString, pointToLineDistance } from '@turf/turf'
 
 const live = process.argv.includes('--live')
+const quality = process.argv.includes('--quality')
 const probe = process.argv.includes('--probe')
 const root = fs.realpathSync(os.tmpdir())
 const profile = fs.mkdtempSync(path.join(root, 'roadplan-e2e-ud-batch-a-'))
@@ -20,6 +21,7 @@ const emit = (data) => {
   fs.appendFileSync(log, line + '\n')
 }
 const cases = {
+  fengkai: [[111.50366,23.42376],[113.27213,23.10872]],
   donghai: [[118.6406664, 24.8798037], [118.6211907, 24.8918872]],
   zhonggushan: [[118.0893788, 24.4557219], [118.0900073, 24.4425323]],
   nanchang: [[115.8401, 28.6805], [115.8983, 28.685]]
@@ -117,7 +119,7 @@ async function nanchang() {
   emit({ nanchang: summary, hint })
   assert(solved && summary.some((s) => !s.provisional && s.west < 115.855 && s.east > 115.88), 'No solved cross-river preview')
   assert.deepEqual(await data('planner-route'), before)
-  if (summary.some((s) => s.review)) assert(hint.join('').includes('待核'))
+  if (summary.some((s) => s.review)) assert(hint.join('').includes('桥隧预览'))
   await win.keyboard.press('Escape')
   await win.mouse.up()
   await frame()
@@ -179,48 +181,28 @@ async function tunnel(name) {
   const card = win.getByTestId('route-review').first()
   await card.locator('summary').click()
   const sidebar = card.getByTestId('sidebar-amap-choice').first()
+  await sidebar.waitFor()
+  await frame()
   const before = await data('planner-route')
   const choice = (await data('planner-route-review')).find((f) => f.properties.choiceId.startsWith('provider-road'))
   emit({ name, choices: await card.getByTestId('sidebar-amap-choice').allTextContents(),
     amap: await app.evaluate(() => globalThis.batchATraffic.amap) })
   assert(choice, name + ' requires an AMap alternative')
-  const pending = !!choice.properties.reviewOnly
-  assert.equal(pending, name === 'donghai')
-  const prompt = win.getByTestId('route-choice-prompt')
-  const verify = async (dismiss) => {
-    if (pending) {
-      await prompt.getByText('重新核对').waitFor()
-      assert((await prompt.innerText()).includes('待核'))
-      assert((await prompt.getByRole('link').getAttribute('href')).startsWith('https://'))
-      assert.deepEqual(await data('planner-route'), before)
-      if (dismiss === 'blank') {
-        const empty = await win.evaluate(() => {
-          const map = window.__roadplanMap, canvas = map.getCanvas(), rect = canvas.getBoundingClientRect()
-          for (let x = 60; x < rect.width - 40; x += 100) for (let y = 100; y < rect.height - 50; y += 90) {
-            if (document.elementFromPoint(rect.x + x, rect.y + y) === canvas &&
-                !map.queryRenderedFeatures([[x - 15, y - 15], [x + 15, y + 15]],
-                  { layers: ['planner-route-line', 'planner-route-review-line'] }).length) return [rect.x + x, rect.y + y]
-          }
-        })
-        assert(empty)
-        await win.mouse.click(...empty)
-      } else if (dismiss === 'zoom') {
-        await win.evaluate(() => { const map = window.__roadplanMap; map.jumpTo({ zoom: map.getZoom() + 0.25 }) })
-      } else await win.keyboard.press('Escape')
-      await prompt.waitFor({ state: 'hidden' })
-      await frame()
-      assert.equal(await win.locator('[data-waypoint-index]').count(), 2)
-      assert.deepEqual(await data('planner-route'), before)
-    } else {
-      await win.waitForFunction(() => document.querySelector('[data-testid="sidebar-amap-choice"][aria-pressed="true"]'))
-      const changed = await data('planner-route')
-      assert.notDeepEqual(changed.map((f) => f.geometry), before.map((f) => f.geometry))
-      assert(changed.every((f) => f.properties.choiceId === choice.properties.choiceId))
-      await card.getByText('恢复原路线').click()
-      await frame()
-      assert.deepEqual(await data('planner-route'), before)
-    }
+  const verify = async () => {
+    await win.waitForFunction(() => document.querySelector('[data-testid="sidebar-amap-choice"][aria-pressed="true"]'))
+    await frame()
+    assert.equal(await win.getByTestId('route-choice-prompt').count(), 0)
+    const changed = await data('planner-route')
+    assert.notDeepEqual(changed.map(f => f.geometry), before.map(f => f.geometry))
+    assert(changed.every(f => f.properties.choiceId === choice.properties.choiceId))
+    assert.equal(await win.locator('[data-waypoint-index]').count(), 2)
+    await card.getByText('恢复原路线', { exact: true }).click()
+    await frame()
+    assert.deepEqual(await data('planner-route'), before)
   }
+  assert.equal(await sidebar.getAttribute('data-review-only'), null)
+  assert(!/通行待核|重新核对|算路记录/.test(await card.innerText()))
+  await card.getByText('按此走向试算 3D 路网').first().waitFor()
   await sidebar.click()
   await verify()
   const badge = win.locator('[data-testid="route-choice-badge"][data-choice-source="amap"]').first()
@@ -239,7 +221,7 @@ async function tunnel(name) {
     }), errors })
   }
   await badge.click()
-  await verify('blank')
+  await verify()
   // Force the independent stroke path even where the badge cannot be used.
   const hide = await win.addStyleTag({ content: '[data-testid="route-choice-badge"] { visibility:hidden!important }' })
   let lineHit
@@ -250,10 +232,9 @@ async function tunnel(name) {
   }
   assert(lineHit, 'No isolated AMap stroke')
   await win.mouse.click(lineHit.x, lineHit.y)
-  if (!pending) assert.equal(await prompt.count(), 0, 'An available AMap route switches on the first click')
-  await verify('zoom')
+  await verify()
   await hide.evaluate((el) => el.remove())
-  emit({ name, id: choice.properties.choiceId, meters: choice.properties.distanceM, pending, sidebar: true, badge: true, stroke: true, dismiss: pending ? ['Esc', 'blank', 'zoom'] : undefined })
+  emit({ name, id: choice.properties.choiceId, meters: choice.properties.distanceM, sidebar: true, badge: true, stroke: true, restored: true })
 }
 
 try {
@@ -261,6 +242,11 @@ try {
   fs.mkdirSync(brfs, { recursive: true })
   for (const name of ['cycling-main-road', 'cycling-frontage-first']) {
     for (const suffix of ['flat', 'climber']) fs.writeFileSync(path.join(brfs, name + '-' + suffix + '.brf'), 'legacy')
+  }
+  if (quality) {
+    const cache = path.join(profile, 'brouter', 'segments4')
+    fs.mkdirSync(cache, { recursive: true })
+    fs.copyFileSync('dist/brouter-stage3-data/E110_N20.rd5', path.join(cache, 'E110_N20.rd5'))
   }
   const env = { ...process.env, ROADPLAN_ALLOW_MULTI_INSTANCE: '1', ROADPLAN_HIDDEN_FIXTURE: '1' }
   delete env.ROADPLAN_BROUTER_URL
@@ -281,6 +267,7 @@ try {
   win.on('pageerror', (e) => errors.push(e.name))
   const actual = await app.evaluate(({ app, net, BrowserWindow, session }, { live, probe }) => {
     assertHidden()
+    BrowserWindow.getAllWindows()[0].webContents.setBackgroundThrottling(false)
     function assertHidden() {
       if (BrowserWindow.getAllWindows().some((w) => w.isVisible())) throw Error('Expected hidden fixture')
     }
@@ -328,6 +315,29 @@ try {
     assert(result.distanceM > 0 && result.profiles.every((p) => profiles.includes(p + '.brf')))
   }
   if (process.argv.includes('--long')) await longStop()
+  if (quality) {
+    const corridor = cases.fengkai
+    for (const [name, points, mode, tunnel] of [
+      ['donghai', cases.donghai, 'cycle-main', [118.631207804,24.886191267]],
+      ['zhonggushan', cases.zhonggushan, 'cycle-main', [118.089565320,24.449155488]],
+      ['fengkai', corridor, 'cycle-main'], ['fengkai', corridor, 'cycle-low-climb']
+    ]) {
+      const result = await win.evaluate(({ points, mode }) =>
+        window.roadplan.computeRoute(points, mode, { onlineFallback: 'never' }), { points, mode })
+      const { coordinates, distanceM, ascentM, source } = result
+      const maxHeight = Math.max(...coordinates.map(p => p[2]))
+      const gap = tunnel && pointToLineDistance(tunnel, lineString(coordinates), { units: 'meters' })
+      emit({ name, mode, source, distanceM, ascentM, maxHeight, tunnelClearanceM: gap && Math.round(gap) })
+      assert.equal(source, 'local-brouter')
+      assert(distanceM > 0 && distanceM <= 250000 && coordinates.every(p => Number.isFinite(p[2])))
+      assert(tunnel ? gap > 25 : maxHeight < 328)
+    }
+  }
+  if (live) {
+    await win.getByRole('button', {name:'算路与缓存', exact:true}).click()
+    await win.getByLabel('算路优先级').selectOption('local')
+    await win.keyboard.press('Escape')
+  }
   await app.evaluate(() => globalThis.batchAOffline(false))
   if (live) {
     await tunnel('donghai')

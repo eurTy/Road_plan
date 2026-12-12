@@ -165,7 +165,13 @@ export interface ImportReport {
   errors?: string[]
 }
 
+export interface WaypointPlace {
+  title: string
+  subtitle: string
+}
+
 export interface RouteWaypoint {
+  place?: WaypointPlace
   id: string
   lon: number
   lat: number
@@ -239,12 +245,14 @@ export interface RouteTimings {
 }
 
 export interface RouteComputeOptions {
+  shapeIndices?: number[]
   reviewContext?: RouteReviewContext
   requestKey?: string
   strategyChange?: true
   nogos?: NogoPoint[]
   amapReviewKey?: string
   onlineFallback?: 'never'
+  preferLocal?: true
   dragEdit?: true
 }
 
@@ -314,7 +322,7 @@ export interface CorridorRequest {
   prohibitions: RouteRiskSegment[]
 }
 
-export type CorridorResult = { alternative: RouteAlternative } | { error: string }
+export type CorridorResult = { alternative: RouteAlternative; diagnostics?: RouteDiagnostics } | { error: string }
 
 export interface RouteReview extends RouteReviewSection {
   providerWarning?: string
@@ -366,6 +374,7 @@ export interface RoutePreview {
 }
 
 export interface RouteResult {
+  removedShapeIndices?: number[]
   diagnostics?: RouteDiagnostics
   reviewPending?: ReviewIdentity
   coordinates: Coord[]
@@ -501,6 +510,16 @@ export interface BRouterOnlineCheck {
   retryAt?: number
 }
 
+export interface StartupRoutingCheck {
+  target: BRouterTarget
+  checkedAt: number
+  elapsedMs: number
+  outcome: BRouterOnlineCheck['outcome'] | 'privacy' | 'offline'
+  httpStatus?: number
+  uploadMs?: number
+  routeMs?: number
+}
+
 export type RoutingCacheLimitMiB = 512 | 1024 | 2048
 
 export interface BRouterCacheStatus {
@@ -521,6 +540,7 @@ export interface BRouterStatus {
   routingBackend?: 'go' | 'electron'
   workerStats?: RoutingWorkerStats
   online?: {
+    startupChecks?: StartupRoutingCheck[]
     publicUrl: string
     publicCheck?: BRouterOnlineCheck
     backupUrl?: string

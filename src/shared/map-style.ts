@@ -478,7 +478,7 @@ function buildWorkbenchOverlayLayers(): maplibregl.LayerSpecification[] {
       filter: ['has', 'waterStatus'],
       layout: {
         'symbol-placement': 'line-center', 'text-offset': [0, -0.9], 'text-size': 11, 'text-font': ['Noto Sans Regular'],
-        'text-field': ['match', ['get', 'waterStatus'], 'manual', '手绘水上', 'unknown', '轮渡 · 携车待核', '轮渡']
+        'text-field': ['match', ['get', 'waterStatus'], 'manual', '手绘水上', '轮渡']
       },
       paint: { 'text-color': '#164e63', 'text-halo-color': '#fff', 'text-halo-width': 1.5 }
     },

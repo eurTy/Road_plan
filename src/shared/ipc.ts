@@ -28,6 +28,7 @@ import type {
   RoutingMode,
   SearchPlaceOptions,
   SearchPlaceResult,
+  WaypointPlace,
   SegmentKind
 } from './types'
 
@@ -65,9 +66,11 @@ export const IPC = {
   ROUTE_CANCEL_PREVIEW: 'route:cancel-preview',
   ROUTE_ROAD_CANDIDATES: 'route:road-candidates',
   PLACE_SEARCH: 'place:search',
+  PLACE_REVERSE: 'place:reverse',
   STRAVA_OPEN_HEATMAP: 'strava:open-heatmap',
 
   LOCAL_ROUTING_STATUS: 'routing:local-status',
+  ROUTING_STARTUP_CHECKED: 'routing:startup-checked',
   ROUTING_ONLINE_TEST: 'routing:online-test',
   ROUTING_ONLINE_BACKUP_SET: 'routing:online-backup-set',
   ROUTING_TILE_CACHE_LIMIT_SET: 'routing:tile-cache-limit-set',
@@ -127,11 +130,13 @@ export interface RoadPlanAPI {
   ) => Promise<RoutePreview>
   cancelPreviewRoute: () => Promise<void>
   fetchRoadCandidates: (bbox: [number, number, number, number]) => Promise<RoadCandidate[]>
+  reversePlace: (point: [number, number], projectPath: string, amapKey?: string) => Promise<WaypointPlace | null>
   searchPlace: (query: string, options?: SearchPlaceOptions) => Promise<SearchPlaceResult[]>
   openStravaHeatmapWindow: (view: { lon: number; lat: number; zoom: number }) => Promise<void>
 
   getLocalRoutingStatus: () => Promise<LocalRoutingStatus>
   testOnlineRouting: (target: BRouterTarget) => Promise<BRouterProbe>
+  onRoutingStartupChecked: (listener: () => void) => () => void
   setOnlineRoutingBackup: (url: string) => Promise<LocalRoutingStatus>
   setTileCacheLimit: (limitMiB: RoutingCacheLimitMiB) => Promise<LocalRoutingStatus>
   deleteCachedTile: (name: string) => Promise<LocalRoutingStatus>

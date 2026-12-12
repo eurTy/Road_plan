@@ -25,10 +25,8 @@ import {
   Undo2,
   X
 } from 'lucide-react'
-import type { Map as RoadMap } from 'maplibre-gl'
-import { isPointInChinaLabelZone, resolveLocalizedFeatureName } from '@shared/map-style'
 import { wgs84ToGcj02Coord } from '@shared/coords'
-import { crossingRequiresExportReview, navigationExportIssue, navigationExportReviewCrossings, resolveRiskDistanceSpan, routeAccessHold, ROUTE_LEG_LIMIT_M, ROUTE_LEG_LIMIT_MESSAGE } from '@shared/geo'
+import { canResolvePlace, hasProhibitedCrossing, navigationExportIssue, resolveRiskDistanceSpan, ROUTE_LEG_LIMIT_M, ROUTE_LEG_LIMIT_MESSAGE } from '@shared/geo'
 import { footprintDraftRuns, measureCompletedRoutes, measuredRiskSpan } from '@shared/route-measurements'
 import { ferryStatus } from '@shared/route-ferry'
 import { canPrepareRoutingCoverage, isCyclingMode, lacksRoutingCoverage } from '@shared/route-choices'
@@ -91,39 +89,42 @@ function legStatus(leg: RouteLeg, measured: ReturnType<typeof measureCompletedRo
   return measured.complete ? distance : '已算 ' + distance + ' · ' + failureLabel(leg)
 }
 
-function StopTitle({ stop }: { stop: RouteWaypoint }) {
-  const { label, lon, lat } = stop
-  const [street, setStreet] = useState('')
-  const crs = useAppStore(s => s.getActiveBasemap().crs)
-  useEffect(() => {
-    setStreet('')
-    if (label) return
-    const map = (window as Window & { __roadplanMap?: RoadMap }).__roadplanMap
-    if (!map || map.getZoom() < 14) return
-    const resolve = () => {
-      if (map.getZoom() < 14) return
-      const [x, y] = crs === 'GCJ02' ? wgs84ToGcj02Coord([lon, lat]) : [lon, lat]
-      const p = map.project([x, y])
-      const canvas = map.getCanvas()
-      if (p.x < 0 || p.y < 0 || p.x > canvas.clientWidth || p.y > canvas.clientHeight) return
-      const names = new Set<string>()
-      for (const f of map.queryRenderedFeatures(p)) {
-        if (f.sourceLayer !== 'transportation' && f.sourceLayer !== 'transportation_name') continue
-        const name = resolveLocalizedFeatureName(f.properties, isPointInChinaLabelZone(lon, lat))
-        if (name) names.add(name)
-      }
-      if (names.size === 1) setStreet([...names][0])
-    }
-    if (map.loaded()) resolve()
-    else {
-      map.once('idle', resolve)
-      return () => { map.off('idle', resolve) }
-    }
-  }, [label, lon, lat, crs])
+function stopCoordinates({ lat, lon }: RouteWaypoint) {
+  return lat.toFixed(6) + ', ' + lon.toFixed(6)
+}
 
-  const name = label || street
-  return <span title={[name, lat + ', ' + lon].filter(Boolean).join(' · ')} className="block truncate">
-    {name || <span className="text-xs font-semibold tabular-nums">{lat.toFixed(5)}, {lon.toFixed(5)}</span>}
+function StopTitle({ stop }: { stop: RouteWaypoint }) {
+  const { id, lon, lat, place } = stop
+  const project = useAppStore(s => s.project)
+  const key = useAppStore(s => s.amapKey)
+  const allowed = canResolvePlace([lon, lat], project?.privacyZones ?? null)
+  const [pending, setPending] = useState(!place)
+  useEffect(() => {
+    if (!allowed || !project || place) return
+    let active = true
+    setPending(true)
+    void window.roadplan.reversePlace([lon, lat], project.filePath, key.trim() || undefined).then(result => {
+      if (!active || !result) return
+      useAppStore.setState(s => {
+        if (s.project !== project || s.amapKey !== key) return s
+        const index = s.waypoints.findIndex(w => w.id === id && w.lon === lon && w.lat === lat)
+        if (index < 0) return s
+        const waypoints = s.waypoints.slice()
+        waypoints[index] = { ...waypoints[index], place: result }
+        return { waypoints }
+      })
+    }).catch(() => undefined).finally(() => { if (active) setPending(false) })
+    return () => { active = false }
+  }, [id, lon, lat, place, project, key, allowed])
+  const selected = allowed ? place : undefined
+  const full = [selected?.title, selected?.subtitle, allowed && stop.label, stopCoordinates(stop), '右键复制坐标'].filter(Boolean).join(' · ')
+  return <span title={full} className="block min-w-0" data-stop-coordinates={lat + ', ' + lon}>
+    {selected ? <>
+      <span className="stop-title">{selected.title}</span>
+      {selected.subtitle && <span className="stop-region">{selected.subtitle}</span>}
+    </> : allowed && pending ? <span role="status" aria-label="正在解析地名" className="flex h-9 flex-col justify-center gap-2">
+      <span className="h-2.5 w-16 rounded bg-hover" /><span className="h-2 w-24 rounded bg-hover" />
+    </span> : <span className="block truncate text-xs font-semibold tabular-nums">{lat.toFixed(5)}, {lon.toFixed(5)}</span>}
   </span>
 }
 
@@ -158,19 +159,11 @@ function LegRetry({ legId, index }: { legId: string; index: number }) {
   const stage = useAppStore((s) => s.routeProgress[legId])
   const retry = useAppStore((s) => s.retryLeg)
   const cancel = useAppStore((s) => s.cancelLegDownload)
-  const [seconds, setSeconds] = useState(0)
-  useEffect(() => {
-    if (!busy) return
-    const start = Date.now()
-    setSeconds(0)
-    const timer = window.setInterval(() => setSeconds(Math.floor((Date.now() - start) / 1000)), 1000)
-    return () => window.clearInterval(timer)
-  }, [busy, legId, stage])
   const downloading = busy && stage === 'preparing-coverage'
-  const text = downloading ? '下载路网' : stage === 'routing-online' ? '在线 BRouter 算路' : stage === 'routing' ? '本地 BRouter 算路' : '算路中'
+  const text = downloading ? '下载路网' : '算路中'
   return <>{busy && <span role="status" data-testid={`leg-progress-${index}`}
     data-stage={stage} className="text-[11px] text-muted tabular-nums">
-    {text}{seconds >= 3 ? <span aria-hidden="true"> {seconds} 秒</span> : '…'}
+    {text}…
   </span>}{downloading ? <button type="button" data-testid={`cancel-leg-download-${index}`} title="取消瓦片下载"
     aria-label={`取消第 ${index + 1} 段瓦片下载`} onClick={() => cancel(legId)}
     className="ui-icon-btn size-6 shrink-0">
@@ -195,18 +188,6 @@ function LegTileProgress({ legId, index }: { legId: string; index: number }) {
 }
 
 export { LegRouteSource } from './RoutingDetails'
-
-export function LegNavigationHold({ leg, index }: { leg: RouteLeg; index: number }) {
-  const hold = routeAccessHold(leg)
-  if (!hold && !leg.risks?.some(crossingRequiresExportReview)) return null
-  return <p data-testid={`leg-bridge-tunnel-hold-${index}`} role="status"
-    className="flex items-start gap-1.5 py-1 text-[11px] leading-relaxed text-muted">
-    <span aria-hidden="true" className={'ui-dot mt-1.5 ' + (hold === 'prohibited' ? 'is-danger' : 'is-warning')} />
-    {hold === 'prohibited' ? '桥隧禁骑，请绕行。仅可保存草稿。' : hold === 'unverified'
-      ? '桥隧通行待核实，仅可保存草稿。'
-      : '导出导航时需逐项核验桥隧。'}
-  </p>
-}
 
 const RISK_LABELS = { contraflow: '逆行', tunnel: '隧道', bridge: '桥梁', steep: '陡坡' } as const
 type SidebarRisk = keyof typeof RISK_LABELS
@@ -346,13 +327,11 @@ export const PlannerSidebar: React.FC = () => {
     const status = ferryStatus(leg)
     return status === 'manual' || status === 'unknown'
   })
-  const hasAccessHold = legs.some((leg) => routeAccessHold(leg))
-  const hasCrossingReview = navigationExportReviewCrossings(legs).length > 0
-  const exportRiskNote = hasAccessHold || hasCrossingReview ? 'navigation-export-hold-note' : undefined
   const partialElevation = incomplete || measurements.partialElevation
   const displayedRisks = React.useMemo(() => legs.map((leg, i) => {
-    if (measurements.legs[i].complete) return leg.risks ?? []
-    return (leg.risks ?? []).filter((risk) => risk.access || (measurements.legs[i].hasPath &&
+    const visible = (leg.risks ?? []).filter(r => r.kind === 'steep' || r.kind === 'contraflow' || r.access === 'prohibited')
+    if (measurements.legs[i].complete) return visible
+    return visible.filter((risk) => risk.access || (measurements.legs[i].hasPath &&
       measuredRiskSpan({ ...resolveRiskDistanceSpan(legs, i, risk), legIndex: i }, measurements)))
   }), [legs, measurements])
 
@@ -387,7 +366,9 @@ export const PlannerSidebar: React.FC = () => {
         for (const { startIndex, endIndex, kind, roadRole, note } of footprintDraftRuns(leg)) {
           latest = await window.roadplan.addManualSegment({
             coordinates: leg.coordinates.slice(startIndex, endIndex + 1), kind, roadRole,
-            notes: [`从路书「${plan.name}」转入草线`, note].filter(Boolean).join(' · ')
+            notes: [`从路书「${plan.name}」转入草线`,
+              [plan.waypoints[leg.fromIndex]?.place, plan.waypoints[leg.toIndex]?.place]
+                .map(p => p ? [p.subtitle, p.title].filter(Boolean).join(' ') : '').filter(Boolean).join(' → '), note].filter(Boolean).join(' · ')
           })
         }
       }
@@ -451,7 +432,6 @@ export const PlannerSidebar: React.FC = () => {
     let unconnectedCount = 0
     let directFallbackCount = 0
     let pendingCount = 0
-    let incompleteAuditCount = 0
     let contraflowCount = 0
     let tunnelCount = 0
     let bridgeCount = 0
@@ -463,7 +443,6 @@ export const PlannerSidebar: React.FC = () => {
         else directFallbackCount++
       }
       if (l.isPending) pendingCount++
-      if (l.auditIncomplete && !l.isDirectFallback) incompleteAuditCount++
       for (const r of displayedRisks[i]) {
         if (r.kind === 'contraflow') contraflowCount++
         else if (r.kind === 'tunnel') tunnelCount++
@@ -471,7 +450,7 @@ export const PlannerSidebar: React.FC = () => {
         else if (r.kind === 'steep') steepCount++
       }
     }
-    return { missingCoverageCount, unconnectedCount, directFallbackCount, pendingCount, incompleteAuditCount,
+    return { missingCoverageCount, unconnectedCount, directFallbackCount, pendingCount,
       contraflowCount, tunnelCount, bridgeCount, steepCount }
   }, [legs, displayedRisks])
 
@@ -503,11 +482,9 @@ export const PlannerSidebar: React.FC = () => {
     { count: qualitySummary.unconnectedCount, label: '未接通', danger: true },
     { count: qualitySummary.directFallbackCount, label: '直连', danger: true },
     { count: qualitySummary.missingCoverageCount, label: '缺少路网' },
-    { count: qualitySummary.incompleteAuditCount, label: '资料不全', title: '道路标签或高程资料不全' }
   ].filter((item) => item.count > 0)
   const riskKinds = (Object.keys(RISK_LABELS) as SidebarRisk[]).filter((kind) => qualitySummary[`${kind}Count`] > 0)
   const freehandLabel = isDrawingFreehand ? '正在手绘折线（双击结束）' : '地图手绘无路网折线 (Survey)'
-  const exportHint = hasAccessHold ? '桥隧通行受限，请先处理或导出 GeoJSON 草稿。' : '导出时需核验待确认的桥隧。'
 
   return (
     <div className="flex h-full min-h-0 flex-col text-xs text-ink">
@@ -646,7 +623,9 @@ export const PlannerSidebar: React.FC = () => {
                 const legIndex = idx - 1
                 const leg = legs[legIndex]
                 const status = leg && legStatus(leg, measurements.legs[legIndex])
-                return <div key={wp.id} className="stop">
+                return <div key={wp.id} className="stop" onMouseEnter={() => {
+                  if (leg?.viaCoords?.length) useAppStore.setState({ activeBendLegId: leg.id })
+                }}>
                   <div
                     draggable
                     onDragStart={() => setDragIndex(idx)}
@@ -672,11 +651,16 @@ export const PlannerSidebar: React.FC = () => {
                       {idx === 0 ? '起' : idx === waypoints.length - 1 ? '终' : idx}
                     </span>
                     <button type="button" onClick={() => flyToWaypoint(wp)} title="点击定位到该途经点"
+                      onContextMenu={event => {
+                        event.preventDefault()
+                        void navigator.clipboard.writeText(stopCoordinates(wp))
+                          .then(() => pushToast('已复制坐标', 'success')).catch(() => pushToast('复制坐标失败', 'warning'))
+                      }}
                       className="min-w-0 flex-1 rounded text-left text-[13px] font-semibold hover:text-accent">
                       <StopTitle stop={wp} />
                     </button>
                     {leg && status && <span className="stop-distance flex shrink-0 items-center gap-1 text-xs tabular-nums text-muted"
-                      title={leg.warning || (leg.auditIncomplete ? '道路标签或高程资料不全' : undefined)}>
+                      title={leg.isDirectFallback ? leg.warning : undefined}>
                       {leg.isDirectFallback && !leg.isPending && <span aria-hidden="true" className="ui-dot is-danger" />}
                       {status}
                     </span>}
@@ -708,8 +692,12 @@ export const PlannerSidebar: React.FC = () => {
                         title="在此两节点之间插入途经点" aria-label="插入" aria-pressed={pendingInsertLegIndex === legIndex}
                         className="ui-tool h-6"><Plus size={13} />插入途经点</button>
                     )}
-                    <div className="leg-tools flex-wrap items-center justify-between gap-1">
+                    <div className="leg-tools flex-wrap items-center justify-between gap-1" data-testid={leg.reviewPending ? `review-pending-${legIndex}` : undefined}>
                       <LegStrategy leg={leg} index={legIndex} />
+                      {!!leg.viaCoords?.length && isCyclingMode(leg.mode) && <button type="button"
+                        data-testid={`clear-bends-${legIndex}`} className="text-[11px] text-muted hover:text-ink"
+                        disabled={leg.isPending || useAppStore.getState().isLegRouting(leg.id)}
+                        onClick={() => void useAppStore.getState().clearLegBends(leg)}>清除本段拖线改道</button>}
                       <LegRetry legId={leg.id} index={legIndex} />
                     </div>
                     <LegTileProgress legId={leg.id} index={legIndex} />
@@ -733,7 +721,6 @@ export const PlannerSidebar: React.FC = () => {
                         <RouteReviewCard legId={leg.id} review={leg.review} />
                       )}
                       <LegFerry leg={leg} index={legIndex} />
-                      <LegNavigationHold leg={leg} index={legIndex} />
                       {roadLabels[legIndex] && <p className="py-1 text-[11px] text-muted">{roadLabels[legIndex]}</p>}
                       <LegRisks key={leg.id} index={legIndex} risks={displayedRisks[legIndex]} />
                     </LegRouteSource>
@@ -756,8 +743,8 @@ export const PlannerSidebar: React.FC = () => {
                     {RISK_LABELS[kind]} {qualitySummary[`${kind}Count`]}
                   </button>
                 })}
-                {notices.map(({ label, count, danger, title }) => (
-                  <span key={label} title={title} className="inline-flex h-5 items-center gap-1 rounded-full px-1.5">
+                {notices.map(({ label, count, danger }) => (
+                  <span key={label} className="inline-flex h-5 items-center gap-1 rounded-full px-1.5">
                     <span aria-hidden="true" className={'ui-dot ' + (danger ? 'is-danger' : label === '待算' ? '' : 'is-warning')} />
                     {label} {count} 段
                   </span>
@@ -991,15 +978,12 @@ export const PlannerSidebar: React.FC = () => {
       </div>
 
       {/* Export Footer */}
-      {exportRiskNote && <span id={exportRiskNote} data-testid="navigation-export-access-hold" className="sr-only">{exportHint}</span>}
       <div className="grid shrink-0 grid-cols-[1fr_.8fr_1.1fr] gap-2 border-t border-line px-3.5 py-3">
         {(['fit', 'gpx', 'geojson'] as const).map((format) => (
           <button key={format} type="button" onClick={() => void handleExport(format)}
-            disabled={format !== 'geojson' && hasAccessHold}
-            aria-describedby={format !== 'geojson' ? exportRiskNote : undefined}
-            title={format !== 'geojson' && exportRiskNote ? exportHint : undefined}
+            disabled={format !== 'geojson' && legs.some(hasProhibitedCrossing)}
             className={'ui-key flex h-[34px] items-center justify-center gap-1.5 whitespace-nowrap rounded-md font-medium disabled:opacity-50 ' +
-              (format === 'fit' ? 'ui-primary' : 'bg-panel text-ink enabled:hover:bg-hover')}>
+              (format === 'fit' ? 'ui-primary export-fit' : 'bg-panel text-ink enabled:hover:bg-hover')}>
             <Download aria-hidden="true" className="size-3.5" />
             {format === 'fit' ? 'FIT 路书' : format === 'gpx' ? 'GPX' : 'GeoJSON'}
           </button>

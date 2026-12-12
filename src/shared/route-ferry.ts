@@ -2,7 +2,7 @@ import type { RouteLeg, RoutePart, RoutingMode } from './types'
 
 export type FerryStatus = 'manual' | NonNullable<RoutePart['ferry']>['bicycle']
 export const FERRY_LABELS: Record<FerryStatus, string> = {
-  manual: '手绘水上 · 渡线待核', unknown: '轮渡 · 携车待核', allowed: '轮渡 · 可携车', dismount: '轮渡 · 推车登船'
+  manual: '手绘水上', unknown: '轮渡 · 携车条件未知', allowed: '轮渡 · 可携车', dismount: '轮渡 · 推车登船'
 }
 type Path = Pick<RouteLeg, 'parts' | 'coordinates' | 'warning'> & { mode?: RoutingMode }
 

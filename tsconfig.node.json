@@ -23,6 +23,7 @@
     "src/preload/**/*",
     "src/shared/**/*",
     "src/renderer/src/store/useAppStore.ts",
+    "src/renderer/src/store/routing-log.ts",
     "src/renderer/src/components/route-hit.ts",
     "src/tests/**/*"
   ]

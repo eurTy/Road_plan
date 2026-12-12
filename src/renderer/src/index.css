@@ -166,17 +166,21 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
     white-space: nowrap;
   }
   .workbench-head {
-    min-height: 60px;
-    padding: 0 14px;
+    min-height: 70px;
+    padding: 0 15px;
     justify-content: space-between;
     border-bottom: 1px solid var(--color-line);
   }
-  .brand { gap: 7px; font-size: 15px; font-weight: 650; letter-spacing: -.025em; }
+  .brand { gap: 9px; }
+  .brand-lockup { display: grid; gap: 2px; text-align: left; }
+  .brand-lockup strong { color: var(--color-ink); font-size: 19px; font-weight: 650; letter-spacing: -.03em; line-height: 23px; }
+  .brand-lockup > span { color: var(--color-muted); font-size: 12px; font-weight: 400; letter-spacing: .2em; line-height: 16px; opacity: .88; }
+  html[data-theme="dark"] .brand-lockup > span { opacity: 1; color: color-mix(in srgb, var(--color-muted) 80%, var(--color-ink)); }
   .brand-icon {
     display: grid;
     place-items: center;
-    width: 24px;
-    height: 24px;
+    width: 30px;
+    height: 30px;
     border-radius: 50%;
     color: white;
     background: linear-gradient(155deg,#44cda3,#059669 76%);
@@ -184,7 +188,26 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
   }
   .brand:is(:hover, :focus-visible) .brand-icon svg:first-child,
   .brand:not(:hover, :focus-visible) .brand-icon svg:last-child { display: none; }
-  .mode-switch button { padding-inline: 7px; }
+  .mode-switch.ui-segmented {
+    gap: 2px;
+    padding: 3px;
+    border-radius: 11px;
+    background: color-mix(in srgb, var(--color-ink) 6%, transparent);
+  }
+  .mode-switch.ui-segmented > button {
+    min-height: 30px;
+    padding-inline: 10px;
+    border-radius: 8px;
+    color: color-mix(in srgb, var(--color-muted) 89%, var(--color-ink));
+    font-size: 13px;
+    font-weight: 400;
+  }
+  .mode-switch.ui-segmented > button[aria-pressed=true] {
+    color: color-mix(in srgb, var(--color-ink) 84%, var(--color-muted));
+    background: var(--raised);
+    font-weight: 550;
+    box-shadow: 0 1px 2px rgb(15 23 42 / 8%), inset 0 1px var(--key-light);
+  }
   .plan-totals {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -210,11 +233,12 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
   .strategy > button { font-size: 13px; min-height: 30px; color: var(--color-ink); font-weight: 550; }
   .strategy > button[aria-pressed=true], .ui-primary {
     color: white;
-    background: var(--color-accent);
+    background: var(--button-fill, var(--color-accent));
     text-shadow: 0 1px 2px rgb(2 44 34 / 25%);
     box-shadow: inset 0 1px rgb(255 255 255 / 12%), 0 2px 4px rgb(6 95 70 / 14%);
   }
-  .ui-primary:enabled:hover { background: color-mix(in srgb,var(--color-accent) 90%,black); }
+  html[data-theme="dark"] :is(.strategy, .export-fit) { --button-fill: #07835e; }
+  .ui-primary:enabled:hover { background: color-mix(in srgb, var(--button-fill, var(--color-accent)) 90%, black); }
   .strategy-scope { @apply mt-1.5 flex items-center gap-1.5 text-[11px] text-muted; }
   .strategy-scope::before { content: ""; @apply h-px flex-1 bg-line; }
   .strategy-scope button + button::before { content: ""; border-left: 1px solid var(--key-edge); margin-right: 8px; }
@@ -242,6 +266,10 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
   .stop-id.first { background: #29866b; color: white; }
   .stop-id.last { background: #ce5261; color: white; }
   .stop-row { display: flex; align-items: center; gap: 7px; min-height: 25px; position: relative; }
+  .stop-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; }
+  .stop-region { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 400; line-height: 18px; color: var(--color-muted); }
+  .stop-row:has(.stop-region) { align-items: flex-start; }
+  .stop-row:has(.stop-region) .stop-distance { line-height: 20px; }
   .stop-actions { @apply hidden shrink-0; }
   .stop-row:is(:hover, :focus-within) .stop-actions { display: flex; }
   .stop-row:is(:hover, :focus-within) .stop-distance { display: none; }

@@ -13,7 +13,6 @@ import {
   detectSteepGradeRisks,
   fastHaversineMeters,
   navigationExportIssue,
-  navigationExportReviewCrossings,
   unknownGradeEdges
 } from '../../shared/geo'
 import { CUE_TYPE_META } from '../../shared/opacity'
@@ -73,21 +72,8 @@ function escapeXml(str: string): string {
     .replace(/'/g, '&apos;')
 }
 
-interface NavigationExportOptions {
-  navigationReviewed?: boolean
-}
-
-function exportIssue(plan: RoutePlan, options?: NavigationExportOptions): string | undefined {
+function flattenRouteCoords(plan: RoutePlan): { coords: Coord[]; unknownGrades: Set<number> } {
   const issue = navigationExportIssue(plan.legs)
-  if (issue) return issue
-  if (!options?.navigationReviewed && navigationExportReviewCrossings(plan.legs).length) {
-    return '待核桥隧需先人工核验骑行通行条件，可使用 GeoJSON 保存草稿'
-  }
-  return undefined
-}
-
-function flattenRouteCoords(plan: RoutePlan, options?: NavigationExportOptions): { coords: Coord[]; unknownGrades: Set<number> } {
-  const issue = exportIssue(plan, options)
   if (issue) throw new Error(issue)
   const all: Coord[] = []
   const unknownGrades = new Set<number>()
@@ -129,9 +115,9 @@ function sampleCoordAtDist(coords: Coord[], cumDist: number[], targetDist: numbe
  * Automatically generates Turn-by-Turn (`left`/`right`) and ClimbPro (`summit`) cue points
  * from route geometry & elevation, deduplicated against user manual `plan.cuePoints`.
  */
-export function generateAutoNavigationCuePoints(plan: RoutePlan, options?: NavigationExportOptions): ExportNavCuePoint[] {
-  if (exportIssue(plan, options)) return []
-  const { coords, unknownGrades } = flattenRouteCoords(plan, options)
+export function generateAutoNavigationCuePoints(plan: RoutePlan): ExportNavCuePoint[] {
+  if (navigationExportIssue(plan.legs)) return []
+  const { coords, unknownGrades } = flattenRouteCoords(plan)
   if (coords.length < 3) return []
 
   const cumDist: number[] = new Array(coords.length).fill(0)
@@ -217,22 +203,22 @@ export function generateAutoNavigationCuePoints(plan: RoutePlan, options?: Navig
   return kept
 }
 
-function getAllExportCuePoints(plan: RoutePlan, options?: NavigationExportOptions): ExportNavCuePoint[] {
+function getAllExportCuePoints(plan: RoutePlan): ExportNavCuePoint[] {
   const manual: ExportNavCuePoint[] = plan.cuePoints.map((c) => ({ ...c }))
-  const autoCues = generateAutoNavigationCuePoints(plan, options)
+  const autoCues = generateAutoNavigationCuePoints(plan)
   return [...manual, ...autoCues].sort((a, b) => a.distanceM - b.distanceM)
 }
 
 /**
  * 生成包含 `<wpt>` 补给/转向/坡顶提示与 `<trkseg>` 高程轨迹点的标准 GPX 1.1 XML 字符串。
  */
-export function buildRouteGpxXml(plan: RoutePlan, options?: NavigationExportOptions): string {
-  const { coords } = flattenRouteCoords(plan, options)
+export function buildRouteGpxXml(plan: RoutePlan): string {
+  const { coords } = flattenRouteCoords(plan)
   if (coords.length < 2) {
     throw new Error('路线至少需要 2 个坐标点才能导出 GPX 路书')
   }
   for (const c of coords) assertValidCoordRange(c[0], c[1])
-  const allCues = getAllExportCuePoints(plan, options)
+  const allCues = getAllExportCuePoints(plan)
   const wpts = allCues
     .map((cp) => {
       const fallbackLabel =
@@ -282,8 +268,8 @@ const CUE_TO_FIT_TYPE: Record<ExportNavCueType, string> = {
 /**
  * 编码生成可直接导入码表的 Garmin FIT Course 二进制字节流（FILE_ID + COURSE + RECORD + COURSE_POINT）。
  */
-export function buildRouteFitBytes(plan: RoutePlan, options?: NavigationExportOptions): Uint8Array {
-  const { coords, unknownGrades } = flattenRouteCoords(plan, options)
+export function buildRouteFitBytes(plan: RoutePlan): Uint8Array {
+  const { coords, unknownGrades } = flattenRouteCoords(plan)
   if (coords.length < 2) {
     throw new Error('路线至少需要 2 个坐标点才能导出 FIT 路书')
   }
@@ -330,7 +316,7 @@ export function buildRouteFitBytes(plan: RoutePlan, options?: NavigationExportOp
     } as Parameters<Encoder['writeMesg']>[0])
   }
 
-  const allCues = getAllExportCuePoints(plan, options)
+  const allCues = getAllExportCuePoints(plan)
   for (const cp of allCues) {
     assertValidCoordRange(cp.lon, cp.lat)
     const cpTime = new Date(startTime.getTime() + Math.round((cp.distanceM / assumedSpeedMps) * 1000))
@@ -369,11 +355,13 @@ export function buildRouteFitBytes(plan: RoutePlan, options?: NavigationExportOp
 
 export function buildRouteGeoJson(plan: RoutePlan): GeoJSON.FeatureCollection<GeoJSON.Geometry | null> {
   const measurements = measureCompletedRoutes(plan.legs)
-  const draftIssue = exportIssue(plan)
+  const draftIssue = navigationExportIssue(plan.legs)
   const features: GeoJSON.Feature<GeoJSON.Geometry | null>[] = plan.legs.map((leg, idx) => ({
     type: 'Feature',
     properties: {
       legIndex: idx,
+      fromPlace: plan.waypoints[leg.fromIndex]?.place,
+      toPlace: plan.waypoints[leg.toIndex]?.place,
       mode: leg.mode,
       distanceM: measurements.legs[idx].distanceM,
       ascentM: measurements.legs[idx].ascentM,
@@ -427,13 +415,12 @@ export function buildRouteGeoJson(plan: RoutePlan): GeoJSON.FeatureCollection<Ge
 export function exportRouteToFile(
   plan: RoutePlan,
   format: 'gpx' | 'fit' | 'geojson',
-  outputPath: string,
-  options?: NavigationExportOptions
+  outputPath: string
 ): void {
   if (format === 'gpx') {
-    fs.writeFileSync(outputPath, buildRouteGpxXml(plan, options), 'utf8')
+    fs.writeFileSync(outputPath, buildRouteGpxXml(plan), 'utf8')
   } else if (format === 'fit') {
-    const bytes = buildRouteFitBytes(plan, options)
+    const bytes = buildRouteFitBytes(plan)
     fs.writeFileSync(outputPath, bytes)
   } else {
     fs.writeFileSync(outputPath, JSON.stringify(buildRouteGeoJson(plan), null, 2), 'utf8')

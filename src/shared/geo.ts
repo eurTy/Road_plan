@@ -10,6 +10,7 @@
 import type {
   Coord,
   ElevationSample,
+  PrivacyZone,
   RouteLeg,
   RoutePart,
   RouteRiskSegment,
@@ -445,26 +446,12 @@ export function completedRouteParts(leg: RouteLeg): (Omit<RoutePart, 'source'> &
   return [{ startIndex: 0, endIndex: leg.coordinates.length - 1 }]
 }
 
-export function crossingRequiresExportReview(risk: RouteRiskSegment): boolean {
-  return risk.requiresExportReview === true && risk.access === 'unverified' && (risk.kind === 'bridge' || risk.kind === 'tunnel')
+export function hasProhibitedCrossing(leg: Pick<RouteLeg, 'risks' | 'routingIssue'>) {
+  return leg.routingIssue?.code === 'blocked-crossing' || leg.risks?.some(r => r.access === 'prohibited')
 }
-
-export function navigationExportReviewCrossings(legs: readonly Pick<RouteLeg, 'risks'>[]) {
-  return legs.flatMap((leg, legIndex) => (leg.risks ?? []).filter(crossingRequiresExportReview).map((risk) => ({ legIndex, risk })))
-}
-
-export function routeAccessHold(leg: Pick<RouteLeg, 'risks' | 'routingIssue'>): RouteRiskSegment['access'] {
-  if (leg.routingIssue?.code === 'blocked-crossing' || leg.risks?.some((risk) => risk.access === 'prohibited')) {
-    return 'prohibited'
-  }
-  if (leg.risks?.some((risk) => risk.access === 'unverified' && !crossingRequiresExportReview(risk))) return 'unverified'
-  return undefined
-}
-
-export const REVIEW_EXPORT_HOLD = '桥隧复核进行中，请稍候或人工核验后再导出'
 
 export function navigationExportIssue(legs: RouteLeg[]): string | undefined {
-  if (legs.some((leg) => leg.reviewPending)) return REVIEW_EXPORT_HOLD
+  if (!legs.length) return '请先规划路线'
   if (legs.some((leg) => leg.isPending)) return '路线仍有未完成的分段，请先完成算路'
   if (legs.some((leg) => isCyclingMode(leg.mode) && (leg.limitExceededM || leg.distanceM > ROUTE_LEG_LIMIT_M))) {
     return ROUTE_LEG_LIMIT_MESSAGE
@@ -472,19 +459,18 @@ export function navigationExportIssue(legs: RouteLeg[]): string | undefined {
   if (legs.some((leg) => leg.routingIssue?.code === 'blocked-ferry')) {
     return '轮渡未允许普通自行车登船，请绕行或使用 GeoJSON 保存草稿'
   }
-  if (legs.some((leg) => routeAccessHold(leg))) {
-    return '路线包含禁骑或通行待核实的桥隧，请绕行或使用 GeoJSON 保存草稿'
+  if (legs.some(hasProhibitedCrossing)) {
+    return '路线包含明确禁骑的路段，请绕行或使用 GeoJSON 保存草稿'
   }
   for (const leg of legs) {
     const status = ferryStatus(leg)
     if (status === 'manual') return '手绘水上段缺少实际渡线，请改用骑行算路或用 GeoJSON 保存草稿'
-    if (status === 'unknown') return '轮渡携车条件待核，请选择可携车路线或用 GeoJSON 保存草稿'
   }
   if (legs.some((leg) => isCyclingMode(leg.mode) && lacksRoutingCoverage(leg.routingIssue))) {
     return '路线缺少部分地区的路网，请在「算路与缓存」补齐后重算'
   }
-  if (legs.some((leg) => isCyclingMode(leg.mode) && leg.coordinates.length < 2)) {
-    return '路线有未接通的骑行分段，请先重算该段'
+  if (legs.some((leg) => leg.coordinates.length < 2)) {
+    return '路线有未接通的分段，请先重算该段'
   }
   if (legs.some((leg) => isCyclingMode(leg.mode) &&
     (leg.isDirectFallback || leg.parts?.some((part) => part.source === 'direct')))) {
@@ -699,4 +685,28 @@ export function resolveRiskDistanceSpan(
     midLon: mid[0],
     midLat: mid[1]
   }
+}
+
+export function isPointInsidePrivacyZone(pt: [number, number], zone: PrivacyZone): boolean {
+  if (!zone.enabled) return false
+  if (zone.shapeType === 'circle' && zone.coordinates.length >= 1) {
+    const center = zone.coordinates[0]
+    return fastHaversineMeters(center[0], center[1], pt[0], pt[1]) <= zone.radiusM
+  }
+  if (zone.shapeType === 'polygon' && zone.coordinates.length >= 3) {
+    return isPointInPolygonRing(pt, zone.coordinates)
+  }
+  return false
+}
+
+const validPlaceCoordinate = (p: [number, number]) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite) &&
+  Math.abs(p[0]) <= 180 && Math.abs(p[1]) <= 90
+
+export function canResolvePlace(p: [number, number], zones: PrivacyZone[] | null): boolean {
+  if (!validPlaceCoordinate(p) || !Array.isArray(zones)) return false
+  const rounded: [number, number] = [Number(p[0].toFixed(6)), Number(p[1].toFixed(6))]
+  return zones.every(z => z?.enabled === false || (z?.enabled === true && Array.isArray(z.coordinates) && z.coordinates.every(validPlaceCoordinate) &&
+    (z.shapeType === 'circle' ? z.coordinates.length > 0 && Number.isFinite(z.radiusM) && z.radiusM >= 0 :
+      z.shapeType === 'polygon' && z.coordinates.length >= 3) &&
+    !isPointInsidePrivacyZone(p, z) && !isPointInsidePrivacyZone(rounded, z)))
 }

@@ -58,10 +58,16 @@ const api: RoadPlanAPI = {
   previewRoute: (legs, options) => ipcRenderer.invoke(IPC.ROUTE_PREVIEW, legs, options),
   cancelPreviewRoute: () => ipcRenderer.invoke(IPC.ROUTE_CANCEL_PREVIEW),
   fetchRoadCandidates: (bbox) => ipcRenderer.invoke(IPC.ROUTE_ROAD_CANDIDATES, bbox),
+  reversePlace: (point, projectPath, amapKey) => ipcRenderer.invoke(IPC.PLACE_REVERSE, point, projectPath, amapKey),
   searchPlace: (query, options) => ipcRenderer.invoke(IPC.PLACE_SEARCH, query, options),
   openStravaHeatmapWindow: (view) => ipcRenderer.invoke(IPC.STRAVA_OPEN_HEATMAP, view),
 
   getLocalRoutingStatus: () => ipcRenderer.invoke(IPC.LOCAL_ROUTING_STATUS),
+  onRoutingStartupChecked: (listener) => {
+    const handler = () => listener()
+    ipcRenderer.on(IPC.ROUTING_STARTUP_CHECKED, handler)
+    return () => { ipcRenderer.removeListener(IPC.ROUTING_STARTUP_CHECKED, handler) }
+  },
   testOnlineRouting: (target) => ipcRenderer.invoke(IPC.ROUTING_ONLINE_TEST, target),
   setOnlineRoutingBackup: (url) => ipcRenderer.invoke(IPC.ROUTING_ONLINE_BACKUP_SET, url),
   setTileCacheLimit: (limitMiB) => ipcRenderer.invoke(IPC.ROUTING_TILE_CACHE_LIMIT_SET, limitMiB),

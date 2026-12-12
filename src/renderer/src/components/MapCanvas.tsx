@@ -38,6 +38,7 @@ import type { BasemapId, Coord, CuePoint, PrivacyZone, RouteLeg } from '@shared/
 import { isCyclingMode } from '@shared/route-choices'
 import { firstFrameStarts, interruptLegReview, useAppStore } from '../store/useAppStore'
 import { prepareWaypointPreview, PreviewQueue, previewAnchors, previewFeatures } from '@shared/route-preview'
+import { projectBends } from '@shared/route-bends'
 import { prepareLegBend, projectOnCompletedRoute } from '@shared/route-measurements'
 import { MapRouteChoices } from './MapRouteChoices'
 import { routeChoiceAt, draggedPastThreshold, DRAG_THRESHOLD_PX } from './route-hit'
@@ -57,6 +58,8 @@ interface CueEditorState {
 }
 
 interface RouteMenuState {
+  leg: RouteLeg
+  viaIndex?: number
   x: number
   y: number
   legIndex: number
@@ -74,7 +77,14 @@ interface WaypointMarkerEntry {
 
 type LonLat = [number, number]
 
+function bendRadius(map: maplibregl.Map, at: maplibregl.Point) {
+  const a = map.unproject(at), b = map.unproject([at.x + 12, at.y])
+  return Math.max(3, Math.min(100, a.distanceTo(b)))
+}
+
 interface LineDrag {
+  radius: number
+  picked: LonLat
   leg: RouteLeg
   bend: NonNullable<ReturnType<typeof prepareLegBend>>
   startX: number
@@ -151,7 +161,7 @@ export const MapCanvas: React.FC = () => {
       const crs = useAppStore.getState().getActiveBasemap().crs
       src.setData(transformGeoJSONForDisplay(previewFeatures(legs, segments), crs))
       const has = (status: string) => segments?.some((s) => s.status === status)
-      setPreviewHint([has('blocked') && '禁骑路段已隐藏', has('review') && '橙色路段通行待核',
+      setPreviewHint([has('blocked') && '禁骑路段已隐藏', has('review') && '橙色为桥隧预览',
         has('missing') && '本地缺图', has('too-far') && '超出局部预览范围',
         (has('no-route') || has('timeout')) && '部分路段尚未接通'].filter(Boolean).join(' · '))
     },
@@ -199,6 +209,8 @@ export const MapCanvas: React.FC = () => {
   const importedRawTracks = useAppStore((s) => s.importedRawTracks)
   const roadCandidates = useAppStore((s) => s.roadCandidates)
   const legs = useAppStore((s) => s.legs)
+  const activeBendLegId = useAppStore(s => s.activeBendLegId)
+  const bendLeg = activeBendLegId ? legs.find(l => l.id === activeBendLegId) : undefined
   const showRouteAlternatives = useAppStore((s) => s.showRouteAlternatives)
   const waypoints = useAppStore((s) => s.waypoints)
   const cuePoints = useAppStore((s) => s.cuePoints)
@@ -364,11 +376,13 @@ export const MapCanvas: React.FC = () => {
       if (hits && !hits.some((hit) => hit.active)) return
       const leg = st.legs[legIndex]
       if (!leg || st.isLegRouting(leg.id)) return
-      const bend = prepareLegBend(leg, toWgs(event.lngLat))
+      const radius = bendRadius(map, event.point)
+      const picked = toWgs(event.lngLat)
+      const bend = prepareLegBend(leg, picked, radius)
       if (!bend) return
       event.preventDefault()
       canvas.focus({ preventScroll: true })
-      lineDragRef.current = { leg, bend, startX: mouse.clientX, startY: mouse.clientY, moved: false }
+      lineDragRef.current = { leg, bend, radius, picked, startX: mouse.clientX, startY: mouse.clientY, moved: false }
     })
     const moveLine = (event: MouseEvent) => {
       const drag = lineDragRef.current
@@ -399,7 +413,7 @@ export const MapCanvas: React.FC = () => {
       endLineDrag()
       if (drag.moved) {
         const target = cursorWgs(event)
-        void useAppStore.getState().reshapeLeg(drag.leg, drag.bend.viaIndex, drag.bend.replace, target)
+        void useAppStore.getState().reshapeLeg(drag.leg, drag.bend.viaIndex, drag.bend.replace, target, drag.picked, drag.radius)
       }
     }
     const escapeLine = (event: KeyboardEvent) => {
@@ -467,7 +481,9 @@ export const MapCanvas: React.FC = () => {
       const snapped = projectOnCompletedRoute(st.legs, wgs[0], wgs[1], typeof propLegIdx === 'number' ? propLegIdx : undefined)
       if (!snapped) return
       const legIndex = snapped.legIndex
+      useAppStore.setState({ activeBendLegId: st.legs[legIndex].id })
       setRouteMenu({
+        leg: st.legs[legIndex],
         x: e.point.x,
         y: e.point.y,
         legIndex,
@@ -510,6 +526,9 @@ export const MapCanvas: React.FC = () => {
       ) {
         const hit = hits.find((h) => h.layer.id === 'planner-route-line')?.properties
         const hoveredLeg = hit && active.legs[hit.legIndex]
+        if (normalPlanner(active) && hoveredLeg && active.activeBendLegId !== hoveredLeg.id) {
+          useAppStore.setState({ activeBendLegId: hoveredLeg.id })
+        }
         map.getCanvas().style.cursor = normalPlanner(active) && hoveredLeg && !hit.waterStatus &&
           isCyclingMode(hoveredLeg.mode) && !active.isLegRouting(hoveredLeg.id) ? 'grab' : 'crosshair'
       } else {
@@ -557,6 +576,7 @@ export const MapCanvas: React.FC = () => {
       if (st.choicePrompt) { useAppStore.setState({ choicePrompt: null }); return }
       if (!st.waypoints.length || e.originalEvent.detail > 1 ||
           legAt(e.point, ['planner-route-line', 'planner-route-pending-line', 'planner-route-fallback-line']) !== undefined) return
+      if (st.activeBendLegId) useAppStore.setState({ activeBendLegId: undefined })
       void st.addWaypoint(...wgsClick)
     })
 
@@ -1324,6 +1344,47 @@ export const MapCanvas: React.FC = () => {
     })
   }, [cuePoints, mode, activeCrs, styleEpoch])
 
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || mode !== 'planner' || !bendLeg?.viaCoords?.length || bendLeg.isPending || bendLeg.isDirectFallback ||
+        isDrawingFreehand || isDrawingPrivacyPolygon || pendingInsertLegIndex !== null || !isCyclingMode(bendLeg.mode)) return
+    const controls = projectBends(bendLeg.coordinates, bendLeg.viaCoords)
+    const markers = controls?.map(({ point }, index) => {
+      const el = document.createElement('button')
+      el.type = 'button'
+      el.dataset.testid = 'bend-handle'
+      el.title = '拖动调整改道，右键删除'
+      el.setAttribute('aria-label', '改道点 ' + (index + 1))
+      el.className = 'grid size-5 cursor-grab place-items-center'
+      el.innerHTML = '<span class="pointer-events-none size-2.5 rounded-full border-2 border-white bg-slate-600 shadow-md"></span>'
+      const [lon, lat] = activeCrs === 'GCJ02' ? wgs84ToGcj02Coord(point) : point
+      const display: [number, number] = [lon, lat]
+      const marker = new maplibregl.Marker({ element: el, anchor: 'center' }).setLngLat(display).addTo(map)
+      el.onmousedown = e => {
+        e.stopPropagation()
+        if (e.button !== 0 || useAppStore.getState().isLegRouting(bendLeg.id)) return
+        e.preventDefault()
+        const radius = bendRadius(map, map.project(display))
+        const bend = prepareLegBend(bendLeg, point, radius, index)
+        if (bend) lineDragRef.current = { leg: bendLeg, bend, picked: point, radius, startX: e.clientX, startY: e.clientY, moved: false }
+      }
+      el.onclick = el.ondblclick = e => e.stopPropagation()
+      el.oncontextmenu = e => {
+        e.preventDefault()
+        e.stopPropagation()
+        const { x, y } = map.project(display)
+        const all = useAppStore.getState().legs
+        const legIndex = all.indexOf(bendLeg)
+        if (legIndex < 0) return
+        setCueEditor(null)
+        setRouteMenu({ x, y, leg: bendLeg, legIndex, viaIndex: index, lon: point[0], lat: point[1],
+          distanceM: projectOnCompletedRoute(all, ...point, legIndex)?.distanceM ?? 0 })
+      }
+      return marker
+    })
+    return () => markers?.forEach(m => m.remove())
+  }, [bendLeg, mode, activeCrs, styleEpoch, isDrawingFreehand, isDrawingPrivacyPolygon, pendingInsertLegIndex])
+
   // Sync numbered search result markers on map
   useEffect(() => {
     const map = mapRef.current
@@ -1459,14 +1520,14 @@ export const MapCanvas: React.FC = () => {
       </div>}
       {mode === 'planner' && <RouteChoicePrompt map={mapRef.current} />}
 
-      {routeMenu && (
+      {routeMenu && legs[routeMenu.legIndex] === routeMenu.leg && (
         <div
           ref={movablePanel}
           key={routeMenu.x + ',' + routeMenu.y}
           data-testid="route-context-menu"
           style={{
             left: Math.max(12, Math.min(routeMenu.x, (containerRef.current?.clientWidth ?? 600) - 210)),
-            top: Math.max(12, Math.min(routeMenu.y, (containerRef.current?.clientHeight ?? 400) - 200))
+            top: Math.max(12, Math.min(routeMenu.y, (containerRef.current?.clientHeight ?? 400) - (routeMenu.leg.viaCoords?.length ? 260 : 200)))
           }}
           onClick={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.preventDefault()}
@@ -1483,6 +1544,16 @@ export const MapCanvas: React.FC = () => {
               <X size={14} />
             </button>
           </div>
+          {routeMenu.viaIndex !== undefined && <button type="button" data-action="remove-bend"
+            className="flex w-full rounded-md px-2 py-2 hover:bg-hover" onClick={() => {
+              setRouteMenu(null)
+              void useAppStore.getState().clearLegBends(routeMenu.leg, routeMenu.viaIndex)
+            }}>删除此改道点</button>}
+          {!!routeMenu.leg.viaCoords?.length && isCyclingMode(routeMenu.leg.mode) && <button type="button" data-action="clear-bends"
+            className="flex w-full rounded-md px-2 py-2 hover:bg-hover" onClick={() => {
+              setRouteMenu(null)
+              void useAppStore.getState().clearLegBends(routeMenu.leg)
+            }}>清除本段拖线改道</button>}
           <button
             type="button"
             data-action="insert-waypoint"

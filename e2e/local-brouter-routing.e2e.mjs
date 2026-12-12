@@ -52,7 +52,7 @@ async function withApp(profile, network, test) {
   const app = await electron.launch({
     executablePath: exe ? path.resolve(exe) : undefined,
     args: [...(exe ? [] : [path.join(root, 'out', 'main', 'index.js'), '--roadplan-hidden-fixture']),
-      `--user-data-dir=${profile}`, ...(network === 'offline' ? ['--proxy-server=http://127.0.0.1:1'] : [])],
+      `--user-data-dir=${profile}`, ...(network === 'offline' ? ['--offline-routing', '--proxy-server=http://127.0.0.1:1'] : [])],
     env: { ...isolatedEnv, ...(exe ? {} : { ROADPLAN_HIDDEN_FIXTURE: '1' }) }
   })
   try {
@@ -65,6 +65,7 @@ async function withApp(profile, network, test) {
       })
       net.fetch = async (url, options) => {
         const address = String(url)
+        if (network === 'download' && new URL(address).pathname.startsWith('/brouter/profile/')) return new Response('denied', { status: 403 })
         globalThis.tileNetwork.requests.push(address)
         if (network !== 'download' || address !== tileUrl) throw new Error('E2E network is blocked')
         if (globalThis.tileNetwork.hold) {
@@ -109,7 +110,7 @@ function compute(win, points, requestKey, recordProgress = false) {
       if (recordProgress) progress.push({ stage, tile, elapsedMs: Math.round(performance.now() - start) })
     })
     try {
-      const result = await window.roadplan.computeRoute(points, 'cycle-shortest', { requestKey, onlineFallback: 'never' })
+      const result = await window.roadplan.computeRoute(points, 'cycle-shortest', { requestKey })
       return { result, progress }
     } finally {
       unsubscribe()
@@ -127,6 +128,160 @@ function routeMetrics(result, start, expectedPoints) {
   return { routeMs: ms(start), distanceM: Math.round(result.distanceM), coordinateCount: result.coordinates.length, source: result.source }
 }
 
+// Model a provider trace from a different real corridor. Only the initial choice list
+// is supplied by the fixture. The manual reconstruction runs through the actual IPC and Java graph.
+async function exerciseCorridor(app, win, original) {
+  const anchor = [118.115, 24.47]
+  const { result: via } = await compute(win, [xiamen[0], anchor, xiamen[1]], 'different-corridor')
+  assert.equal(via.source, 'local-brouter')
+  const coordinates = via.coordinates.map(([lon, lat]) => [lon, lat])
+  const choice = { id: 'provider-road-review-0', section: 0, source: 'amap', reviewOnly: true, anchor,
+    path: { coordinates, distanceM: via.distanceM, auditIncomplete: true, ascentM: 0, descentM: 0,
+      parts: [{ source: 'amap-cycling', startIndex: 0, endIndex: coordinates.length - 1 }] } }
+  await app.evaluate(({ ipcMain }, { original, choice }) => {
+    ipcMain.removeHandler('route:compute')
+    ipcMain.handle('route:compute', () => ({ ...original, review: {
+      reason: 'structure', label: '备选路线', options: [], alternatives: [choice], amapUrl: ''
+    } }))
+  }, { original, choice })
+  await win.waitForFunction(() => !!window.__roadplanMap?.getLayer('planner-route-line'))
+  for (const [i, point] of xiamen.entries()) {
+    const center = await win.evaluate(point => {
+      const map = window.__roadplanMap
+      map.stop().jumpTo({ center: point, zoom: 17 })
+      const box = map.getCanvas().getBoundingClientRect()
+      return [box.left + box.width / 2, box.top + box.height / 2]
+    }, point)
+    if (i) await win.mouse.click(...center)
+    else await win.mouse.dblclick(...center)
+    await win.locator('[data-waypoint-index="' + i + '"]').waitFor()
+  }
+  const card = win.getByTestId('route-review')
+  await card.locator('summary').click()
+  const km = metres => (metres / 1000).toFixed(2) + ' km'
+  const distance = win.getByTestId('plan-distance')
+  assert.equal(await distance.innerText(), km(original.distanceM))
+  await card.getByTestId('sidebar-amap-choice').click()
+  assert.equal(await distance.innerText(), km(via.distanceM))
+  await card.getByTestId('reconstruct-corridor').click()
+  const result = card.getByTestId('corridor-result')
+  await result.waitFor()
+  const details = await result.innerText()
+  const rebuilt = details.match(/3D 路网 · (\d+\.\d+ km) · 爬升 \d+ m/)?.[1]
+  assert(rebuilt, details)
+  assert.equal(await distance.innerText(), km(via.distanceM))
+  const toggle = card.getByTestId('switch-corridor')
+  await toggle.click()
+  assert.equal(await distance.innerText(), rebuilt)
+  await toggle.click()
+  assert.equal(await distance.innerText(), km(original.distanceM))
+  await win.getByRole('button', { name: '算路与缓存', exact: true }).click()
+  const log = win.getByTestId('routing-log-entry').filter({ hasText: '3D 试算' })
+  await log.locator('summary').click()
+  const text = await log.innerText()
+  assert.match(text, /本地 BRouter/)
+  assert.match(text, /全程/)
+  assert(!text.includes('118.115'))
+  assert.deepEqual(await app.evaluate(() => globalThis.tileNetwork.requests), [])
+  return { originalM: original.distanceM, simulated2dM: via.distanceM, rebuilt, restored: true, logVerified: true }
+}
+
+async function exerciseBends(app, win, baseline) {
+  // The bundled offline graph contains two spurs and a through road near the fixture.
+  const actual = []
+  for (const [pin, spur] of [
+    [[118.100175, 24.471063], true], [[118.096740, 24.480758], true], [[118.088190, 24.468442], false]
+  ]) {
+    const stops = [xiamen[0], pin, xiamen[1]]
+    const { result: explicit } = await compute(win, stops, 'explicit-stop')
+    const edited = await win.evaluate(stops => window.roadplan.computeRoute(stops, 'cycle-shortest', {
+      requestKey: 'dragged-stop', shapeIndices: [0], dragEdit: true
+    }), stops)
+    assert.equal(edited.source, 'local-brouter')
+    assert.equal(explicit.source, 'local-brouter')
+    assert.deepEqual(edited.removedShapeIndices, spur ? [0] : undefined)
+    assert.deepEqual(edited.coordinates, spur ? baseline.coordinates : explicit.coordinates)
+    if (spur) assert(explicit.distanceM > edited.distanceM)
+    actual.push({ before: explicit.distanceM, after: edited.distanceM, removed: spur })
+  }
+
+  await app.evaluate(({ ipcMain, BrowserWindow }) => {
+    BrowserWindow.getAllWindows()[0].webContents.setBackgroundThrottling(false)
+    ipcMain.removeHandler('route:compute')
+    ipcMain.handle('route:compute', (_, points, mode, options) => {
+      globalThis.bendInput = { points, mode, shapes: options?.shapeIndices ?? [] }
+      const coordinates = points.map(p => [...p, 30])
+      return { source: 'local-brouter', coordinates, distanceM: 1000, ascentM: 0, descentM: 0,
+        parts: [{ source: 'local-brouter', startIndex: 0, endIndex: points.length - 1 }] }
+    })
+  })
+  await win.waitForFunction(() => !!window.__roadplanMap?.getLayer('planner-route-line'))
+  const [x, y] = await win.evaluate(() => {
+    const map = window.__roadplanMap
+    map.stop().jumpTo({ center: [118.1, 24.46], zoom: 15 })
+    const box = map.getCanvas().getBoundingClientRect()
+    return [Math.round(box.left + box.width * 0.6), Math.round(box.top + box.height * 0.45)]
+  })
+  const count = async n => {
+    await win.waitForFunction(n => document.querySelectorAll('[data-testid="bend-handle"]').length === n, n, { timeout: 4500 })
+    assert.equal(await win.locator('[data-waypoint-index]').count(), 2)
+    const input = await app.evaluate(() => globalThis.bendInput)
+    assert.equal(input.points.length, 2 + n)
+    assert.equal(input.shapes.length, n)
+    return input.points
+  }
+  const onRoad = async (x, y) => win.waitForFunction(([x, y]) => {
+    const map = window.__roadplanMap
+    const box = map.getCanvas().getBoundingClientRect()
+    return !!map.queryRenderedFeatures([x - box.left, y - box.top], { layers: ['planner-route-line'] }).length
+  }, [x, y], { timeout: 5000 })
+  const drag = async (from, to) => {
+    await win.mouse.move(...from)
+    await win.mouse.down()
+    await win.mouse.move(...to, { steps: 5 })
+    await win.mouse.up()
+  }
+  await win.mouse.dblclick(x - 160, y)
+  await win.locator('[data-waypoint-index="0"]').waitFor()
+  await win.mouse.click(x + 160, y)
+  await onRoad(x, y)
+  const original = await count(0)
+  await drag([x, y], [x, y - 60])
+  await count(1)
+  const handles = win.getByTestId('bend-handle')
+  const handleCenter = async () => {
+    const box = await handles.first().boundingBox()
+    return [box.x + box.width / 2, box.y + box.height / 2]
+  }
+  await drag(await handleCenter(), [x, y - 100])
+  await onRoad(x, y - 100)
+  await count(1)
+  await drag(await handleCenter(), [x, y])
+  assert.deepEqual(await count(0), original)
+  await onRoad(x, y)
+  await drag([x - 80, y], [x - 80, y - 60])
+  await count(1)
+  await onRoad(x + 40, y - 30)
+  await drag([x + 40, y - 30], [x + 60, y + 60])
+  const two = await count(2)
+  await handles.first().click({ button: 'right' })
+  await win.locator('[data-action="remove-bend"]').click()
+  assert.deepEqual(await count(1), [original[0], two[2], original[1]])
+  await onRoad(x - 50, y + 30)
+  await win.mouse.click(x - 50, y + 30, { button: 'right' })
+  await win.locator('[data-action="clear-bends"]').click()
+  assert.deepEqual(await count(0), original)
+  await onRoad(x, y)
+  await drag([x, y], [x, y - 75])
+  await count(1)
+  const detail = win.getByTestId('leg-routing-details-0').locator('details')
+  if (!await detail.evaluate(d => d.open)) await detail.locator('summary').click()
+  await win.getByTestId('clear-bends-0').click()
+  assert.deepEqual(await count(0), original)
+  assert.deepEqual(await app.evaluate(() => globalThis.tileNetwork.requests), [])
+  return { actual, replaced: true, returned: true, oneDeleted: true, menuCleared: true, sidebarCleared: true }
+}
+
 const report = { platform: process.platform, arch: process.arch, packaged: !!exe, systemJavaOnPath: false, offlineCore: [] }
 try {
   for (let i = 0; i < runs; i++) {
@@ -136,6 +291,14 @@ try {
       const { result } = await compute(win, xiamen, 'core')
       const metrics = routeMetrics(result, start, xiamen)
       assert.deepEqual(await app.evaluate(() => globalThis.tileNetwork.requests), [])
+      if (!exe && !i && process.argv.includes('--bends')) {
+        report.bends = await exerciseBends(app, win, result)
+        console.log('Offline bend edits', JSON.stringify(report.bends))
+      }
+      if (!exe && !i && process.argv.includes('--corridor')) {
+        report.corridor = await exerciseCorridor(app, win, result)
+        console.log('Offline 3D trial', JSON.stringify(report.corridor))
+      }
       return { startupMs, ...metrics }
     })
     report.offlineCore.push(measurement)
@@ -146,6 +309,12 @@ try {
     const file = path.join(profile, 'brouter', 'segments4', taizhouTile)
     await withApp(profile, 'download', async ({ app, win, status }) => {
       assert.deepEqual((await status()).segments.cached, [])
+      const probeDeadline = performance.now() + 10000
+      while (!(await status()).online?.startupChecks?.length) {
+        assert(performance.now() < probeDeadline, 'Startup probe was not reported')
+        await delay(50)
+      }
+      assert.equal((await status()).online.startupChecks[0].httpStatus, 403)
       const cancelKey = 'cancel-tile'
       const pending = compute(win, taizhou, cancelKey, true)
       const cancellationLimit = performance.now() + 5000
@@ -163,6 +332,7 @@ try {
       await app.evaluate(() => { globalThis.tileNetwork.hold = false })
       const start = performance.now()
       const { result, progress } = await compute(win, taizhou, 'download-tile', true)
+      assert.equal(result.diagnostics.attempts[0].result, 'cooldown')
       const metrics = routeMetrics(result, start, taizhou)
       const bytes = fs.statSync(file).size
       const lastTileEvent = progress.filter(({ tile }) => tile?.tile === taizhouTile).at(-1)

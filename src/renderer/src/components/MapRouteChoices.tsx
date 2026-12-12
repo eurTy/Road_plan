@@ -8,7 +8,6 @@ import { isCyclingMode } from '@shared/route-choices'
 import { FERRY_LABELS, ferryStatus } from '@shared/route-ferry'
 import type { Coord, RouteAlternative, RouteLeg } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
-import { ReviewDot } from './CorridorChoice'
 import { badgeDiameter, hitWidth, placeRouteBadges, type BadgeBranch, type BadgeSlot } from './route-badge-layout'
 
 type Palette = typeof CYCLING_ROUTE_PALETTE[keyof typeof CYCLING_ROUTE_PALETTE]
@@ -64,10 +63,9 @@ function ChoiceBadge({ map, badge, slot, opened, setDetail }: {
   const water = ferryStatus(choice.path)
   const trip = choice.providerTrip
   const details = [trip && '高德原报 ' + (trip.reportedDistanceM / 1000).toFixed(2) + ' km',
-    trip && (trip.connectedDistanceM == null ? '接驳后里程待核' : '接驳后 ' + (trip.connectedDistanceM / 1000).toFixed(2) + ' km'),
-    choice.reviewOnly && (choice.path.warning || '通行待核'), water && FERRY_LABELS[water],
-    choice.roadRef && '沿 ' + choice.roadRef, choice.bypass && '绕开待核桥隧',
-    !choice.reviewOnly && Math.abs(difference) >= 10 && '比原路线' + (difference > 0 ? '多 ' : '少 ') + distanceChange].filter(Boolean).join(' · ')
+    trip?.connectedDistanceM != null && '接驳后 ' + (trip.connectedDistanceM / 1000).toFixed(2) + ' km',
+    water && FERRY_LABELS[water], choice.roadRef && '沿 ' + choice.roadRef,
+    Math.abs(difference) >= 10 && '比原路线' + (difference > 0 ? '多 ' : '少 ') + distanceChange].filter(Boolean).join(' · ')
   const diameter = badgeDiameter(number)
   const radius = diameter / 2
   const away = Math.abs(offset[0]) > Math.abs(offset[1])
@@ -84,8 +82,7 @@ function ChoiceBadge({ map, badge, slot, opened, setDetail }: {
       <button type="button" ref={buttonRef} data-move-handle="" onPointerDown={cancelTimer}
         data-testid="route-choice-badge" data-choice-id={choice.id} data-leg-id={leg.id}
         data-choice-source={choice.source}
-        data-review-only={choice.reviewOnly || undefined}
-        aria-label={(choice.reviewOnly ? '待核路线 ' : '路线方案 ') + number} aria-pressed={selected} aria-expanded={opened}
+        aria-label={'路线方案 ' + number} aria-pressed={selected} aria-expanded={opened}
         onPointerEnter={(e) => {
           if (e.pointerType === 'touch') return
           cancelTimer()
@@ -98,7 +95,7 @@ function ChoiceBadge({ map, badge, slot, opened, setDetail }: {
           const rect = map.getCanvas().getBoundingClientRect()
           useAppStore.getState().selectRouteAlternative(leg.id, choice.id,
             { x: event.clientX - rect.left, y: event.clientY - rect.top })
-          setDetail(choice.reviewOnly ? 'dismiss' : 'pin')
+          setDetail('pin')
         }}
         className="relative grid cursor-pointer place-items-center rounded-full border-0 bg-transparent p-0 focus-visible:outline-2"
         style={{ width: hitWidth(number), height: 24 }}>
@@ -106,7 +103,6 @@ function ChoiceBadge({ map, badge, slot, opened, setDetail }: {
           className={`pointer-events-none relative grid place-items-center rounded-full border border-white/75 text-[10px] font-semibold leading-none shadow-sm tabular-nums ${selected ? 'bg-ink/90 text-workspace ring-1 ring-workspace' : 'bg-workspace text-ink'}`}
           style={{ width: diameter, height: 16 }}>
           {number}
-          {choice.reviewOnly && <ReviewDot choice={choice} className="absolute -right-0.5 -top-0.5 ring-1 ring-panel" />}
         </span>
       </button>
       {opened && <div data-testid="route-choice-info" role="status"
@@ -132,8 +128,8 @@ export function MapRouteChoices({ map, legs, crs, enabled, interactive, styleEpo
       const choices = leg.review?.alternatives
       if (leg.isPending || !choices?.length || !isCyclingMode(leg.mode)) continue
       const palette = CYCLING_ROUTE_PALETTE[leg.mode]
-      const addLine = (choiceId: string, coordinates: Coord[], distanceM: number, pending = false) => features.push({
-        type: 'Feature', properties: { legId: leg.id, choiceId, color: pending ? '#fbbf24' : palette.pale, outline: pending ? '#92400e' : palette.outline, distanceM, reviewOnly: pending },
+      const addLine = (choiceId: string, coordinates: Coord[], distanceM: number) => features.push({
+        type: 'Feature', properties: { legId: leg.id, choiceId, color: palette.pale, outline: palette.outline, distanceM },
         geometry: { type: 'LineString', coordinates: coordinates.map(([x, y]) => [x, y]) }
       })
       const original = leg.originalPath ?? leg
@@ -145,7 +141,7 @@ export function MapRouteChoices({ map, legs, crs, enabled, interactive, styleEpo
       const frequency = new Map<string, number>()
       for (const keys of edges) for (const edge of new Set(keys)) frequency.set(edge, (frequency.get(edge) ?? 0) + 1)
       for (const [index, choice] of choices.entries()) {
-        if (choice.id !== leg.selectedAlternativeId) addLine(choice.id, choice.path.coordinates, choice.path.distanceM, choice.reviewOnly)
+        if (choice.id !== leg.selectedAlternativeId) addLine(choice.id, choice.path.coordinates, choice.path.distanceM)
         const [x, y] = transformLineCoordsForDisplay([choice.anchor], crs)[0]
         const branch = edges[index].flatMap((key, i) => originalEdges.has(key) ? [] : [{ key, i }])
         const unique = branch.filter(({ key }) => frequency.get(key) === 1)

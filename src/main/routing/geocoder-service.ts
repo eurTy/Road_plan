@@ -13,6 +13,22 @@ const NOMINATIM_URL = 'https://nominatim.openstreetmap.org/search'
 const PHOTON_URL = 'https://photon.komoot.io/api/'
 const AMAP_TEXT_URL = 'https://restapi.amap.com/v3/place/text'
 
+const lastRequest = new Map<string, number>()
+
+// Coordinate forward searches and reverse lookups to respect each service's request rate.
+export async function geocoderFetch(url: string, init: RequestInit, allowed = () => true) {
+  const host = new URL(url).hostname
+  const interval = host === 'nominatim.openstreetmap.org' ? 1100 : host === 'photon.komoot.io' ? 500 : 300
+  while (true) {
+    if (init.signal?.aborted || !allowed()) throw new Error('地名查询已取消')
+    const wait = (lastRequest.get(host) ?? -Infinity) + interval - performance.now()
+    if (wait <= 0) break
+    await new Promise(resolve => setTimeout(resolve, Math.ceil(wait)))
+  }
+  lastRequest.set(host, performance.now())
+  return fetchWithProxy(url, { ...init, redirect: 'error' })
+}
+
 /**
  * Parses direct coordinate strings such as "24.6397, 118.0686" or "118.0686 24.6397".
  * Returns empty array if the query is not a coordinate pair.
@@ -78,7 +94,7 @@ async function searchAmap(query: string, amapKey: string, limit: number): Promis
     extensions: 'base',
     key: amapKey
   })
-  const res = await fetchWithProxy(`${AMAP_TEXT_URL}?${params.toString()}`, {
+  const res = await geocoderFetch(`${AMAP_TEXT_URL}?${params.toString()}`, {
     signal: AbortSignal.timeout(8000)
   })
   if (!res.ok) return []
@@ -134,7 +150,7 @@ async function searchNominatim(query: string, options?: SearchPlaceOptions): Pro
     const [minLon, minLat, maxLon, maxLat] = options.bbox
     params.set('viewbox', `${minLon},${maxLat},${maxLon},${minLat}`)
   }
-  const res = await fetchWithProxy(`${NOMINATIM_URL}?${params.toString()}`, {
+  const res = await geocoderFetch(`${NOMINATIM_URL}?${params.toString()}`, {
     headers: {
       'User-Agent': 'RoadPlanStudio/1.0 (desktop-route-planner)'
     },
@@ -192,7 +208,7 @@ async function searchPhoton(query: string, options?: SearchPlaceOptions): Promis
     params.set('lon', String(options.center[0]))
     params.set('lat', String(options.center[1]))
   }
-  const res = await fetchWithProxy(`${PHOTON_URL}?${params.toString()}`, {
+  const res = await geocoderFetch(`${PHOTON_URL}?${params.toString()}`, {
     headers: { 'User-Agent': 'RoadPlanStudio/1.0' },
     signal: AbortSignal.timeout(8000)
   })

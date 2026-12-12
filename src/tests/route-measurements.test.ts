@@ -51,7 +51,7 @@ describe('confirmed route metrics and profiles', () => {
     ] })
     expect(footprintDraftRuns(mixed)).toMatchObject([
       { startIndex: 0, endIndex: 1, kind: 'cycling', roadRole: 'main' },
-      { startIndex: 1, endIndex: 2, kind: 'ferry', roadRole: 'ferry', note: '轮渡 · 携车待核' },
+      { startIndex: 1, endIndex: 2, kind: 'ferry', roadRole: 'ferry', note: '轮渡 · 携车条件未知' },
       { startIndex: 2, endIndex: 3, kind: 'cycling', roadRole: 'main' }
     ])
     expect(footprintDraftRuns(leg({ mode: 'ferry' }))).toMatchObject([{ kind: 'survey', roadRole: 'unknown' }])
