@@ -1,6 +1,6 @@
 {
   "name": "roadplan-studio",
-  "version": "1.0.5",
+  "version": "1.1.0",
   "description": "RoadPlan Studio (迹路工作台) - Windows 2-in-1 Route Planner & Personal Footprint Workbench",
   "main": "./out/main/index.js",
   "author": "RoadPlan Studio",

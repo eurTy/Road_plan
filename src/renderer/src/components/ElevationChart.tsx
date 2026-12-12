@@ -24,9 +24,22 @@ import { useAppStore } from '../store/useAppStore'
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Filler, Tooltip)
 
-const profileColor = '#c6cbd3'
-const gradeColor = '#e2ad5d'
-const focusColor = '#f3f4f6'
+function chartPalette() {
+  const style = getComputedStyle(document.documentElement)
+  const token = (name: string) => style.getPropertyValue(name).trim()
+  return {
+    profileColor: token('--profile'), focusColor: token('--color-ink'), gradeColor: token('--warn'),
+    text: token('--color-muted'), surface: token('--color-workspace'), grid: token('--key-edge')
+  }
+}
+
+export function ElevationHeading() {
+  const legs = useAppStore(s => s.legs)
+  const distanceM = measureCompletedRoutes(legs).distanceM
+  return <span className="shrink-0 text-[13px] font-semibold tabular-nums">
+    海拔与坡度{distanceM > 0 && ` (${(distanceM / 1000).toFixed(1)} km)`}
+  </span>
+}
 
 export interface SteepBandItem {
   legIndex: number
@@ -89,7 +102,7 @@ interface OverlayPluginData {
   steepBands: SteepBandItem[]
   focusedRisk: FocusedRiskHighlight | null
   profiles: ElevationSample[][]
-  theme: 'dark' | 'light'
+  palette: ReturnType<typeof chartPalette>
 }
 
 export const ElevationHeaderBadges: React.FC = () => {
@@ -139,7 +152,7 @@ export const ElevationHeaderBadges: React.FC = () => {
             onClick={() => setPopoverOpen((v) => !v)}
             title="点击展开或收起全部陡坡明细列表"
             aria-expanded={popoverOpen}
-            className="flex h-6 shrink-0 items-center gap-1.5 rounded-full bg-white/5 px-2 text-[11px] tabular-nums text-ink/80 hover:bg-hover aria-expanded:bg-hover aria-expanded:text-ink"
+            className="flex h-6 shrink-0 items-center gap-1.5 rounded-full bg-panel px-2 text-[11px] tabular-nums text-ink/80 hover:bg-hover aria-expanded:bg-hover aria-expanded:text-ink"
           >
             <span className="ui-dot is-warning" aria-hidden="true" />
             <span>
@@ -158,7 +171,7 @@ export const ElevationHeaderBadges: React.FC = () => {
               data-testid="elevation-steep-popover"
               className="ui-glass absolute bottom-full left-0 z-40 mb-2 flex max-h-60 w-80 flex-col overflow-hidden max-md:w-64"
             >
-              <div className="flex items-center justify-between border-b border-white/[0.07] py-1 pl-3 pr-1 text-xs font-medium">
+              <div className="flex items-center justify-between border-b border-line py-1 pl-3 pr-1 text-xs font-medium">
                 <span>陡坡明细 <span className="ml-1 text-muted">{steepBands.length} 处</span></span>
                 <button
                   type="button"
@@ -179,7 +192,7 @@ export const ElevationHeaderBadges: React.FC = () => {
                     <div
                       key={`elev_steep_${band.legIndex}_${idx}`}
                       className={`flex items-center rounded-md pr-0.5 ${
-                        isActive ? 'bg-white/10' : 'hover:bg-hover'
+                        isActive ? 'bg-hover' : 'hover:bg-hover'
                       }`}
                     >
                       <button
@@ -209,7 +222,7 @@ export const ElevationHeaderBadges: React.FC = () => {
                         }}
                         title="确认已知悉，打勾消除此警示"
                         aria-label="消除此陡坡警示"
-                        className="ui-icon-btn hover:bg-white/10"
+                        className="ui-icon-btn hover:bg-hover"
                       >
                         <Check size={14} />
                       </button>
@@ -224,7 +237,7 @@ export const ElevationHeaderBadges: React.FC = () => {
       {focusedRisk && (
         <span
           data-testid="elevation-focused-pill"
-          className="flex h-6 min-w-0 max-w-sm items-center gap-1.5 rounded-full bg-white/5 pl-2 text-[11px] tabular-nums text-ink/80"
+          className="flex h-6 min-w-0 max-w-sm items-center gap-1.5 rounded-full bg-panel pl-2 text-[11px] tabular-nums text-ink/80"
         >
           <span className={`ui-dot ${focusedRisk.kind === 'contraflow' ? 'is-danger' : 'is-warning'}`} aria-hidden="true" />
           <span className="truncate" title={focusedRisk.label}>
@@ -248,6 +261,8 @@ export const ElevationHeaderBadges: React.FC = () => {
 export const ElevationChart: React.FC = () => {
   const legs = useAppStore((s) => s.legs)
   const theme = useAppStore((s) => s.theme)
+  const palette = useMemo(chartPalette, [theme])
+  const { profileColor, focusColor, gradeColor } = palette
   const focus = useAppStore((s) => s.focusedRisk)
   const measurements = measureCompletedRoutes(legs)
   const focusedRisk = focus && measuredRiskSpan(focus, measurements) || null
@@ -270,9 +285,9 @@ export const ElevationChart: React.FC = () => {
     steepBands,
     focusedRisk,
     profiles: measurements.profiles,
-    theme
+    palette
   })
-  overlayRef.current = { steepBands, focusedRisk, profiles: measurements.profiles, theme }
+  overlayRef.current = { steepBands, focusedRisk, profiles: measurements.profiles, palette }
 
   const overlayPlugin = useMemo<Plugin<'line'>>(
     () => ({
@@ -305,7 +320,7 @@ export const ElevationChart: React.FC = () => {
           const fLeft = Math.max(chartArea.left, Math.min(rawLeft, center - minWidth / 2))
           const fRight = Math.min(chartArea.right, Math.max(rawRight, center + minWidth / 2))
           const fWidth = Math.max(8, fRight - fLeft)
-          ctx.fillStyle = 'rgba(243, 244, 246, 0.14)'
+          ctx.fillStyle = overlayRef.current.palette.grid
           ctx.fillRect(fLeft, chartArea.top, fWidth, chartArea.bottom - chartArea.top)
         }
         ctx.restore()
@@ -314,7 +329,7 @@ export const ElevationChart: React.FC = () => {
         const {
           steepBands: bands,
           focusedRisk: focused,
-          profiles
+          profiles, palette: { focusColor, surface, grid }
         } = overlayRef.current
         const { ctx, chartArea, scales } = chart
         const xScale = scales.x
@@ -335,7 +350,7 @@ export const ElevationChart: React.FC = () => {
             if (pillLeft <= lastTagRight + 16) continue
             lastTagRight = pillLeft + textW
 
-            ctx.fillStyle = 'rgba(39, 42, 48, 0.95)'
+            ctx.fillStyle = surface
             ctx.beginPath()
             ctx.roundRect(pillLeft, chartArea.top + 2, textW, 16, 4)
             ctx.fill()
@@ -379,7 +394,7 @@ export const ElevationChart: React.FC = () => {
           ctx.arc(midX, midY, 8, 0, Math.PI * 2)
           ctx.fill()
 
-          ctx.fillStyle = '#141518'
+          ctx.fillStyle = surface
           ctx.strokeStyle = focusColor
           ctx.lineWidth = 2
           ctx.beginPath()
@@ -397,8 +412,8 @@ export const ElevationChart: React.FC = () => {
           )
           const tagY = midY - 24 > chartArea.top + 2 ? midY - 24 : Math.min(chartArea.bottom - 20, midY + 10)
 
-          ctx.fillStyle = 'rgba(29, 31, 35, 0.96)'
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.07)'
+          ctx.fillStyle = surface
+          ctx.strokeStyle = grid
           ctx.lineWidth = 1
           ctx.beginPath()
           ctx.roundRect(tagX, tagY, tagW, 17, 4)
@@ -436,12 +451,19 @@ export const ElevationChart: React.FC = () => {
         })),
         fill: true,
         borderColor: profileColor,
-        backgroundColor: 'rgba(198, 203, 211, 0.11)',
-        borderWidth: 1.75,
+        backgroundColor: ({ chart }: { chart: Chart }) => {
+          const area = chart.chartArea
+          if (!area) return 'transparent'
+          const gradient = chart.ctx.createLinearGradient(0, area.top, 0, area.bottom)
+          gradient.addColorStop(0, profileColor + '99')
+          gradient.addColorStop(1, profileColor + '05')
+          return gradient
+        },
+        borderWidth: 2,
         pointRadius: ({ dataIndex }: { dataIndex: number }) =>
           sampled[dataIndex] && !sampled[dataIndex - 1] && !sampled[dataIndex + 1] ? 3 : 0,
         pointHoverRadius: 4,
-        tension: 0,
+        cubicInterpolationMode: 'monotone' as const,
         spanGaps: false,
         segment: {
           borderColor: (ctx: { p0DataIndex: number; p1DataIndex: number }) => {
@@ -505,8 +527,10 @@ export const ElevationChart: React.FC = () => {
     plugins: {
       legend: { display: false },
       tooltip: {
-        backgroundColor: 'rgba(27, 29, 33, 0.96)',
-        borderColor: 'rgba(255, 255, 255, 0.07)',
+        backgroundColor: palette.surface,
+        titleColor: focusColor,
+        bodyColor: palette.text,
+        borderColor: palette.grid,
         borderWidth: 1,
         displayColors: false,
         padding: 8,
@@ -535,20 +559,24 @@ export const ElevationChart: React.FC = () => {
         min: 0,
         max: maxDistKm > 0 ? maxDistKm : 1,
         ticks: {
-          maxTicksLimit: 8,
+          maxTicksLimit: 5,
+          maxRotation: 0,
           callback: (val: string | number) => `${Number(val).toFixed(1)} km`,
-          color: theme === 'dark' ? '#959ba6' : '#bac0ca',
+          color: palette.text,
           font: { size: 10 }
         },
-        grid: { display: false }
+        grid: { color: palette.grid, drawTicks: false },
+        border: { dash: [3, 4] }
       },
       y: {
         ticks: {
-          color: theme === 'dark' ? '#959ba6' : '#bac0ca',
+          maxTicksLimit: 5,
+          callback: (val: string | number) => `${val}m`,
+          color: palette.text,
           font: { size: 10 }
         },
         grid: {
-          color: 'rgba(255, 255, 255, 0.07)'
+          color: palette.grid, drawTicks: false
         }
       }
     }

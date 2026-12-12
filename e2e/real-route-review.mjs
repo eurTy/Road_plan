@@ -291,6 +291,11 @@ async function mapClick(win, coord, { choiceId, firstWaypoint = false } = {}) {
   return true
 }
 
+async function openLegDetails(win, index) {
+  const details = win.getByTestId('leg-routing-details-' + index).locator('details')
+  if (await details.count() && !await details.evaluate(el => el.open)) await details.locator('summary').click()
+}
+
 async function clickPaleLine(win, line, otherLines) {
   const coords = line.geometry.coordinates, stride = Math.max(1, Math.floor((coords.length - 1) / 65))
   const points = []
@@ -769,6 +774,7 @@ async function testRandomRoutes(app, win, test) {
         const before = await app.evaluate(() => ({ count: globalThis.sampledRoadResponses.length,
           graph: globalThis.graphRequests, amap: globalThis.routeReviewMeasures.length }))
         const priorStats = measureNative && (await legacyRoutingStatus(win)).workerStats
+        await openLegDetails(win, 0)
         const legSelect = win.locator('select[data-leg-mode]').first()
         if (await legSelect.count()) await legSelect.selectOption(requested)
         else await selectStrategy(win, requested)
@@ -1017,8 +1023,7 @@ async function testFerryCrossing(app, win, { name, points, origin }) {
   }))
   save(name+'-ui-results.json',report)
   await overview()
-  const details = win.getByTestId('leg-routing-details-' + crossingIndex).locator('details')
-  if (await details.count() && !await details.evaluate((el) => el.open)) await details.locator('summary').click()
+  await openLegDetails(win, crossingIndex)
   if (offer.length && !status.length) await win.getByTestId(offerId).click()
   if (!await win.getByTestId(statusId).count()) throw Error(name+': no ferry/default alternative offered')
   const piers = win.getByTestId(statusId).getByRole('button')
@@ -1237,6 +1242,8 @@ async function testCase(app, win, test) {
     await badge(first).click()
     await win.getByTestId('route-choice-info').waitFor()
     const totalBefore = await win.getByTestId('plan-distance').innerText()
+    const layers = win.getByRole('button', { name: '图层叠加控制' })
+    await layers.click()
     await win.getByRole('button', { name: '隐藏备选', exact: true }).click()
     await waitForData(async () => (await getLines(win)).pale.length === 0 && await badges.count() === 0 &&
       await win.getByTestId('route-choice-info').count() === 0, 5000, 'Hide all pale paths, badges and open details')
@@ -1244,6 +1251,7 @@ async function testCase(app, win, test) {
     assert.equal(await win.getByTestId('plan-distance').innerText(), totalBefore)
     await screenshot('badges-hidden')
     await win.getByRole('button', { name: '显示备选', exact: true }).click()
+    await layers.click()
     await waitForData(async () => (await getLines(win)).pale.length === changed.pale.length && await badges.count() > 0,
       5000, 'Show the same recommendations again')
     assert.deepEqual((await getLines(win)).active, changed.active)
@@ -1331,6 +1339,7 @@ async function testCase(app, win, test) {
     const before = await getLines(win), countBefore = await app.evaluate(() => globalThis.computations.length)
     const untouched = (map) => map.active.filter((f) => f.properties.legIndex !== 1)
     const choiceBefore = before.pale.map((f) => [f.properties.legId, f.properties.choiceId, f.properties.distanceM])
+    await openLegDetails(win, 1)
     const retry = win.getByTestId('retry-leg-1')
     const pending = win.locator('[data-testid="retry-leg-1"][aria-busy="true"]').waitFor({ state: 'attached', timeout: 15000 })
     await retry.click()

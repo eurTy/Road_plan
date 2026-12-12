@@ -33,7 +33,7 @@ export function CorridorChoice({ legId, choice, popup }: { legId: string; choice
   const current = selected ? leg.originalPath : leg
   const path = built.path
   const pending = path.risks?.filter(r => r.access === 'unverified') ?? []
-  return <div data-testid="corridor-result" className="mt-1.5 space-y-0.5 rounded-md bg-white/[0.04] px-2 py-1.5 text-[11px] leading-4 tabular-nums">
+  return <div data-testid="corridor-result" className="mt-1.5 space-y-0.5 rounded-md bg-panel px-2 py-1.5 text-[11px] leading-4 tabular-nums">
     <p className="font-medium text-ink">3D 路网 · {(path.distanceM / 1000).toFixed(2)} km · 爬升 {Math.round(path.ascentM)} m</p>
     {current && <p>比{selected ? '原线' : '主线'} {signed((path.distanceM - current.distanceM) / 1000, 2)} km ·
       {current.auditIncomplete ? ' 爬升不可比' : ' 爬升 ' + signed(path.ascentM - current.ascentM) + ' m'}</p>}

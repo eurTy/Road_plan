@@ -76,7 +76,7 @@ export function RouteReviewCard({ legId, review }: { legId: string; review: Rout
               onClick={() => select(legId, choice.id)}
               className="group/choice flex min-h-7 w-full items-center justify-between gap-1.5 text-left text-ink">
               <span className="min-w-0 text-[11px] tabular-nums [overflow-wrap:anywhere]">{name} · {distance}</span>
-              <span className="ui-key inline-flex shrink-0 items-center gap-1.5 rounded-md bg-hover px-2 py-0.5 text-[11px] group-hover/choice:bg-white/10">
+              <span className="ui-key inline-flex shrink-0 items-center gap-1.5 rounded-md bg-hover px-2 py-0.5 text-[11px] group-hover/choice:bg-hover">
                 {choice.reviewOnly && <ReviewDot choice={choice} />}
                 {choice.reviewOnly ? '待核' : selected === choice.id ? '已选中' : '切换'}
               </span>
@@ -92,7 +92,7 @@ export function RouteReviewCard({ legId, review }: { legId: string; review: Rout
             aria-describedby={details.size ? tooltipId : undefined} className="group/check relative rounded focus-visible:outline">
             {CHECK_LABELS[status]}
             {details.size > 0 && <span id={tooltipId} role="tooltip"
-              className="pointer-events-none absolute bottom-full left-0 z-20 mb-1 hidden w-max max-w-44 whitespace-normal rounded-md border border-white/[0.07] bg-hover px-2 py-1 text-ink shadow-lg group-hover/check:block group-focus/check:block">
+              className="pointer-events-none absolute bottom-full left-0 z-20 mb-1 hidden w-max max-w-44 whitespace-normal rounded-md border border-line bg-workspace px-2 py-1 text-ink shadow-lg group-hover/check:block group-focus/check:block">
               {[...details].join(' · ')}
             </span>}
           </span>

@@ -103,7 +103,7 @@ function ChoiceBadge({ map, badge, slot, opened, setDetail }: {
         className="relative grid cursor-pointer place-items-center rounded-full border-0 bg-transparent p-0 focus-visible:outline-2"
         style={{ width: hitWidth(number), height: 24 }}>
         <span data-route-choice-symbol="" aria-hidden="true"
-          className={`pointer-events-none relative grid place-items-center rounded-full border border-white/75 text-[10px] font-semibold leading-none shadow-sm tabular-nums ${selected ? 'bg-ink/90 text-workspace ring-1 ring-workspace' : 'bg-panel/80 text-ink'}`}
+          className={`pointer-events-none relative grid place-items-center rounded-full border border-white/75 text-[10px] font-semibold leading-none shadow-sm tabular-nums ${selected ? 'bg-ink/90 text-workspace ring-1 ring-workspace' : 'bg-workspace text-ink'}`}
           style={{ width: diameter, height: 16 }}>
           {number}
           {choice.reviewOnly && <ReviewDot choice={choice} className="absolute -right-0.5 -top-0.5 ring-1 ring-panel" />}

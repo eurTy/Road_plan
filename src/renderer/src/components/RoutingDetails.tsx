@@ -63,12 +63,12 @@ export function LegRouteSource({ leg, index, risks = leg.risks ?? [], children }
   const detailId = `leg-diagnostics-${index}`
   return <div data-testid={`leg-routing-details-${index}`} className="text-xs leading-5 text-muted">
     <details data-testid={leg.review && hasProviderReview(leg.review) ? 'route-review' : undefined} className="group/leg">
-      <summary className="relative flex min-h-6 cursor-pointer list-none flex-wrap items-center gap-x-1 rounded pr-4 text-[11px] hover:text-ink"
+      <summary className="relative flex min-h-6 cursor-pointer list-none items-center gap-x-1.5 whitespace-nowrap rounded pr-4 text-xs hover:text-ink"
         aria-label="本次算路详情">
-        <span>
+        <span className="min-w-0 truncate">
           {online && <span data-testid={`leg-online-brouter-${index}`}>在线 BRouter</span>}
-          {local && <span data-testid={`leg-local-brouter-${index}`} title={coverage ? '本地离线 BRouter · ' + coverage : undefined}>
-            {online && ' + '}{coverage || '本地离线 BRouter'}</span>}
+          {local && <span data-testid={`leg-local-brouter-${index}`} title={coverage ? '本地离线 BRouter · ' + coverage : '本地离线 BRouter'}>
+            {online && ' + '}本地 BRouter{coverage && !notice && !alternatives && ' · ' + coverage}</span>}
           {go && <span data-testid={`leg-local-go-${index}`}>{(online || local) && ' + '}本地 Go</span>}
           {amap && <span data-testid={fallback ? `leg-amap-fallback-${index}` : undefined}
             title={fallback ? '高德普通自行车算路，采用高德的骑行策略' : undefined}>
@@ -93,6 +93,7 @@ export function LegRouteSource({ leg, index, risks = leg.risks ?? [], children }
           </button>
           <div id={detailId} hidden={!showLog} className="mt-1 break-words rounded-md bg-workspace px-2.5 py-2 text-[11px] tabular-nums">
             {leg.selectedAlternativeId && d && <p>已切换备选，以下为原算路记录</p>}
+            {coverage && <p>本地离线 BRouter · {coverage}</p>}
             {d && <p>{policies[d.policy]}{d.downloaded && ' · 已补图'}</p>}
             {d?.timings && <p>首线 {d.timings.firstRouteVisibleMs} ms{!leg.reviewPending && ' · 全程 ' + d.timings.finalReviewMs + ' ms'}
               {' · 高德 ' + d.timings.amapRequests + ' 次 · 复用 ' + d.timings.amapReuses + ' 次'}</p>}
@@ -146,7 +147,7 @@ export function OnlineProbe({ online, disabled }: { online: NonNullable<LocalRou
       setBusy(false)
     }
   }
-  return <div className="space-y-1.5 rounded-lg border border-white/[0.07] bg-panel p-3">
+  return <div className="space-y-1.5 rounded-lg border border-line bg-panel p-3">
     <div className="flex items-center justify-between gap-2">
       <select aria-label="测试服务" value={target} disabled={busy || disabled}
         className="rounded-md bg-hover px-2 py-1.5 text-ink" onChange={(e) => { setTarget(e.target.value as BRouterTarget); setNow(Date.now()) }}>
@@ -154,7 +155,7 @@ export function OnlineProbe({ online, disabled }: { online: NonNullable<LocalRou
         {online.backupUrl && <option value="backup">备用 BRouter</option>}
       </select>
       <button type="button" onClick={() => void test()} disabled={busy || disabled || seconds > 0 || !address}
-        className="ui-key rounded-md bg-hover px-2.5 py-1.5 font-medium text-ink hover:bg-white/10 disabled:opacity-50">
+        className="ui-key rounded-md bg-panel px-2.5 py-1.5 font-medium text-ink hover:bg-hover disabled:opacity-50">
         {busy ? '测试中…' : '测试在线 BRouter'}{!busy && seconds > 0 && ' (' + seconds + 's)'}</button>
     </div>
     <p className="break-all text-ink">{address}</p>

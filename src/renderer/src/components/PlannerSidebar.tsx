@@ -6,7 +6,6 @@
  */
 import React, { useEffect, useState } from 'react'
 import {
-  ArrowUpRight,
   ArrowUpDown,
   Ban,
   Check,
@@ -16,9 +15,8 @@ import {
   Edit3,
   FileClock,
   GitMerge,
+  Ellipsis,
   GripVertical,
-  Milestone,
-  Mountain,
   Pencil,
   Plus,
   Redo2,
@@ -27,6 +25,8 @@ import {
   Undo2,
   X
 } from 'lucide-react'
+import type { Map as RoadMap } from 'maplibre-gl'
+import { isPointInChinaLabelZone, resolveLocalizedFeatureName } from '@shared/map-style'
 import { wgs84ToGcj02Coord } from '@shared/coords'
 import { crossingRequiresExportReview, navigationExportIssue, navigationExportReviewCrossings, resolveRiskDistanceSpan, routeAccessHold, ROUTE_LEG_LIMIT_M, ROUTE_LEG_LIMIT_MESSAGE } from '@shared/geo'
 import { footprintDraftRuns, measureCompletedRoutes, measuredRiskSpan } from '@shared/route-measurements'
@@ -34,15 +34,15 @@ import { ferryStatus } from '@shared/route-ferry'
 import { canPrepareRoutingCoverage, isCyclingMode, lacksRoutingCoverage } from '@shared/route-choices'
 import { LegFerry } from './LegFerry'
 import { CUE_TYPE_META, inferCueTypeFromText } from '@shared/opacity'
-import type { CuePoint, CyclingMode, RouteLeg, RouteRiskSegment, RoutingIssue, RoutingMode } from '@shared/types'
+import type { CuePoint, CyclingMode, RouteLeg, RouteRiskSegment, RouteWaypoint, RoutingIssue, RoutingMode } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
 import { LegRouteSource } from './RoutingDetails'
 import { RouteReviewCard } from './RouteReviewCard'
 
 const STRATEGIES = [
-  { mode: 'cycle-main', label: '大路优先', icon: Milestone },
-  { mode: 'cycle-low-climb', label: '最小爬坡', icon: Mountain },
-  { mode: 'cycle-shortest', label: '最近距离', icon: ArrowUpRight }
+  { mode: 'cycle-main', label: '大路优先' },
+  { mode: 'cycle-low-climb', label: '最小爬坡' },
+  { mode: 'cycle-shortest', label: '最近距离' }
 ] as const
 
 const LEG_LABELS: Record<RoutingMode, string> = {
@@ -89,6 +89,42 @@ function legStatus(leg: RouteLeg, measured: ReturnType<typeof measureCompletedRo
   if (!measured.hasPath) return leg.isPending || exceedsSegmentLimit(leg) ? '' : failureLabel(leg)
   const distance = (measured.distanceM / 1000).toFixed(2) + ' km'
   return measured.complete ? distance : '已算 ' + distance + ' · ' + failureLabel(leg)
+}
+
+function StopTitle({ stop }: { stop: RouteWaypoint }) {
+  const { label, lon, lat } = stop
+  const [street, setStreet] = useState('')
+  const crs = useAppStore(s => s.getActiveBasemap().crs)
+  useEffect(() => {
+    setStreet('')
+    if (label) return
+    const map = (window as Window & { __roadplanMap?: RoadMap }).__roadplanMap
+    if (!map || map.getZoom() < 14) return
+    const resolve = () => {
+      if (map.getZoom() < 14) return
+      const [x, y] = crs === 'GCJ02' ? wgs84ToGcj02Coord([lon, lat]) : [lon, lat]
+      const p = map.project([x, y])
+      const canvas = map.getCanvas()
+      if (p.x < 0 || p.y < 0 || p.x > canvas.clientWidth || p.y > canvas.clientHeight) return
+      const names = new Set<string>()
+      for (const f of map.queryRenderedFeatures(p)) {
+        if (f.sourceLayer !== 'transportation' && f.sourceLayer !== 'transportation_name') continue
+        const name = resolveLocalizedFeatureName(f.properties, isPointInChinaLabelZone(lon, lat))
+        if (name) names.add(name)
+      }
+      if (names.size === 1) setStreet([...names][0])
+    }
+    if (map.loaded()) resolve()
+    else {
+      map.once('idle', resolve)
+      return () => { map.off('idle', resolve) }
+    }
+  }, [label, lon, lat, crs])
+
+  const name = label || street
+  return <span title={[name, lat + ', ' + lon].filter(Boolean).join(' · ')} className="block truncate">
+    {name || <span className="text-xs font-semibold tabular-nums">{lat.toFixed(5)}, {lon.toFixed(5)}</span>}
+  </span>
 }
 
 function LegStrategy({ leg, index }: { leg: RouteLeg; index: number }) {
@@ -288,6 +324,7 @@ export const PlannerSidebar: React.FC = () => {
   const setActiveModal = useAppStore((s) => s.setActiveModal)
   const pushToast = useAppStore((s) => s.pushToast)
 
+  const [manageOpen, setManageOpen] = useState(false)
   const [cueName, setCueName] = useState('')
   const [cueType, setCueType] = useState<CuePoint['type']>('water')
   const [manualCueType, setManualCueType] = useState(false)
@@ -473,161 +510,64 @@ export const PlannerSidebar: React.FC = () => {
   const exportHint = hasAccessHold ? '桥隧通行受限，请先处理或导出 GeoJSON 草稿。' : '导出时需核验待确认的桥隧。'
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-workspace text-xs text-ink">
-      {/* Route name and measured totals */}
-      <div className="shrink-0 space-y-2 border-b border-white/[0.07] px-3.5 pb-2 pt-3">
-        <div className="flex items-center gap-2">
-          <input
-            value={routeName}
-            onChange={(e) => setRouteName(e.target.value)}
-            aria-label="路书名称"
-            className="-ml-1 min-w-0 flex-1 rounded bg-transparent px-1 py-1 text-[15px] font-semibold tracking-tight placeholder:text-muted hover:bg-panel focus:bg-panel"
-            placeholder="输入路书名称..."
-          />
-          <button type="button" onClick={() => void handleConvertToFootprintDraft()} disabled={!hasCompleted}
-            aria-label="转为历史足迹“待核草线”" title="转为历史足迹“待核草线”" className="ui-icon-btn size-7">
-            <FileClock aria-hidden="true" className="size-4" />
-          </button>
-        </div>
-        <div className="grid grid-cols-[repeat(3,minmax(max-content,1fr))] gap-1 text-[11px] text-muted">
+    <div className="flex h-full min-h-0 flex-col text-xs text-ink">
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3.5 pb-3 pt-4">
+        <div className="plan-totals">
           <div>
             <div>{incomplete ? '已算里程' : hasUnverifiedWater ? '草案里程' : '总里程'}</div>
-            <div data-testid="plan-distance" className="mt-0.5 whitespace-nowrap text-[17px] font-semibold tabular-nums tracking-tight text-ink">
+            <div data-testid="plan-distance" data-long={measurements.distanceM >= 1000000} className="tabular-nums">
               {hasCompleted ? <>{(measurements.distanceM / 1000).toFixed(2)} <span className="text-[11px] font-normal text-muted">km</span></>
                 : qualitySummary.pendingCount && isRouting ? <span className="text-xs">算路中…</span> : '—'}
             </div>
           </div>
           <div>
             <div>{partialElevation ? '已知爬升' : '累计爬升'}</div>
-            <div data-testid="plan-ascent" className="mt-0.5 whitespace-nowrap text-[17px] font-semibold tabular-nums tracking-tight text-ink">
+            <div data-testid="plan-ascent" data-long={measurements.ascentM >= 10000} className="tabular-nums">
               {measurements.profiles.length ? <>+{measurements.ascentM} <span className="text-[11px] font-normal text-muted">m</span></> : '—'}
             </div>
           </div>
           <div>
             <div>{partialElevation ? '已知下降' : '累计下降'}</div>
-            <div data-testid="plan-descent" className="mt-0.5 whitespace-nowrap text-[17px] font-semibold tabular-nums tracking-tight text-ink">
+            <div data-testid="plan-descent" data-long={measurements.descentM >= 10000} className="tabular-nums">
               {measurements.profiles.length ? <>−{measurements.descentM} <span className="text-[11px] font-normal text-muted">m</span></> : '—'}
             </div>
           </div>
         </div>
-        {(notices.length > 0 || riskKinds.length > 0 || dismissedRiskKeys.length > 0) && (
-          <div data-testid="route-quality-bar" className="space-y-1 text-[11px] tabular-nums text-muted">
-            <div className="flex flex-wrap items-center gap-1 whitespace-nowrap">
-              {riskKinds.map((kind) => {
-                const open = expandedRisk === kind
-                const danger = kind === 'contraflow' || displayedRisks.some((items) => items.some((r) => r.kind === kind && r.access === 'prohibited'))
-                return <button key={kind} type="button" data-testid={`sidebar-${kind}-toggle`} aria-expanded={open}
-                  title={`点击展开/收起全程${RISK_LABELS[kind]}明细`}
-                  onClick={() => setExpandedRisk(open ? null : kind)}
-                  className="inline-flex h-6 items-center gap-1 rounded-full bg-panel px-1.5 hover:bg-hover hover:text-ink aria-expanded:bg-hover aria-expanded:text-ink">
-                  <span aria-hidden="true" className={'ui-dot ' + (danger ? 'is-danger' : 'is-warning')} />
-                  {RISK_LABELS[kind]} {qualitySummary[`${kind}Count`]}
-                </button>
-              })}
-              {notices.map(({ label, count, danger, title }) => (
-                <span key={label} title={title} className="inline-flex h-6 items-center gap-1 rounded-full bg-panel px-1.5">
-                  <span aria-hidden="true" className={'ui-dot ' + (danger ? 'is-danger' : label === '待算' ? '' : 'is-warning')} />
-                  {label} {count} 段
-                </span>
-              ))}
-              {dismissedRiskKeys.length > 0 && (
-                <button type="button" data-testid="restore-dismissed-risks-btn"
-                  onClick={() => void restoreDismissedRisks()} title="清除已消除记忆并恢复全部路段风险提示"
-                  className="ml-auto h-6 shrink-0 rounded px-1.5 hover:bg-hover hover:text-ink">
-                  恢复已消除 ({dismissedRiskKeys.length})
-                </button>
-              )}
-            </div>
-            {expandedRisk && riskKinds.includes(expandedRisk) && (
-              <div className="max-h-[min(8rem,16vh)] overflow-y-auto rounded-lg bg-panel px-1.5 py-0.5">
-                {displayedRisks.map((items, index) => {
-                  const risks = items.filter((risk) => risk.kind === expandedRisk)
-                  return risks.length ? <RiskRows key={legs[index].id} risks={risks} index={index} showLeg /> : null
-                })}
-              </div>
-            )}
-          </div>
-        )}
-
-        <div className="space-y-1">
-          <div className="flex items-center justify-between gap-2 text-[11px]">
-            <span className="text-muted">{strategyScope === 'all' && intendedModes.size > 1 ? '骑行策略 · 分段设置' : '骑行策略'}</span>
-            <div role="group" aria-label="策略应用范围" className="flex items-center gap-1">
-              {(['all', 'next'] as const).map((scope) => <button type="button" key={scope} data-strategy-scope={scope}
-                aria-pressed={strategyScope === scope} onClick={() => setStrategyScope(scope)}
-                className="rounded px-1 py-1 text-muted hover:text-ink aria-pressed:font-medium aria-pressed:text-ink">
-                {scope === 'all' ? '全程' : '下一段'}
-              </button>)}
-            </div>
-          </div>
-          <div role="group" aria-label="骑行路线策略" className="ui-segmented">
-            {STRATEGIES.map(({ mode, label, icon: Icon }) => (
+        <div className="mt-4">
+          <div role="group" aria-label="骑行路线策略" className="ui-segmented strategy">
+            {STRATEGIES.map(({ mode, label }) => (
               <button type="button" key={mode} data-cycling-strategy={mode} aria-pressed={selectedStrategy === mode}
                 disabled={allManual} title={allManual ? '当前路书没有可切换的骑行分段' : undefined}
                 onClick={() => strategyScope === 'all' ? void setCyclingStrategy(mode) : setDefaultRoutingMode(mode)}
                 className="h-7 flex-1 px-1 disabled:opacity-45">
-                <Icon aria-hidden="true" className="size-3.5" />{label}
+                {label}
               </button>
             ))}
           </div>
-        </div>
-        <div role="group" aria-label="路线编辑" className="ui-edit-tools grid grid-cols-5 gap-1.5">
-          <button type="button" onClick={undoPlanner} disabled={!undoStack.length}
-            title="撤销 (Ctrl+Z)" aria-label="撤销"><Undo2 className="size-4" /></button>
-          <button type="button" onClick={redoPlanner} disabled={!redoStack.length}
-            title="重做 (Ctrl+Y)" aria-label="重做"><Redo2 className="size-4" /></button>
-          <button type="button" onClick={() => void reverseRoute()} disabled={waypoints.length < 2}
-            title="反转起终点" aria-label="返程"><ArrowUpDown className="size-4" /></button>
-          <button type="button" onClick={clearRoute} disabled={!waypoints.length}
-            title="清空路线" aria-label="清空路线"><Trash2 aria-hidden="true" className="size-4" /></button>
-          <button type="button" onClick={() => setDrawingFreehand(!isDrawingFreehand)}
-            title={freehandLabel} aria-label={freehandLabel} aria-pressed={isDrawingFreehand}><Pencil className="size-4" /></button>
-        </div>
-      </div>
-
-      {/* Waypoints & Legs */}
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3.5 py-3">
-        <div>
-          <div className="mb-1.5 flex min-h-6 items-center justify-between gap-1">
-            <span className="shrink-0 font-medium text-ink">途经点 ({waypoints.length})</span>
-            <div className="flex items-center gap-1 text-[11px] text-muted">
-              {isRouting && <span className="motion-safe:animate-pulse">算路中...</span>}
-              {waypoints.length >= 2 && (
-                <button
-                  onClick={() => {
-                    const next = !insertModeOpen
-                    setInsertModeOpen(next)
-                    if (!next) setPendingInsertLegIndex(null)
-                    if (next) setMergeModeOpen(false)
-                  }}
-                  title="唤醒/隐藏分段插入途经点按钮"
-                  aria-pressed={insertModeOpen || pendingInsertLegIndex !== null}
-                  className="flex h-6 items-center gap-0.5 rounded px-1 hover:bg-hover hover:text-ink aria-pressed:bg-hover aria-pressed:text-ink"
-                >
-                  <Plus className="size-3" /> 插入途经点
-                </button>
-              )}
-              {legs.length >= 2 && (
-                <button
-                  onClick={() => {
-                    const next = !mergeModeOpen
-                    setMergeModeOpen(next)
-                    setSelectedLegIndices([])
-                    if (next) {
-                      setInsertModeOpen(false)
-                      setPendingInsertLegIndex(null)
-                    }
-                  }}
-                  title="合并两段及以上连续路线"
-                  aria-pressed={mergeModeOpen}
-                  className="flex h-6 items-center gap-0.5 rounded px-1 hover:bg-hover hover:text-ink aria-pressed:bg-hover aria-pressed:text-ink"
-                >
-                  <GitMerge className="size-3" /> 合并分段
-                </button>
-              )}
-            </div>
+          <div role="group" aria-label="策略应用范围" className="strategy-scope">
+            {strategyScope === 'all' && intendedModes.size > 1 && <span>分段设置</span>}
+            {(['all', 'next'] as const).map((scope) => <button type="button" key={scope} data-strategy-scope={scope}
+              aria-pressed={strategyScope === scope} onClick={() => setStrategyScope(scope)}
+              className="rounded py-0.5 text-muted hover:text-ink aria-pressed:font-medium aria-pressed:text-ink">
+              {scope === 'all' ? '全程' : '下一段'}
+            </button>)}
           </div>
+        </div>
+        <div role="group" aria-label="路线编辑" className="ui-edit-tools">
+          <button type="button" onClick={undoPlanner} disabled={!undoStack.length}
+            title="撤销 (Ctrl+Z)" aria-label="撤销"><Undo2 className="size-4" />撤销</button>
+          <button type="button" onClick={redoPlanner} disabled={!redoStack.length}
+            title="重做 (Ctrl+Y)" aria-label="重做"><Redo2 className="size-4" />重做</button>
+          <button type="button" onClick={() => void reverseRoute()} disabled={waypoints.length < 2}
+            title="反转起终点" aria-label="返程"><ArrowUpDown className="size-4" />返程</button>
+          <button type="button" onClick={clearRoute} disabled={!waypoints.length}
+            title="清空路线" aria-label="清空路线"><Trash2 aria-hidden="true" className="size-4" />清空</button>
+          <button type="button" onClick={() => setDrawingFreehand(!isDrawingFreehand)}
+            title={freehandLabel} aria-label={freehandLabel} aria-pressed={isDrawingFreehand}><Pencil className="size-4" />手绘</button>
+        </div>
 
+        <div className="py-3">
+          <span className="sr-only">途经点 ({waypoints.length})</span>
           {mergeModeOpen && legs.length >= 2 && (
             <div className="mb-2 space-y-1.5 rounded-lg bg-panel p-2 text-[11px] text-muted">
               <div>选择至少两个相邻路段</div>
@@ -635,7 +575,7 @@ export const PlannerSidebar: React.FC = () => {
                 <button
                   onClick={handleMergeSelected}
                   disabled={selectedLegIndices.length < 2}
-                  className="rounded bg-hover px-2 py-1 font-medium text-ink hover:bg-white/10 disabled:opacity-40"
+                  className="rounded bg-panel px-2 py-1 font-medium text-ink hover:bg-hover disabled:opacity-40"
                 >
                   合并所选 ({selectedLegIndices.length})
                 </button>
@@ -666,7 +606,7 @@ export const PlannerSidebar: React.FC = () => {
           {pendingInsertLegIndex !== null && (
             <div className="mb-2 space-y-1.5 rounded-lg bg-panel p-2 text-[11px] text-muted">
               <div>
-                在地图选点，插入第 <span className="font-bold text-white">{pendingInsertLegIndex + 1}</span> 段
+                在地图选点，插入第 <span className="font-bold text-ink">{pendingInsertLegIndex + 1}</span> 段
               </div>
               <div className="flex items-center gap-1.5">
                 <button
@@ -682,7 +622,7 @@ export const PlannerSidebar: React.FC = () => {
                     }
                     setInsertModeOpen(false)
                   }}
-                  className="rounded bg-hover px-2 py-1 font-medium text-ink hover:bg-white/10 disabled:opacity-40"
+                  className="rounded bg-panel px-2 py-1 font-medium text-ink hover:bg-hover disabled:opacity-40"
                 >
                   中点插入
                 </button>
@@ -702,8 +642,11 @@ export const PlannerSidebar: React.FC = () => {
             </div>
           ) : (
             <div>
-              {waypoints.map((wp, idx) => (
-                <div key={wp.id}>
+              {waypoints.map((wp, idx) => {
+                const legIndex = idx - 1
+                const leg = legs[legIndex]
+                const status = leg && legStatus(leg, measurements.legs[legIndex])
+                return <div key={wp.id} className="stop">
                   <div
                     draggable
                     onDragStart={() => setDragIndex(idx)}
@@ -722,27 +665,25 @@ export const PlannerSidebar: React.FC = () => {
                       setDragIndex(null)
                       setDragOverIndex(null)
                     }}
-                    className={'group relative grid min-h-9 grid-cols-[12px_20px_minmax(0,1fr)_auto] items-center gap-x-1.5 rounded-md py-1 ' +
-                      (dragOverIndex === idx && dragIndex !== idx ? 'bg-hover' : 'hover:bg-panel')}
+                    className={'stop-row group rounded-md ' + (dragOverIndex === idx && dragIndex !== idx ? 'bg-hover' : '')}
                   >
-                    {waypoints.length > 1 && <span aria-hidden="true" className={'pointer-events-none absolute left-[28px] w-px bg-white/15 ' +
-                      (idx === 0 ? 'bottom-0 top-1/2' : idx === waypoints.length - 1 ? 'bottom-1/2 top-0' : 'inset-y-0')} />}
-                    <GripVertical className="size-3 cursor-grab text-muted/60 group-hover:text-muted" aria-label="拖拽排序" />
-                    <span
-                      className={'relative grid size-5 place-items-center rounded-full text-[10px] font-semibold tabular-nums ' +
-                        (idx === 0 ? 'bg-ink text-workspace' : idx === waypoints.length - 1
-                          ? 'bg-panel text-ink ring-1 ring-inset ring-white/50' : 'bg-hover text-ink')}
-                    >
+                    <GripVertical className="absolute -left-3 size-3 cursor-grab text-muted opacity-0 group-hover:opacity-80" aria-label="拖拽排序" />
+                    <span className={'stop-id ' + (idx === 0 ? 'first' : idx === waypoints.length - 1 ? 'last' : '')}>
                       {idx === 0 ? '起' : idx === waypoints.length - 1 ? '终' : idx}
                     </span>
                     <button type="button" onClick={() => flyToWaypoint(wp)} title="点击定位到该途经点"
-                      className="min-w-0 rounded py-1 text-left text-muted hover:text-ink">
-                      {wp.label && <span className="block font-medium text-ink [overflow-wrap:anywhere]">{wp.label}</span>}
-                      <span className="block font-mono text-[11px] leading-4 tabular-nums">
-                        {wp.lat.toFixed(5)}, {wp.lon.toFixed(5)}
-                      </span>
+                      className="min-w-0 flex-1 rounded text-left text-[13px] font-semibold hover:text-accent">
+                      <StopTitle stop={wp} />
                     </button>
-                    <div className="flex opacity-65 focus-within:opacity-100 group-hover:opacity-100">
+                    {leg && status && <span className="stop-distance flex shrink-0 items-center gap-1 text-xs tabular-nums text-muted"
+                      title={leg.warning || (leg.auditIncomplete ? '道路标签或高程资料不全' : undefined)}>
+                      {leg.isDirectFallback && !leg.isPending && <span aria-hidden="true" className="ui-dot is-danger" />}
+                      {status}
+                    </span>}
+                    <div className="stop-actions">
+                      {leg && !insertModeOpen && pendingInsertLegIndex === null &&
+                        <button type="button" onClick={() => setPendingInsertLegIndex(legIndex)}
+                          title="在此两节点之间插入途经点" aria-label="插入" className="ui-icon-btn size-6"><Plus size={14} /></button>}
                       <button type="button" onClick={() => void reorderWaypoints(idx, idx - 1)}
                         disabled={idx === 0} title="上移一位" className="ui-icon-btn size-6">
                         <ChevronUp className="size-3.5" />
@@ -756,79 +697,94 @@ export const PlannerSidebar: React.FC = () => {
                       </button>
                     </div>
                   </div>
-
-                  {legs[idx] && (
-                    <div className="ml-7 border-l border-white/15 py-0.5 pl-2">
-                      <div className="min-w-0 rounded-lg bg-panel px-2 py-1">
-                        <div className="flex flex-wrap items-center justify-between gap-x-1">
-                          <div className="flex min-w-0 items-center gap-1">
-                            {mergeModeOpen && (
-                              <input
-                                type="checkbox"
-                                checked={selectedLegIndices.includes(idx)}
-                                onChange={() => toggleLegForMerge(idx)}
-                                title={`选择第 ${idx + 1} 段用于合并`}
-                                className="accent-white shrink-0 cursor-pointer"
-                              />
-                            )}
-                            <LegStrategy leg={legs[idx]} index={idx} />
-                          </div>
-                          <div className="ml-auto flex min-w-0 items-center justify-end gap-1">
-                            {(insertModeOpen || pendingInsertLegIndex !== null) && (
-                              <button
-                                type="button" onClick={() => setPendingInsertLegIndex(pendingInsertLegIndex === idx ? null : idx)}
-                                title="在此两节点之间插入途经点" aria-label="插入" aria-pressed={pendingInsertLegIndex === idx}
-                                className="ui-icon-btn size-6"
-                              >
-                                <Plus className="size-3.5" />
-                              </button>
-                            )}
-                            <span title={legs[idx].warning || (legs[idx].auditIncomplete ? '道路标签或高程资料不全' : undefined)}
-                              className="flex min-w-0 items-center gap-1 text-right text-[11px] tabular-nums">
-                              {legs[idx].isDirectFallback && !legs[idx].isPending && !exceedsSegmentLimit(legs[idx]) &&
-                                <span aria-hidden="true" className="ui-dot is-danger" />}
-                              {legStatus(legs[idx], measurements.legs[idx])}
-                            </span>
-                            <LegRetry legId={legs[idx].id} index={idx} />
-                          </div>
-                        </div>
-                        <LegTileProgress legId={legs[idx].id} index={idx} />
-                        {!routeProgress[legs[idx].id] && canPrepareRoutingCoverage(legs[idx]) && (
-                          <button type="button" onClick={() => setActiveModal('local-routing', legs[idx].id)}
-                            className="py-1 text-[11px] text-muted underline underline-offset-2 hover:text-ink">
-                            查看离线瓦片
-                          </button>
-                        )}
-                        {(exceedsSegmentLimit(legs[idx]) || legs[idx].strategyIssue === ROUTE_LEG_LIMIT_MESSAGE) && <div data-testid={`leg-limit-${idx}`}
-                          data-limit-exceeded-m={legs[idx].limitExceededM}
-                          className="flex flex-wrap items-center gap-1 py-1 text-[11px]">
-                          <span aria-hidden="true" className="ui-dot is-danger" />
-                          {legs[idx].strategyIssue === ROUTE_LEG_LIMIT_MESSAGE && !exceedsSegmentLimit(legs[idx]) && '所选策略'}
-                          {ROUTE_LEG_LIMIT_MESSAGE}
-                          <button type="button" onClick={() => setPendingInsertLegIndex(idx)} aria-label="就近添加途经点"
-                            className="rounded underline underline-offset-2 focus-visible:outline">就近加点</button>
-                        </div>}
-                        <LegRouteSource leg={legs[idx]} index={idx} risks={displayedRisks[idx]}>
-                          {!legs[idx].isPending && legs[idx].review && (
-                            <RouteReviewCard legId={legs[idx].id} review={legs[idx].review!} />
-                          )}
-                          <LegFerry leg={legs[idx]} index={idx} />
-                          <LegNavigationHold leg={legs[idx]} index={idx} />
-                          {roadLabels[idx] && <p className="py-1 text-[11px] text-muted">{roadLabels[idx]}</p>}
-                          <LegRisks key={legs[idx].id} index={idx} risks={displayedRisks[idx]} />
-                        </LegRouteSource>
-                      </div>
+                  {leg && <div className="stop-detail">
+                    {mergeModeOpen && <label className="flex items-center gap-1 py-1 text-muted">
+                      <input type="checkbox" checked={selectedLegIndices.includes(legIndex)}
+                        onChange={() => toggleLegForMerge(legIndex)} title={`选择第 ${legIndex + 1} 段用于合并`} />
+                      合并第 {legIndex + 1} 段
+                    </label>}
+                    {(insertModeOpen || pendingInsertLegIndex !== null) && (
+                      <button type="button" onClick={() => setPendingInsertLegIndex(pendingInsertLegIndex === legIndex ? null : legIndex)}
+                        title="在此两节点之间插入途经点" aria-label="插入" aria-pressed={pendingInsertLegIndex === legIndex}
+                        className="ui-tool h-6"><Plus size={13} />插入途经点</button>
+                    )}
+                    <div className="leg-tools flex-wrap items-center justify-between gap-1">
+                      <LegStrategy leg={leg} index={legIndex} />
+                      <LegRetry legId={leg.id} index={legIndex} />
                     </div>
-                  )}
+                    <LegTileProgress legId={leg.id} index={legIndex} />
+                    {!routeProgress[leg.id] && canPrepareRoutingCoverage(leg) && (
+                      <button type="button" onClick={() => setActiveModal('local-routing', leg.id)}
+                        className="py-1 text-[11px] text-muted underline underline-offset-2 hover:text-ink">
+                        查看离线瓦片
+                      </button>
+                    )}
+                    {(exceedsSegmentLimit(leg) || leg.strategyIssue === ROUTE_LEG_LIMIT_MESSAGE) && <div data-testid={`leg-limit-${legIndex}`}
+                      data-limit-exceeded-m={leg.limitExceededM}
+                      className="flex flex-wrap items-center gap-1 py-1 text-[11px]">
+                      <span aria-hidden="true" className="ui-dot is-danger" />
+                      {leg.strategyIssue === ROUTE_LEG_LIMIT_MESSAGE && !exceedsSegmentLimit(leg) && '所选策略'}
+                      {ROUTE_LEG_LIMIT_MESSAGE}
+                      <button type="button" onClick={() => setPendingInsertLegIndex(legIndex)} aria-label="就近添加途经点"
+                        className="rounded underline underline-offset-2 focus-visible:outline">就近加点</button>
+                    </div>}
+                    <LegRouteSource leg={leg} index={legIndex} risks={displayedRisks[legIndex]}>
+                      {!leg.isPending && leg.review && (
+                        <RouteReviewCard legId={leg.id} review={leg.review} />
+                      )}
+                      <LegFerry leg={leg} index={legIndex} />
+                      <LegNavigationHold leg={leg} index={legIndex} />
+                      {roadLabels[legIndex] && <p className="py-1 text-[11px] text-muted">{roadLabels[legIndex]}</p>}
+                      <LegRisks key={leg.id} index={legIndex} risks={displayedRisks[legIndex]} />
+                    </LegRouteSource>
+                  </div>}
                 </div>
-              ))}
+              })}
+            </div>
+          )}
+          {(notices.length > 0 || riskKinds.length > 0 || dismissedRiskKeys.length > 0) && (
+            <div data-testid="route-quality-bar" className="mt-1 space-y-1 text-[11px] tabular-nums text-muted">
+              <div className="flex flex-wrap items-center gap-1 whitespace-nowrap">
+                {riskKinds.map((kind) => {
+                  const open = expandedRisk === kind
+                  const danger = kind === 'contraflow' || displayedRisks.some((items) => items.some((r) => r.kind === kind && r.access === 'prohibited'))
+                  return <button key={kind} type="button" data-testid={`sidebar-${kind}-toggle`} aria-expanded={open}
+                    title={`点击展开/收起全程${RISK_LABELS[kind]}明细`}
+                    onClick={() => setExpandedRisk(open ? null : kind)}
+                    className="inline-flex h-5 items-center gap-1 rounded-full px-1.5 hover:bg-hover hover:text-ink aria-expanded:bg-hover aria-expanded:text-ink">
+                    <span aria-hidden="true" className={'ui-dot ' + (danger ? 'is-danger' : 'is-warning')} />
+                    {RISK_LABELS[kind]} {qualitySummary[`${kind}Count`]}
+                  </button>
+                })}
+                {notices.map(({ label, count, danger, title }) => (
+                  <span key={label} title={title} className="inline-flex h-5 items-center gap-1 rounded-full px-1.5">
+                    <span aria-hidden="true" className={'ui-dot ' + (danger ? 'is-danger' : label === '待算' ? '' : 'is-warning')} />
+                    {label} {count} 段
+                  </span>
+                ))}
+                {dismissedRiskKeys.length > 0 && (
+                  <button type="button" data-testid="restore-dismissed-risks-btn"
+                    onClick={() => void restoreDismissedRisks()} title="清除已消除记忆并恢复全部路段风险提示"
+                    className="ml-auto h-6 shrink-0 rounded px-1.5 hover:bg-hover hover:text-ink">
+                    恢复已消除 ({dismissedRiskKeys.length})
+                  </button>
+                )}
+              </div>
+              {expandedRisk && riskKinds.includes(expandedRisk) && (
+                <div className="max-h-[min(8rem,16vh)] overflow-y-auto rounded-lg bg-panel px-1.5 py-0.5">
+                  {displayedRisks.map((items, index) => {
+                    const risks = items.filter((risk) => risk.kind === expandedRisk)
+                    return risks.length ? <RiskRows key={legs[index].id} risks={risks} index={index} showLeg /> : null
+                  })}
+                </div>
+              )}
             </div>
           )}
         </div>
 
         {/* Nogo Blacklist Points */}
         {nogoPoints.length > 0 && (
-          <div className="border-t border-white/[0.07] pt-2">
+          <div className="border-t border-line pt-2">
             <div className="mb-1.5 flex items-center justify-between font-medium">
               <span className="flex items-center gap-1.5">
                 <Ban className="size-3.5 text-muted" /> 禁行绕开点 ({nogoPoints.length})
@@ -854,7 +810,7 @@ export const PlannerSidebar: React.FC = () => {
         )}
 
         {/* Cue Points */}
-        <div className="space-y-1.5 border-t border-white/[0.07] pt-2">
+        <div className="space-y-1.5 border-t border-line pt-2">
           <div className="flex items-center justify-between">
             {cuePoints.length > 0 && <span className="font-medium">码表路点提示 ({cuePoints.length})</span>}
             <button type="button" aria-expanded={addingCue} onClick={() => setAddingCue(!addingCue)}
@@ -862,7 +818,65 @@ export const PlannerSidebar: React.FC = () => {
               {addingCue ? <X className="size-3.5" /> : <Plus className="size-3.5" />}
               {addingCue ? '取消添加' : '添加路点提示'}
             </button>
+            <button type="button" title="路书名称、插点与合并" aria-label="管理路书与分段"
+              className="ui-icon-btn size-6" aria-expanded={manageOpen} onClick={() => setManageOpen(!manageOpen)}>
+              <Ellipsis size={16} />
+            </button>
           </div>
+          {manageOpen && <div className="island-enter space-y-1 rounded-lg bg-panel p-2">
+            <div className="flex items-center gap-2">
+              <input
+                value={routeName}
+                onChange={(e) => setRouteName(e.target.value)}
+                aria-label="路书名称"
+                className="-ml-1 min-w-0 flex-1 rounded bg-transparent px-1 py-1 text-[15px] font-semibold tracking-tight placeholder:text-muted hover:bg-panel focus:bg-panel"
+                placeholder="输入路书名称..."
+              />
+              <button type="button" onClick={() => void handleConvertToFootprintDraft()} disabled={!hasCompleted}
+                aria-label="转为历史足迹“待核草线”" title="转为历史足迹“待核草线”" className="ui-icon-btn size-7">
+                <FileClock aria-hidden="true" className="size-4" />
+              </button>
+            </div>
+            <div className="flex min-h-6 items-center justify-between gap-1">
+              <span>分段编辑</span>
+              <div className="flex items-center gap-1 text-[11px] text-muted">
+                {isRouting && <span className="motion-safe:animate-pulse">算路中...</span>}
+                {waypoints.length >= 2 && (
+                  <button
+                    onClick={() => {
+                      const next = !insertModeOpen
+                      setInsertModeOpen(next)
+                      if (!next) setPendingInsertLegIndex(null)
+                      if (next) setMergeModeOpen(false)
+                    }}
+                    title="唤醒/隐藏分段插入途经点按钮"
+                    aria-pressed={insertModeOpen || pendingInsertLegIndex !== null}
+                    className="flex h-6 items-center gap-0.5 rounded px-1 hover:bg-hover hover:text-ink aria-pressed:bg-hover aria-pressed:text-ink"
+                  >
+                    <Plus className="size-3" /> 插入途经点
+                  </button>
+                )}
+                {legs.length >= 2 && (
+                  <button
+                    onClick={() => {
+                      const next = !mergeModeOpen
+                      setMergeModeOpen(next)
+                      setSelectedLegIndices([])
+                      if (next) {
+                        setInsertModeOpen(false)
+                        setPendingInsertLegIndex(null)
+                      }
+                    }}
+                    title="合并两段及以上连续路线"
+                    aria-pressed={mergeModeOpen}
+                    className="flex h-6 items-center gap-0.5 rounded px-1 hover:bg-hover hover:text-ink aria-pressed:bg-hover aria-pressed:text-ink"
+                  >
+                    <GitMerge className="size-3" /> 合并分段
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>}
           {addingCue && <div className="flex gap-1.5">
             <input
               value={cueName}
@@ -876,7 +890,7 @@ export const PlannerSidebar: React.FC = () => {
               }}
               placeholder="备注（选填）"
               aria-label="路点提示备注"
-              className="min-w-0 flex-1 rounded-md border border-white/[0.07] bg-panel px-2 py-1.5 text-[11px]"
+              className="min-w-0 flex-1 rounded-md border border-line bg-panel px-2 py-1.5 text-[11px]"
             />
             <select
               value={cueType}
@@ -885,7 +899,7 @@ export const PlannerSidebar: React.FC = () => {
                 setManualCueType(true)
               }}
               aria-label="路点提示类型"
-              className="rounded-md border border-white/[0.07] bg-panel px-1.5 py-1 text-[11px]"
+              className="rounded-md border border-line bg-panel px-1.5 py-1 text-[11px]"
             >
               {(Object.keys(CUE_TYPE_META) as CuePoint['type'][]).map((t) => (
                 <option key={t} value={t}>
@@ -895,7 +909,7 @@ export const PlannerSidebar: React.FC = () => {
             </select>
             <button type="button" onClick={handleAddCueAtLastWaypoint}
               title="在最后一个途经点添加路点提示"
-              className="rounded-md bg-hover px-2.5 font-medium text-ink hover:bg-white/10">添加</button>
+              className="rounded-md bg-panel px-2.5 font-medium text-ink hover:bg-hover">添加</button>
           </div>}
           {cuePoints.map((cp) => {
             const meta = CUE_TYPE_META[cp.type] ?? CUE_TYPE_META.generic
@@ -909,13 +923,13 @@ export const PlannerSidebar: React.FC = () => {
                     value={editCueName}
                     onChange={(e) => setEditCueName(e.target.value)}
                     aria-label="编辑路点提示备注"
-                    className="min-w-0 flex-1 rounded border border-white/[0.07] bg-workspace px-1.5 py-1"
+                    className="min-w-0 flex-1 rounded border border-line bg-workspace px-1.5 py-1"
                   />
                   <select
                     value={editCueType}
                     onChange={(e) => setEditCueType(e.target.value as CuePoint['type'])}
                     aria-label="编辑路点提示类型"
-                    className="rounded border border-white/[0.07] bg-workspace px-1 py-1"
+                    className="rounded border border-line bg-workspace px-1 py-1"
                   >
                     {(Object.keys(CUE_TYPE_META) as CuePoint['type'][]).map((t) => (
                       <option key={t} value={t}>
@@ -978,14 +992,14 @@ export const PlannerSidebar: React.FC = () => {
 
       {/* Export Footer */}
       {exportRiskNote && <span id={exportRiskNote} data-testid="navigation-export-access-hold" className="sr-only">{exportHint}</span>}
-      <div className="grid shrink-0 grid-cols-3 gap-1.5 border-t border-white/[0.07] px-3.5 py-3">
+      <div className="grid shrink-0 grid-cols-[1fr_.8fr_1.1fr] gap-2 border-t border-line px-3.5 py-3">
         {(['fit', 'gpx', 'geojson'] as const).map((format) => (
           <button key={format} type="button" onClick={() => void handleExport(format)}
             disabled={format !== 'geojson' && hasAccessHold}
             aria-describedby={format !== 'geojson' ? exportRiskNote : undefined}
             title={format !== 'geojson' && exportRiskNote ? exportHint : undefined}
-            className={'ui-key flex h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-md font-medium disabled:opacity-50 ' +
-              (format === 'fit' ? 'bg-accent text-white enabled:hover:bg-[#058764]' : 'bg-panel text-ink enabled:hover:bg-hover')}>
+            className={'ui-key flex h-[34px] items-center justify-center gap-1.5 whitespace-nowrap rounded-md font-medium disabled:opacity-50 ' +
+              (format === 'fit' ? 'ui-primary' : 'bg-panel text-ink enabled:hover:bg-hover')}>
             <Download aria-hidden="true" className="size-3.5" />
             {format === 'fit' ? 'FIT 路书' : format === 'gpx' ? 'GPX' : 'GeoJSON'}
           </button>

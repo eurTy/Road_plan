@@ -4,7 +4,7 @@
  * 支持输入地名/经纬度坐标、检索历史记录管理、高德 Key 配置，以及一键设为起点、途经点或插入指定分段。
  */
 import React, { useEffect, useRef, useState } from 'react'
-import { Clock, Loader2, MapPin, Navigation, Plus, Search, Settings, Trash2, X } from 'lucide-react'
+import { Clock, Loader2, MapPin, Navigation, Plus, Search, SlidersHorizontal, Trash2, X } from 'lucide-react'
 import { gcj02ToWgs84Coord, wgs84ToGcj02Coord } from '@shared/coords'
 import type { SearchPlaceResult } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
@@ -17,7 +17,7 @@ const SOURCE_LABELS: Record<SearchPlaceResult['source'], string> = {
   photon: 'Photon'
 }
 
-const placeActionClass = 'flex h-7 items-center justify-center gap-1 rounded-md bg-white/[0.07] hover:bg-white/15'
+const placeActionClass = 'flex h-7 items-center justify-center gap-1 rounded-md bg-panel hover:bg-hover'
 
 export const SearchBox: React.FC = () => {
   const searchResults = useAppStore((s) => s.searchResults)
@@ -157,12 +157,12 @@ export const SearchBox: React.FC = () => {
       ref={containerRef}
       data-map-toolbar=""
       data-map-widget="search"
-      className="absolute top-3 left-[60px] right-16 z-20 flex max-h-[calc(100%-24px)] max-w-[420px] flex-col gap-1.5 text-xs text-ink max-md:left-3"
+      className="search-island flex flex-col gap-1.5 text-xs text-ink"
     >
       {/* Search Input Bar */}
       <form
         onSubmit={(e) => void handleSearch(e)}
-        className="ui-glass flex h-9 shrink-0 items-center gap-1 pr-1 focus-within:ring-1 focus-within:ring-white/25"
+        className="ui-glass search-bar flex shrink-0 items-center gap-0.5 pr-1.5"
       >
         <span data-move-handle="" title="拖动搜索栏" className="grid h-full w-8 shrink-0 place-items-center pl-1 text-muted">
           {searching ? <Loader2 className="size-4 animate-spin" /> : <Search className="size-4" />}
@@ -176,7 +176,7 @@ export const SearchBox: React.FC = () => {
           }}
           onFocus={() => setShowDropdown(true)}
           aria-label="搜索地址、地标或经纬度"
-          placeholder="搜索地址、地标或经纬度"
+          placeholder="搜索地址、地标或经纬度..."
           className="h-full min-w-0 flex-1 bg-transparent px-1 text-ink placeholder:text-muted focus:outline-none"
         />
         {(query || searchResults.length > 0) && (
@@ -196,12 +196,12 @@ export const SearchBox: React.FC = () => {
           aria-expanded={showSettings}
           className={`ui-icon-btn ${showSettings ? 'bg-hover text-ink' : ''}`}
         >
-          <Settings className={`size-3.5 ${amapKey ? 'text-ink' : ''}`} />
+          <SlidersHorizontal className={`size-4 ${amapKey ? 'text-ink' : ''}`} />
         </button>
         <button
           type="submit"
           disabled={searching || !query.trim()}
-          className="ui-key h-[26px] shrink-0 rounded-md bg-white/10 px-2.5 font-medium hover:bg-white/15 disabled:bg-white/5 disabled:text-muted"
+          className="ui-key h-7 shrink-0 rounded-md bg-panel px-2 font-semibold hover:bg-hover disabled:text-muted"
         >
           搜索
         </button>
@@ -220,7 +220,7 @@ export const SearchBox: React.FC = () => {
             value={amapKey}
             onChange={(e) => setAmapKey(e.target.value)}
             placeholder="输入 Key，重算后自动核对存疑路段"
-            className="h-8 w-full rounded-md border border-white/15 bg-black/20 px-2 text-ink placeholder:text-muted focus:border-white/30 focus:outline-none"
+            className="h-8 w-full rounded-md border border-line bg-panel px-2 text-ink placeholder:text-muted focus:border-accent focus:outline-none"
           />
         </div>
       )}
@@ -295,7 +295,7 @@ export const SearchBox: React.FC = () => {
 
       {/* Search Results Dropdown */}
       {showDropdown && searchResults.length > 0 && (
-        <div className="ui-glass min-h-0 max-h-60 divide-y divide-white/[0.07] overflow-y-auto">
+        <div className="ui-glass min-h-0 max-h-60 divide-y divide-line overflow-y-auto">
           {searchResults.map((res, idx) => {
             const isSelected = res.id === selectedSearchId
             return (
@@ -307,12 +307,12 @@ export const SearchBox: React.FC = () => {
                   flyToPlace(res)
                 }}
                 className={`flex cursor-pointer items-start gap-2.5 px-3 py-2 transition-colors ${
-                  isSelected ? 'bg-white/10' : 'hover:bg-hover'
+                  isSelected ? 'bg-hover' : 'hover:bg-hover'
                 }`}
               >
                 <span
                   className={`mt-0.5 flex size-[18px] shrink-0 items-center justify-center rounded text-[11px] font-medium tabular-nums ${
-                    isSelected ? 'bg-ink text-workspace' : 'bg-white/10 text-ink'
+                    isSelected ? 'bg-ink text-workspace' : 'bg-hover text-ink'
                   }`}
                 >
                   {idx + 1}
@@ -320,7 +320,7 @@ export const SearchBox: React.FC = () => {
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-1">
                     <span className="min-w-0 font-medium [overflow-wrap:anywhere]">{res.name}</span>
-                    <span className="shrink-0 rounded bg-white/[0.07] px-1 text-[10px] text-muted">
+                    <span className="shrink-0 rounded bg-panel px-1 text-[10px] text-muted">
                       {SOURCE_LABELS[res.source]}
                     </span>
                   </div>
@@ -335,7 +335,7 @@ export const SearchBox: React.FC = () => {
       {/* Search History Dropdown (shown when focused/slid down and no active search results) */}
       {showDropdown && searchResults.length === 0 && filteredHistory.length > 0 && (
         <div className="ui-glass min-h-0 max-h-60 overflow-y-auto">
-          <div className="flex items-center justify-between border-b border-white/[0.07] px-3 py-2 text-[11px] text-muted">
+          <div className="flex items-center justify-between border-b border-line px-3 py-2 text-[11px] text-muted">
             <span className="flex items-center gap-1 font-medium">
               <Clock className="w-3 h-3" /> 搜索历史 ({filteredHistory.length})
             </span>
@@ -347,7 +347,7 @@ export const SearchBox: React.FC = () => {
               <Trash2 className="w-3 h-3" /> 清空历史
             </button>
           </div>
-          <div className="divide-y divide-white/[0.07]">
+          <div className="divide-y divide-line">
             {filteredHistory.map((item) => (
               <div
                 key={item.id}

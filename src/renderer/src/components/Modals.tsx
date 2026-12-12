@@ -106,8 +106,8 @@ export const Modals: React.FC = () => {
 
   return (
     <dialog ref={dialog} aria-labelledby="studio-dialog-title" onCancel={() => setActiveModal('none')}
-      className="m-auto w-full max-w-xl overflow-hidden rounded-xl border border-white/[0.07] bg-workspace text-xs text-ink shadow-2xl backdrop:bg-black/55 backdrop:backdrop-blur-sm">
-      <div data-move-handle="" className="flex items-center justify-between px-4 py-2 border-b border-white/[0.07]">
+      className="ui-glass m-auto w-full max-w-xl overflow-hidden rounded-2xl text-xs">
+      <div data-move-handle="" className="flex items-center justify-between px-4 py-2 border-b border-line">
         <h2 id="studio-dialog-title" className="font-semibold text-sm flex items-center gap-2">
           {activeModal === 'privacy' && (
             <>
@@ -138,38 +138,38 @@ export const Modals: React.FC = () => {
       <div className="p-4 max-h-[74vh] overflow-y-auto overscroll-contain space-y-3">
         {activeModal === 'privacy' && (
           <>
-            <div className="p-2.5 rounded-md bg-panel border border-white/[0.07] space-y-2">
+            <div className="p-2.5 rounded-md bg-panel border border-line space-y-2">
               <div className="font-medium text-ink">新增圆形隐私区（导出时整段裁切并留白）</div>
               <div className="grid grid-cols-2 gap-2">
                 <input
                   aria-label="区域名称" value={zoneName}
                   onChange={(e) => setZoneName(e.target.value)}
                   placeholder="区域名称"
-                  className="bg-workspace border border-white/[0.07] rounded-md px-2 py-1"
+                  className="bg-workspace border border-line rounded-md px-2 py-1"
                 />
                 <input
                   aria-label="半径 (m)" value={zoneRadius}
                   onChange={(e) => setZoneRadius(e.target.value)}
                   placeholder="半径 (m)"
-                  className="bg-workspace border border-white/[0.07] rounded-md px-2 py-1 tabular-nums"
+                  className="bg-workspace border border-line rounded-md px-2 py-1 tabular-nums"
                 />
                 <input
                   aria-label="经度 WGS-84" value={zoneLon}
                   onChange={(e) => setZoneLon(e.target.value)}
                   placeholder="经度 WGS-84"
-                  className="bg-workspace border border-white/[0.07] rounded-md px-2 py-1 tabular-nums"
+                  className="bg-workspace border border-line rounded-md px-2 py-1 tabular-nums"
                 />
                 <input
                   aria-label="纬度 WGS-84" value={zoneLat}
                   onChange={(e) => setZoneLat(e.target.value)}
                   placeholder="纬度 WGS-84"
-                  className="bg-workspace border border-white/[0.07] rounded-md px-2 py-1 tabular-nums"
+                  className="bg-workspace border border-line rounded-md px-2 py-1 tabular-nums"
                 />
               </div>
               <div className="flex gap-2">
                 <button
                   onClick={() => void handleSaveCircleZone()}
-                  className="ui-key flex-1 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/15 text-white font-medium"
+                  className="ui-key flex-1 py-1.5 rounded-md bg-panel hover:bg-hover text-ink font-medium"
                 >
                   添加圆形隐私区
                 </button>
@@ -179,7 +179,7 @@ export const Modals: React.FC = () => {
                     setActiveModal('none')
                     pushToast('请在地图上点击绘制多边形隐私区（双击闭合）', 'info')
                   }}
-                  className="ui-key flex-1 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/15 text-ink font-medium"
+                  className="ui-key flex-1 py-1.5 rounded-md bg-panel hover:bg-hover text-ink font-medium"
                 >
                   在地图上手绘多边形隐私区
                 </button>
@@ -190,7 +190,7 @@ export const Modals: React.FC = () => {
               {(project?.privacyZones ?? []).map((z) => (
                 <div
                   key={z.zoneId}
-                  className="flex items-center justify-between p-2 rounded-md bg-workspace border border-white/[0.07]"
+                  className="flex items-center justify-between p-2 rounded-md bg-workspace border border-line"
                 >
                   <div>
                     <div className="font-medium text-ink">{z.name}</div>
@@ -219,7 +219,7 @@ export const Modals: React.FC = () => {
                 aria-label="快照备注" value={snapNote}
                 onChange={(e) => setSnapNote(e.target.value)}
                 placeholder="快照备注（如：完成朝阳段辅路核验）"
-                className="flex-1 bg-panel border border-white/[0.07] rounded-md px-2.5 py-1.5"
+                className="flex-1 bg-panel border border-line rounded-md px-2.5 py-1.5"
               />
               <button
                 onClick={async () => {
@@ -233,7 +233,7 @@ export const Modals: React.FC = () => {
                   }
                 }}
                 disabled={busy}
-                className="ui-key px-3 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/15 text-white font-medium"
+                className="ui-key px-3 py-1.5 rounded-md bg-panel hover:bg-hover text-ink font-medium"
               >
                 创建快照
               </button>
@@ -242,7 +242,7 @@ export const Modals: React.FC = () => {
               {(project?.releases ?? []).map((r) => (
                 <div
                   key={r.releaseId}
-                  className="p-2.5 rounded-md bg-panel border border-white/[0.07] flex items-center justify-between gap-2"
+                  className="p-2.5 rounded-md bg-panel border border-line flex items-center justify-between gap-2"
                 >
                   <div className="min-w-0">
                     <div className="font-medium text-ink [overflow-wrap:anywhere]">{r.note}</div>
@@ -264,7 +264,7 @@ export const Modals: React.FC = () => {
                       }
                     }}
                     disabled={busy}
-                    className="ui-key px-2.5 py-1 rounded-md bg-white/[0.07] hover:bg-white/15 hover:text-white font-medium shrink-0"
+                    className="ui-key px-2.5 py-1 rounded-md bg-panel hover:bg-hover hover:text-ink font-medium shrink-0"
                   >
                     回滚此版
                   </button>
@@ -276,7 +276,7 @@ export const Modals: React.FC = () => {
 
         {activeModal === 'local-routing' && (
           <div className="space-y-3">
-            <div className="space-y-1.5 rounded-md border border-white/[0.07] bg-panel p-3">
+            <div className="space-y-1.5 rounded-md border border-line bg-panel p-3">
               <div data-testid="local-road-map-status" role="status"
                 className="flex items-center gap-2 font-medium">
                 <span aria-hidden="true" className={localRouting && localRouting.state !== 'ready' ? 'ui-dot is-warning' : 'ui-dot'} />
@@ -297,7 +297,7 @@ export const Modals: React.FC = () => {
               <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer"
                 className="text-muted underline-offset-2 hover:underline">© OpenStreetMap contributors</a>
             </div>
-            <form className="space-y-1.5 rounded-md border border-white/[0.07] bg-panel p-3" onSubmit={(event) => {
+            <form className="space-y-1.5 rounded-md border border-line bg-panel p-3" onSubmit={(event) => {
               event.preventDefault()
               void runRoutingAction(() => window.roadplan.setOnlineRoutingBackup(backupUrl.trim())).then((saved) => {
                 if (saved) setBackupDraft(undefined)
@@ -308,9 +308,9 @@ export const Modals: React.FC = () => {
                 <input id="online-routing-backup" type="url" value={backupUrl} disabled={routingBusy}
                   onChange={(event) => setBackupDraft(event.target.value)}
                   placeholder="https://routing.example.org/brouter" aria-describedby="online-routing-backup-help"
-                  className="min-w-0 flex-1 rounded-md border border-white/[0.07] bg-workspace px-2 py-1.5" />
+                  className="min-w-0 flex-1 rounded-md border border-line bg-workspace px-2 py-1.5" />
                 <button type="submit" disabled={routingBusy || backupUrl.trim() === (localRouting?.onlineBackupUrl ?? '')}
-                  className="ui-key shrink-0 rounded-md bg-white/[0.07] px-2.5 py-1.5 text-ink hover:bg-white/15 disabled:opacity-50">
+                  className="ui-key shrink-0 rounded-md bg-panel px-2.5 py-1.5 text-ink hover:bg-hover disabled:opacity-50">
                   保存地址
                 </button>
               </div>
@@ -318,7 +318,7 @@ export const Modals: React.FC = () => {
             </form>
             {localRouting?.online && <OnlineProbe key={localRouting.online.backupUrl ?? ''}
               online={localRouting.online} disabled={routingBusy} />}
-            {cache && <div className="space-y-2 rounded-md border border-white/[0.07] bg-panel p-3">
+            {cache && <div className="space-y-2 rounded-md border border-line bg-panel p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="font-medium tabular-nums text-ink">非内置缓存 {formatCacheSize(cache.usageBytes)}</p>
                 <label className="flex items-center gap-1.5 text-ink">
@@ -327,14 +327,14 @@ export const Modals: React.FC = () => {
                     onChange={(event) => {
                       const limit = Number(event.target.value) as RoutingCacheLimitMiB
                       void runRoutingAction(() => window.roadplan.setTileCacheLimit(limit))
-                    }} className="rounded border border-white/[0.07] bg-workspace px-1.5 py-1">
+                    }} className="rounded border border-line bg-workspace px-1.5 py-1">
                     <option value={512}>512 MiB</option>
                     <option value={1024}>1 GiB</option>
                     <option value={2048}>2 GiB</option>
                   </select>
                 </label>
               </div>
-              {cache.entries.length ? <ul className="max-h-36 divide-y divide-white/[0.07] overflow-y-auto">
+              {cache.entries.length ? <ul className="max-h-36 divide-y divide-line overflow-y-auto">
                 {cache.entries.map((entry) => <li key={entry.name} className="flex items-center justify-between gap-2 py-1.5">
                   <span className="min-w-0 break-words text-ink">{entry.name}</span>
                   <div className="flex shrink-0 items-center gap-2 text-muted">
@@ -349,7 +349,7 @@ export const Modals: React.FC = () => {
               </ul> : <p className="text-muted">暂无已下载瓦片。</p>}
               <button type="button" disabled={routingBusy || !cache.entries.some((entry) => !entry.active)}
                 onClick={() => void runRoutingAction(() => window.roadplan.clearCachedTiles())}
-                className="ui-key rounded bg-white/[0.07] px-2.5 py-1.5 text-ink hover:bg-white/15 disabled:opacity-50">
+                className="ui-key rounded bg-panel px-2.5 py-1.5 text-ink hover:bg-hover disabled:opacity-50">
                 一键清理非内置缓存
               </button>
             </div>}
@@ -359,7 +359,7 @@ export const Modals: React.FC = () => {
             {retryLegs.length > 0 && (
               <button type="button" disabled={localRouting?.state === 'unavailable' || localRouting?.state === 'invalid'}
                 data-testid="retry-local-coverage"
-                className="ui-key flex items-center gap-1.5 rounded-md bg-white/[0.07] px-3 py-1.5 text-white hover:bg-white/15 disabled:opacity-50"
+                className="ui-key flex items-center gap-1.5 rounded-md bg-panel px-3 py-1.5 text-ink hover:bg-hover disabled:opacity-50"
                 onClick={retryCoverage}>
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 {coverageLegId ? '重试本段算路' : '重试未接通的分段'}
@@ -370,10 +370,10 @@ export const Modals: React.FC = () => {
 
         {activeModal === 'audit' && lastAuditReport && (
           <div className="space-y-2 text-[11px]">
-            <div className="p-2.5 rounded-md bg-panel border border-white/[0.07] text-ink">
+            <div className="p-2.5 rounded-md bg-panel border border-line text-ink">
               已严格按白名单导出脱敏足迹（仅含 2D 坐标与 kind / passes 属性）及完整校验报告。
             </div>
-            <div className="space-y-1 bg-panel p-2.5 rounded-md border border-white/[0.07] tabular-nums">
+            <div className="space-y-1 bg-panel p-2.5 rounded-md border border-line tabular-nums">
               <div>正式线段：{lastAuditReport.acceptedSegmentsCount} 段</div>
               <div>核验里程：{(lastAuditReport.verifiedLengthM / 1000).toFixed(2)} km</div>
               <div>隐私裁切影响：{lastAuditReport.clippedSegmentsCount} 段</div>

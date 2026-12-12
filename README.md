@@ -1,8 +1,16 @@
-# RoadPlan Studio · 迹路工作台
+# Meridian · 子午线
 
 Windows 桌面端 **二合一骑行路线规划与个人历史足迹重建工作台**，基于 Electron 35 + React 19 + TypeScript + Tailwind CSS v4 + MapLibre GL 构建。
 
-Windows x64 提供便携版和安装版。[下载最新版](https://github.com/eurTy/Road_plan/releases/latest) · [v1.0.5 更新说明](release-notes.zh-CN.md)
+Windows x64 提供便携版和安装版。[已发布版本](https://github.com/eurTy/Road_plan/releases/latest) · [v1.1.0 更新说明](release-notes.zh-CN.md)
+
+## v1.1.0 快速上手
+
+- **全屏地图与双主题玻璃界面**　默认使用日间白玻璃。点击右上角的月亮或太阳切换深色与日间模式，应用会记住选择。点击左上角品牌可收起侧栏。
+- **边规划边复核**　两阶段渐进算路先显示通过通行检查的主线，再补齐复核与备选。拖动路线时可预览两侧的真实道路。
+- **长途骑行**　超过 100 公里后逐步放宽绕行预算，每段仍限 250 公里。符合条件的高德备选可点击「按此走向试算 3D 路网」重建带高程的路线。
+
+**升级与首次运行**　Meridian · 子午线沿用 RoadPlan Studio 的 Windows 应用标识、文件名和用户数据目录。使用原 Windows 账户即可继续打开原有 `.gpkg` 路书，并沿用已保存的高德 Key 与 `.rd5` 缓存。安装包未签名，首次运行如遇 SmartScreen 提示，请先确认下载来源并核对 `SHA256SUMS.txt`，再选择「更多信息 → 仍要运行」。
 
 ---
 
@@ -13,7 +21,7 @@ Windows x64 提供便携版和安装版。[下载最新版](https://github.com/e
   - 空路书双击地图设起点，开始后单击空白处加点。
   - **两阶段渐进算路**先完成本地通行检查，显示主线、里程、爬升和海拔剖面。显示「已出线，复核中」时可以继续标点，后台会补齐高德复核和备选方案。
   - **拖线改道**使用本地已有路网，拖动点两侧独立预览。蓝色实线表示已求出的道路，橙色表示通行待核，虚线表示尚未接通。明确禁骑的路段不会显示为可骑预览。单侧跨度超过 60 公里时，沿原路线取约 12 公里外的道路顶点做局部预览。松手后完整重算，按 `Esc` 取消。预览不参与正式缓存或导出。
-  - 右键可显式插入途经点或添加路点提示。指南针复位为北向上（`N`），俯视按钮重置倾斜角（`U`）。
+  - 右键点击主线可插入途经点或添加路点提示。单击可用的备选线直接切换，单击原线切回，右键点击备选线可先预览。路线重叠时从列表中选择。指南针复位为北向上（`N`），`2D` 按钮重置倾斜角（`U`）。
   - **途经点管理与合并**：支持点位互换排序、插入中间控制点、合并两段及以上连续路线、返程反转及 `Ctrl+Z` / `Ctrl+Y` 多步撤销重做。
 - **多策略骑行算路**
   - **本地 BRouter 算路**。Windows 版带精简 Java 运行环境和默认核心区算路瓦片，使用已缓存路网时可离线规划。
@@ -33,8 +41,8 @@ Windows x64 提供便携版和安装版。[下载最新版](https://github.com/e
 
 #### 调整工作台布局
 
-- 侧栏的无底色快捷图标依次为撤销、重做、返程、清空路线和手绘。垃圾桶清空路线，分段圆箭头重新算路。
-- 玻璃态地图工具栏只显示图标，悬停可看名称。图层、备选开关、搜索栏和备选编号可分别拖动。已有搜索文字时拖左侧放大镜。拖加减号或「俯」可移动视角工具组，指南针仍可旋转地图。
+- 侧栏的快捷操作依次为撤销、重做、返程、清空路线和手绘。分隔线区分各途经点，点位右侧显示到达该点的分段里程。展开下方摘要可查看备选、风险和算路记录。
+- 在右侧图层菜单中显示或隐藏备选路线。可拖动图层按钮、搜索栏和备选编号。已有搜索文字时拖左侧放大镜。拖加减号可移动视角工具组，指南针仍可旋转地图。`2D` 按钮可独立移动。
 - 拖标题移动路线询问框、分段菜单和路点编辑框。移动备选编号不会切换路线，平移或缩放地图后编号会重新排布。常驻控件的位置在当前窗口内保留，可在图层菜单选择「恢复地图控件位置」。
 
 ### 2. 历史足迹台账模式（Footprint）
@@ -119,7 +127,7 @@ npm run test:e2e
 node e2e/app.e2e.mjs
 node e2e/app.e2e.mjs --progressive-stress
 
-# 打包 Windows 单文件便携版（dist/RoadPlan-Studio-1.0.5-Portable.exe）
+# 打包 Windows 单文件便携版（dist/RoadPlan-Studio-1.1.0-Portable.exe）
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win:portable
 
@@ -127,7 +135,7 @@ npm run build:win:portable
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win:dir
 
-# 打包 Windows NSIS 安装程序（dist/RoadPlan-Studio-Setup-1.0.5.exe）和便携版
+# 打包 Windows NSIS 安装程序（dist/RoadPlan-Studio-Setup-1.1.0.exe）和便携版
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win -- --publish never
 ```

@@ -34,7 +34,7 @@ function createWindow(): void {
     height: 900,
     minWidth: 1024,
     minHeight: 700,
-    title: 'RoadPlan Studio · 迹路工作台',
+    title: 'Meridian · 子午线',
     backgroundColor: '#1e1f22',
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),

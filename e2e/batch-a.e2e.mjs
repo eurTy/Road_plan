@@ -250,6 +250,7 @@ async function tunnel(name) {
   }
   assert(lineHit, 'No isolated AMap stroke')
   await win.mouse.click(lineHit.x, lineHit.y)
+  if (!pending) assert.equal(await prompt.count(), 0, 'An available AMap route switches on the first click')
   await verify('zoom')
   await hide.evaluate((el) => el.remove())
   emit({ name, id: choice.properties.choiceId, meters: choice.properties.distanceM, pending, sidebar: true, badge: true, stroke: true, dismiss: pending ? ['Esc', 'blank', 'zoom'] : undefined })

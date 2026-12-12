@@ -1237,7 +1237,7 @@ function resumePendingLegs(get: () => AppState, set: SetAppState, legs: RouteLeg
 
 export const useAppStore = create<AppState>((set, get) => ({
   mode: 'planner',
-  theme: 'dark',
+  theme: getStorage()?.getItem('meridian_theme') === 'dark' ? 'dark' : 'light',
   basemapId: 'osm',
   customTileUrl: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
   heatmapTileUrl: loadHeatmapTileUrl(),
@@ -1287,7 +1287,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   toasts: [],
 
   setMode: (mode) => set({ mode }),
-  toggleTheme: () => set((s) => ({ theme: s.theme === 'dark' ? 'light' : 'dark' })),
+  toggleTheme: () => {
+    const theme = get().theme === 'dark' ? 'light' : 'dark'
+    try { getStorage()?.setItem('meridian_theme', theme) } catch {}
+    set({ theme })
+  },
   setBasemapId: (id) => set((state) => {
     const basemapId = (id as string) === 'cycling-heatmap' ? 'strava-heatmap' : id
     return {
