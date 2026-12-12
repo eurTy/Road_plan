@@ -174,8 +174,6 @@ export interface RouteWaypoint {
   nextMode?: RoutingMode
 }
 
-export type ClimbPreference = 'flat' | 'balanced' | 'climber'
-
 export interface NogoPoint {
   id: string
   lon: number
@@ -209,10 +207,41 @@ export interface FocusedRiskHighlight {
   maxGradePct?: number
 }
 
+export interface RouteReviewContext {
+  projectRevision: number
+  legId: string
+  legRevision: number
+  inputHash: string
+}
+export interface ReviewIdentity extends RouteReviewContext { requestKey: string }
+export type ReviewStatus = 'reviewed' | 'timeout' | 'unavailable'
+export interface RouteReviewUpdate extends ReviewIdentity {
+  status: ReviewStatus
+  result: RouteResult
+}
+
+export interface RouteTimings {
+  tileCheckMs: number
+  baselineSolveMs: number
+  strategySolveMs: number
+  accessAuditMs: number
+  nationalRoadLookupMs: number
+  amapQueueWaitMs: number
+  amapHttpMs: number
+  providerConnectionMs: number
+  nogoSolveMs: number
+  firstRouteVisibleMs: number
+  finalReviewMs: number
+  amapRequests: number
+  amapReuses: number
+  localSolves: number
+  localReuses: number
+}
+
 export interface RouteComputeOptions {
+  reviewContext?: RouteReviewContext
   requestKey?: string
   strategyChange?: true
-  climbPreference?: ClimbPreference
   nogos?: NogoPoint[]
   amapReviewKey?: string
   onlineFallback?: 'never'
@@ -287,12 +316,42 @@ export interface RoutingTileProgress {
 
 export interface RoutingIssue {
   code: 'missing-map' | 'outside-coverage' | 'no-nearby-road' | 'disconnected' |
-    'blocked-stop' | 'blocked-crossing' | 'no-route' | 'unavailable' | 'timeout'
+    'blocked-stop' | 'blocked-crossing' | 'blocked-ferry' | 'no-route' | 'unavailable' | 'timeout'
   /** The one-based stop index within the leg, including its hidden shaping points. */
   stop?: number
 }
 
+export type BRouterTarget = 'public' | 'backup'
+export interface BRouterAttempt {
+  target: BRouterTarget
+  result: 'route' | 'cooldown' | 'upload' | 'timeout' | 'network-error' | 'invalid-response' | 'no-route' | 'http-error' | 'audit' | 'limit'
+  httpStatus?: number
+  retryAt?: number
+}
+export interface RouteDiagnostics {
+  timings?: RouteTimings
+  reviewStatus?: ReviewStatus
+  policy: 'privacy' | 'offline' | 'local-only' | 'covered' | 'online'
+  attempts: BRouterAttempt[]
+  bundled?: boolean
+  cached?: boolean
+  downloaded?: boolean
+  reused?: boolean
+}
+
+export interface PreviewSegment {
+  status: 'ready' | 'review' | 'blocked' | 'missing' | 'no-route' | 'too-far' | 'timeout'
+  coordinates: Coord[]
+}
+
+export interface RoutePreview {
+  aborted: boolean
+  segments: PreviewSegment[]
+}
+
 export interface RouteResult {
+  diagnostics?: RouteDiagnostics
+  reviewPending?: ReviewIdentity
   coordinates: Coord[]
   distanceM: number
   ascentM: number
@@ -313,7 +372,6 @@ export interface RouteResult {
   review?: RouteReview
   strategyEvaluation?: {
     mode: CyclingStrategy
-    climbPreference?: ClimbPreference
     baseline: 'distance-profile' | 'available-routes'
     baselineDistanceM: number
     baselineAscentM?: number
@@ -327,6 +385,8 @@ export interface RouteResult {
 }
 
 export interface RouteLeg {
+  diagnostics?: RouteDiagnostics
+  reviewPending?: ReviewIdentity
   id: string
   fromIndex: number
   toIndex: number
@@ -408,6 +468,15 @@ export interface RoutingWorkerStats {
   graphTimeouts: number
 }
 
+export interface BRouterProbe {
+  target: BRouterTarget
+  address: string
+  uploadMs?: number
+  routeMs?: number
+  error?: string
+  retryAt?: number
+}
+
 export interface BRouterOnlineCheck {
   outcome: 'route' | 'no-route' | 'http-error' | 'timeout' | 'network-error' | 'invalid-response'
   checkedAt: number
@@ -436,6 +505,7 @@ export interface BRouterStatus {
   routingBackend?: 'go' | 'electron'
   workerStats?: RoutingWorkerStats
   online?: {
+    publicUrl: string
     publicCheck?: BRouterOnlineCheck
     backupUrl?: string
     backupCheck?: BRouterOnlineCheck
@@ -456,6 +526,7 @@ export interface LocalRoutingStatus {
   segments?: { bundled: string[]; cached: string[] }
   cache?: BRouterCacheStatus
   onlineBackupUrl?: string
+  online?: BRouterStatus['online']
   map?: LocalRoadMap
   additionalMaps?: LocalRoadMap[]
 }

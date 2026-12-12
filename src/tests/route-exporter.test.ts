@@ -119,6 +119,13 @@ it.each(['unverified', 'prohibited'] as const)('keeps an %s crossing draft-only,
     properties: { draftOnly: true, risks: [risk], navigationWarning: expect.stringContaining('请绕行') } })
 })
 
+it('blocks a refused bicycle ferry for both navigation formats even after crossing review', () => {
+  const leg = { ...SAMPLE_PLAN.legs[0], routingIssue: { code: 'blocked-ferry' as const } }
+  for (const format of ['gpx', 'fit'] as const) {
+    expect(() => exportRouteToFile({ ...SAMPLE_PLAN, legs: [leg] }, format, '', { navigationReviewed: true })).toThrow('轮渡未允许')
+  }
+})
+
 it('blocks a prohibited crossing when the engine only has a diagnostic issue and no risk geometry', () => {
   const leg = { ...SAMPLE_PLAN.legs[0], routingIssue: { code: 'blocked-crossing' as const } }
   expect(navigationExportIssue([leg])).toContain('禁骑')

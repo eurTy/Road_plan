@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Marker, type GeoJSONSource, type Map as RoadMap, type Point, type PointLike } from 'maplibre-gl'
+import { Marker, type GeoJSONSource, type Map as RoadMap } from 'maplibre-gl'
 import { transformGeoJSONForDisplay, transformLineCoordsForDisplay } from '@shared/coords'
 import { CYCLING_ROUTE_PALETTE } from '@shared/opacity'
 import { isCyclingMode } from '@shared/route-choices'
@@ -8,54 +8,6 @@ import { FERRY_LABELS, ferryStatus } from '@shared/route-ferry'
 import type { Coord, RouteAlternative, RouteLeg } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
 import { badgeDiameter, hitWidth, placeRouteBadges, type BadgeBranch, type BadgeSlot } from './route-badge-layout'
-
-const reviewLayer = 'planner-route-review-line'
-const selectedLayer = 'planner-route-line'
-type Pixel = { x: number; y: number }
-
-function lineDistance(point: Pixel, line: number[][], map: RoadMap): number {
-  let nearest = Infinity
-  let a = map.project([line[0][0], line[0][1]])
-  for (let i = 1; i < line.length; i++) {
-    const b = map.project([line[i][0], line[i][1]])
-    const dx = b.x - a.x, dy = b.y - a.y
-    const t = Math.min(1, Math.max(0, ((point.x - a.x) * dx + (point.y - a.y) * dy) / (dx * dx + dy * dy || 1)))
-    nearest = Math.min(nearest, Math.hypot(point.x - a.x - t * dx, point.y - a.y - t * dy))
-    a = b
-  }
-  return nearest
-}
-
-/** Only pick the pale line when it is visible at the pointer. On identical road
- * segments the dark route is painted on top and retains its editing behaviour. */
-export function routeChoiceAt(map: RoadMap, point: Point): { legId: string; choiceId?: string } | undefined {
-  if (!map.getLayer(reviewLayer) || !map.getLayer(selectedLayer)) return
-  const radius = 7
-  const box: [PointLike, PointLike] = [[point.x - radius, point.y - radius], [point.x + radius, point.y + radius]]
-  const hits = map.queryRenderedFeatures(box, { layers: [reviewLayer, selectedLayer] })
-  if (!hits.some((hit) => hit.layer.id === reviewLayer)) return
-  let distance = Infinity, choice: { legId: string; choiceId?: string } | undefined
-  let activeDistance = Infinity
-  for (const feature of hits) {
-    const geometry = feature.geometry
-    const lines = geometry.type === 'MultiLineString' ? geometry.coordinates : geometry.type === 'LineString' ? [geometry.coordinates] : []
-    for (const line of lines) {
-      if (line.length < 2) continue
-      const d = lineDistance(point, line, map)
-      if (feature.layer.id === selectedLayer) activeDistance = Math.min(activeDistance, d)
-      else if (d <= radius) {
-        const id = feature.properties.choiceId || undefined
-        // Several pale alternatives can retrace the original outside a fork.
-        // Clicking that visible shared road should restore the unnumbered original.
-        if (d < distance - 0.5 || (Math.abs(d - distance) <= 0.5 && !id && choice?.choiceId)) {
-          distance = d
-          choice = { legId: String(feature.properties.legId), choiceId: id }
-        }
-      }
-    }
-  }
-  return distance + 0.75 < activeDistance ? choice : undefined
-}
 
 type Palette = typeof CYCLING_ROUTE_PALETTE[keyof typeof CYCLING_ROUTE_PALETTE]
 type Crs = 'WGS84' | 'GCJ02'
@@ -131,15 +83,17 @@ function ChoiceBadge({ map, badge, slot, opened, setDetail }: {
         }}
         onFocus={(e) => { if (e.currentTarget.matches(':focus-visible')) setDetail('preview') }}
         onBlur={(e) => { if (!element.contains(e.relatedTarget as Node | null)) { cancelTimer(); setDetail('leave') } }}
-        onClick={() => {
+        onClick={(event) => {
           cancelTimer()
-          if (!choice.reviewOnly) useAppStore.getState().selectRouteAlternative(leg.id, choice.id)
-          setDetail('pin')
+          const rect = map.getCanvas().getBoundingClientRect()
+          useAppStore.getState().selectRouteAlternative(leg.id, choice.id,
+            { x: event.clientX - rect.left, y: event.clientY - rect.top })
+          setDetail(choice.reviewOnly ? 'dismiss' : 'pin')
         }}
         className="relative grid cursor-pointer place-items-center rounded-full border-0 bg-transparent p-0 focus-visible:outline-2"
-        style={{ width: hitWidth(number), height: 24, color: palette.ink }}>
+        style={{ width: hitWidth(number), height: 24, color: choice.reviewOnly ? '#451a03' : palette.ink }}>
         <span data-route-choice-symbol="" aria-hidden="true" className="pointer-events-none grid place-items-center rounded-full border border-white text-[10px] font-semibold leading-none tabular-nums"
-          style={{ width: diameter, height: 16, background: selected ? palette.active : palette.pale,
+          style={{ width: diameter, height: 16, background: choice.reviewOnly ? '#fbbf24' : selected ? palette.active : palette.pale,
             boxShadow: '0 0 0 1px ' + palette.outline }}>{number}</span>
       </button>
       {opened && <div data-testid="route-choice-info" role="status"
@@ -165,8 +119,8 @@ export function MapRouteChoices({ map, legs, crs, enabled, interactive, styleEpo
       const choices = leg.review?.alternatives
       if (leg.isPending || !choices?.length || !isCyclingMode(leg.mode)) continue
       const palette = CYCLING_ROUTE_PALETTE[leg.mode]
-      const addLine = (choiceId: string, coordinates: Coord[], distanceM: number) => features.push({
-        type: 'Feature', properties: { legId: leg.id, choiceId, color: palette.pale, outline: palette.outline, distanceM },
+      const addLine = (choiceId: string, coordinates: Coord[], distanceM: number, pending = false) => features.push({
+        type: 'Feature', properties: { legId: leg.id, choiceId, color: pending ? '#fbbf24' : palette.pale, outline: pending ? '#92400e' : palette.outline, distanceM, reviewOnly: pending },
         geometry: { type: 'LineString', coordinates: coordinates.map(([x, y]) => [x, y]) }
       })
       const original = leg.originalPath ?? leg
@@ -178,7 +132,7 @@ export function MapRouteChoices({ map, legs, crs, enabled, interactive, styleEpo
       const frequency = new Map<string, number>()
       for (const keys of edges) for (const edge of new Set(keys)) frequency.set(edge, (frequency.get(edge) ?? 0) + 1)
       for (const [index, choice] of choices.entries()) {
-        if (choice.id !== leg.selectedAlternativeId) addLine(choice.id, choice.path.coordinates, choice.path.distanceM)
+        if (choice.id !== leg.selectedAlternativeId) addLine(choice.id, choice.path.coordinates, choice.path.distanceM, choice.reviewOnly)
         const [x, y] = transformLineCoordsForDisplay([choice.anchor], crs)[0]
         const branch = edges[index].flatMap((key, i) => originalEdges.has(key) ? [] : [{ key, i }])
         const unique = branch.filter(({ key }) => frequency.get(key) === 1)
@@ -201,23 +155,16 @@ export function MapRouteChoices({ map, legs, crs, enabled, interactive, styleEpo
       if (frame || !dirty || map.isMoving()) return
       frame = requestAnimationFrame(() => {
         frame = 0
-        if (map.isMoving() || !map.getLayer(reviewLayer) || !map.isSourceLoaded('planner-route-review') ||
+        if (map.isMoving() || !map.getLayer('planner-route-review-line') || !map.isSourceLoaded('planner-route-review') ||
             !map.isSourceLoaded('planner-route')) return
         dirty = false
         setSlots(placeRouteBadges(map, badges))
       })
     }
     const close = () => setOpen(null)
-    const handleRouteClick = (event: { point: Point }) => {
-      const hit = routeChoiceAt(map, event.point)
-      const preview = hit && badges.find(({ leg, choice }) =>
-        leg.id === hit.legId && choice.id === hit.choiceId && choice.reviewOnly)
-      if (preview) setOpen({ key: preview.key, pinned: true })
-      else close()
-    }
     const moving = () => { dirty = true; close(); setSlots(new Map()) }
     const changed = () => { dirty = true; schedule() }
-    const subscriptions = [map.on('click', handleRouteClick), map.on('movestart', moving), map.on('moveend', changed),
+    const subscriptions = [map.on('click', close), map.on('movestart', moving), map.on('moveend', changed),
       map.on('resize', changed), map.on('idle', schedule), map.on('sourcedata', (event) => {
         if (['planner-route-review', 'planner-route', 'planner-risks'].includes(event.sourceId)) changed()
       })]

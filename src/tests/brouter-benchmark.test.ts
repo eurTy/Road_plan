@@ -1,7 +1,7 @@
 import fs from 'fs'
 import path from 'path'
 import { describe, expect, it } from 'vitest'
-import { applyClimbPreferenceToBrf, auditRouteRisks } from '../main/routing/brouter-service'
+import { auditRouteRisks } from '../main/routing/brouter-service'
 import { detectSteepGradeRisks } from '../shared/geo'
 import type { Coord, FootprintSegment } from '../shared/types'
 
@@ -342,20 +342,15 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
     expect(steep[0].maxGradePct).toBeGreaterThanOrEqual(9.5)
   })
 
-  it('Scenario 5 (Climb Preference Ordering): maintains monotonic uphillcost and uphillcutoff hierarchy', () => {
+  it('keeps fixed uphill costs on both road profiles', () => {
     const extractGlobal = (brf: string) => {
       const uphillcost = Number(brf.match(/assign\s+uphillcost\s*=\s*([\d.]+)/)?.[1])
       const uphillcutoff = Number(brf.match(/assign\s+uphillcutoff\s*=\s*([\d.]+)/)?.[1])
       return { uphillcost, uphillcutoff }
     }
-    const flat = extractGlobal(applyClimbPreferenceToBrf(frontageBrf, 'flat'))
-    const balanced = extractGlobal(applyClimbPreferenceToBrf(frontageBrf, 'balanced'))
-    const climber = extractGlobal(applyClimbPreferenceToBrf(frontageBrf, 'climber'))
-
-    expect(flat.uphillcost).toBeGreaterThan(balanced.uphillcost)
-    expect(balanced.uphillcost).toBeGreaterThan(climber.uphillcost)
-    expect(flat.uphillcutoff).toBeLessThan(balanced.uphillcutoff)
-    expect(balanced.uphillcutoff).toBeLessThan(climber.uphillcutoff)
+    for (const brf of [frontageBrf, mainRoadBrf]) {
+      expect(extractGlobal(brf)).toEqual({ uphillcost: 65, uphillcutoff: 1.5 })
+    }
   })
 
   it('weighs main-road bridge, tunnel and ground edges while preserving access rules', () => {

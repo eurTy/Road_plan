@@ -22,6 +22,7 @@ export interface ReviewWindow {
   nationalRoad?: NationalRoadDetour
   crossingPoint?: [number, number]
   crossing?: Coord[]
+  roadEvidence?: string
   kind?: 'bridge' | 'tunnel'
   waypointSpan?: number
 }

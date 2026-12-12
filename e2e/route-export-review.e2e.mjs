@@ -73,8 +73,8 @@ try {
   }, { exportDirectory, profile })
   const win = await app.firstWindow()
   await win.waitForFunction(() => typeof window.roadplan?.exportRoute === 'function')
-  await win.getByRole('button', { name: '离线算路', exact: true }).click()
-  await win.getByText('本地 BRouter 离线算路', { exact: true }).waitFor()
+  await win.getByRole('button', { name: '算路与缓存', exact: true }).click()
+  await win.getByText('本地 BRouter 算路与缓存', { exact: true }).waitFor()
   const localStatus = await win.evaluate(() => window.roadplan.getLocalRoutingStatus())
   assert.equal(localStatus.state, 'ready')
   if (workspace) assert(localStatus.cache, 'The workspace fixture must use the bundled BRouter runtime')
@@ -145,6 +145,12 @@ try {
   assert.deepEqual((await state()).events.slice(initial).map(({ type }) => type), ['save', 'save'])
   let reviewedNavigationExports = 0
   if (delta) {
+    const pending = plan('pending-review', 'local-brouter')
+    pending.legs[0].reviewPending = { projectRevision: 1, legId: pending.legs[0].id,
+      requestKey: 'pending', legRevision: 7, inputHash: 'fixture' }
+    const beforeHold = (await state()).events.length
+    for (const format of ['fit', 'gpx']) await assert.rejects(exportRoute(pending, format), /桥隧复核进行中/)
+    assert.equal((await state()).events.length, beforeHold, 'pending review must precede all native dialogs')
     for (const source of ['local-brouter', 'online-brouter']) {
       const crossing = plan(`${source}-crossings`, source, 'unverified')
       crossing.legs[0].risks = [
@@ -180,7 +186,7 @@ try {
   }
   assert.equal((await state()).blockedFetches, 0)
   const report = { baseline, workspace, hardBlockedNavigationExports: 8, savedBridgeDrafts: 4,
-    testedSources: ['local-brouter', 'online-brouter', 'amap-cycling'], reviewedNavigationExports,
+    testedSources: ['local-brouter', 'online-brouter', 'amap-cycling'], reviewedNavigationExports, pendingReviewHolds: delta ? 2 : 0,
     navigationExportsWithoutReviewableRisks: 2,
     outboundRoutingRequests: 0, localStatusPanelVerified: true, cacheLimitAndBackupVerified: Boolean(localStatus.cache),
     cacheDeletionVerified: workspace && Boolean(localStatus.cache), bundledTiles: localStatus.segments.bundled.length }

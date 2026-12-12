@@ -320,7 +320,7 @@ export function auditUnmarkedCrossings(rows: readonly (StructureAuditRow | null)
         const evidence = waterEvidence ? '有跨水设施标记' : kind === 'bridge' ? '长跨且有近水系线索' :
           exposed ? '机动车道暴露较高' : '隧道较长'
         risks.push({ kind, access: 'unverified', requiresExportReview: true, distanceM: Math.round(distanceM), coordinates,
-          highMotorExposure: kind === 'tunnel' && exposed || undefined,
+          highMotorExposure: exposed || undefined,
           label: `${kind === 'bridge' ? '桥梁' : '隧道'}未标明骑行通道（${evidence}）` })
       }
     }

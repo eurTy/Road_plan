@@ -3,7 +3,7 @@
  * @description Zustand 全局工作台状态管理中心。
  * 核心管理：
  * - 路书规划态：途经点（waypoints）、分段（legs）算路结果缓存（LRU 500 条）、并发中止与版本竞态防护、
- *   拖拽/改道实时预览、原位切分、两段合并、多步撤销/重做栈（undo/redo）、爬坡偏好与避让点（nogoPoints）
+ *   拖拽/改道实时预览、原位切分、两段合并、多步撤销/重做栈（undo/redo）、骑行策略与避让点（nogoPoints）
  * - 足迹台账态：GeoPackage 项目快照、待核草线/挂起/采纳/撤回工作流、导入轨迹与过路检索候选
  * - 视图配置态：底图切换、图层显隐、热力图 URL、高程抽屉悬停联动及检索历史持久化
  */
@@ -31,7 +31,6 @@ import type {
   AuditReportSummary,
   BasemapId,
   LocalRoutingStatus,
-  ClimbPreference,
   Coord,
   CuePoint,
   CyclingStrategy,
@@ -47,7 +46,7 @@ import type {
   RoutePart,
   RoutePlan,
   RouteProgressStage,
-  RouteResult,
+  RouteResult, ReviewIdentity, RouteReviewUpdate,
   RouteRiskSegment,
   RouteWaypoint,
   RoutingMode,
@@ -67,12 +66,16 @@ function getStorage(): MinimalStorage | undefined {
   return (globalThis as unknown as { localStorage?: MinimalStorage }).localStorage
 }
 
+function plannerApi() {
+  return (globalThis as unknown as { window?: { roadplan?: RoadPlanAPI } }).window?.roadplan
+}
+
 function getRoadPlanApi(): RoadPlanAPI {
-  const g = globalThis as unknown as { window?: { roadplan?: RoadPlanAPI } }
-  if (!g.window?.roadplan) {
+  const api = plannerApi()
+  if (!api) {
     throw new Error('RoadPlan IPC API is not initialized')
   }
-  return g.window.roadplan
+  return api
 }
 
 function loadSearchHistory(): SearchHistoryItem[] {
@@ -99,24 +102,6 @@ function loadHeatmapTileUrl(): string {
     return getStorage()?.getItem('roadplan_heatmap_tile_url') ?? ''
   } catch {
     return ''
-  }
-}
-
-function loadClimbPreference(): ClimbPreference {
-  try {
-    const raw = getStorage()?.getItem('roadplan_climb_pref')
-    if (raw === 'flat' || raw === 'balanced' || raw === 'climber') return raw
-  } catch {
-    // ignore
-  }
-  return 'balanced'
-}
-
-function saveClimbPreference(pref: ClimbPreference): void {
-  try {
-    getStorage()?.setItem('roadplan_climb_pref', pref)
-  } catch {
-    // ignore
   }
 }
 
@@ -191,7 +176,11 @@ interface PlannerSnapshot {
   defaultRoutingMode: RoutingMode
 }
 
+export interface RouteHit { legId: string; choiceId?: string; active?: boolean }
+export interface ChoicePoint { x: number; y: number }
+
 interface AppState {
+  choicePrompt: { hits: RouteHit[]; at?: ChoicePoint } | null
   mode: AppMode
   theme: ThemeMode
   basemapId: BasemapId
@@ -217,7 +206,6 @@ interface AppState {
   // Planner state
   routeName: string
   defaultRoutingMode: RoutingMode
-  climbPreference: ClimbPreference
   nogoPoints: NogoPoint[]
   waypoints: RouteWaypoint[]
   legs: RouteLeg[]
@@ -262,7 +250,7 @@ interface AppState {
   setHoverCoord: (coord: [number, number] | null) => void
   focusRiskSegment: (legIndex: number, risk: RouteRiskSegment) => void
   clearFocusedRisk: () => void
-  selectRouteAlternative: (legId: string, choiceId?: string) => void
+  selectRouteAlternative: (legId: string, choiceId?: string, at?: ChoicePoint) => void
   dismissLegRisk: (legIndex: number, risk: RouteRiskSegment) => void
   restoreDismissedRisks: () => Promise<void>
   setLocalRoutingStatus: (status: LocalRoutingStatus) => void
@@ -286,7 +274,6 @@ interface AppState {
   setRouteName: (name: string) => void
   setDefaultRoutingMode: (mode: RoutingMode) => void
   setCyclingStrategy: (mode: CyclingStrategy) => Promise<void>
-  setClimbPreference: (pref: ClimbPreference) => Promise<void>
   addNogoPoint: (lon: number, lat: number, label?: string, radiusM?: number) => Promise<void>
   removeNogoPoint: (id: string) => Promise<void>
   clearNogoPoints: () => Promise<void>
@@ -327,6 +314,9 @@ interface AppState {
 
 const LEG_CACHE_MAX = 500
 const legCache = new Map<string, RouteLeg>()
+// Coordinates are weak keys only. Retiring a leg or cancelling a frame needs no
+// retained track, timer or observer per request.
+export const firstFrameStarts = new WeakMap<Coord[], number>()
 let projectRevision = 0
 const activeLegTokens = new Map<string, number>()
 const pendingLegReplies = new Map<number, () => void>()
@@ -338,10 +328,98 @@ const routeReplyTimedOut = '算路服务超时，可单独重算本段'
 let legSeqCounter = 0
 let legJobTokenSeq = 0
 let riskFocusSeqCounter = 0
-let currentClimbPreference: ClimbPreference = loadClimbPreference()
 let currentNogoPoints: NogoPoint[] = loadNogoPoints()
 let currentDismissedRiskKeys: string[] = loadDismissedRiskKeys()
 let currentDismissedRiskSet: Set<string> = new Set(currentDismissedRiskKeys)
+
+// Keep one listener for the planner, independently of route:compute. A very
+// fast local review can arrive before invoke() has installed its first result.
+interface ReviewJob {
+  id: ReviewIdentity
+  pins: string
+  cacheKey: string
+  handedOff?: boolean
+  early?: RouteReviewUpdate
+  watchdog?: ReturnType<typeof setTimeout>
+}
+const reviews = new Map<string, ReviewJob>()
+let unsubscribeReviews: (() => void) | undefined
+
+function sameReview(a: ReviewIdentity, b?: ReviewIdentity) {
+  return b && a.requestKey === b.requestKey && a.projectRevision === b.projectRevision &&
+    a.legId === b.legId && a.legRevision === b.legRevision && a.inputHash === b.inputHash
+}
+
+function pinSignature(state: AppState, leg: RouteLeg, mode = leg.mode, via = leg.viaCoords) {
+  const pins = [leg.fromWaypointId, leg.toWaypointId].map(id => {
+    const point = state.waypoints.find(w => w.id === id)
+    return [id, point?.lon, point?.lat]
+  })
+  return JSON.stringify([pins, via ?? [], mode, state.nogoPoints])
+}
+
+function inputHash(value: string) {
+  let a = 2166136261, b = 5381
+  for (let i = 0; i < value.length; i++) {
+    a = Math.imul(a ^ value.charCodeAt(i), 16777619)
+    b = Math.imul(b, 33) ^ value.charCodeAt(i)
+  }
+  return (a >>> 0).toString(16) + '-' + (b >>> 0).toString(16)
+}
+
+function forgetReview(legId: string, cancel = false) {
+  const job = reviews.get(legId)
+  if (!job) return
+  reviews.delete(legId)
+  clearTimeout(job.watchdog)
+  if (!reviews.size) {
+    unsubscribeReviews?.()
+    unsubscribeReviews = undefined
+  }
+  if (cancel) void stopEngineRoute(job.id.requestKey)
+}
+
+function currentReview(state: AppState, job: ReviewJob, leg?: RouteLeg) {
+  return leg && sameReview(job.id, leg.reviewPending) && job.id.projectRevision === projectRevision &&
+    !leg.selectedAlternativeId && !leg.requestedMode && !leg.isPending && job.pins === pinSignature(state, leg)
+}
+
+function applyReview(packet: RouteReviewUpdate) {
+  const job = reviews.get(packet.legId)
+  if (!job || !sameReview(job.id, packet)) return
+  if (isLegJobActive(packet.legId, packet.legRevision)) { job.early = packet; return }
+  const state = useAppStore.getState()
+  const leg = state.legs.find(l => l.id === packet.legId)
+  if (!leg || activeLegTokens.has(leg.id) || !currentReview(state, job, leg)) return
+  forgetReview(leg.id)
+  const r = packet.result
+  const risks = filterDismissedRisks(r.risks, currentDismissedRiskSet)
+  const updated: ComputedLeg = {
+    ...leg, ...routeGeometry(r), risks, review: r.review, reviewPending: undefined, diagnostics: r.diagnostics,
+    isDirectFallback: r.source === 'direct' || !!r.parts?.some(p => p.source === 'direct') || undefined,
+    blockedByProhibition: r.blockedByProhibition, accessRerouted: r.accessRerouted,
+    needsManualVerify: needsVerification(r, leg.mode, risks)
+  }
+  if (packet.status === 'reviewed' && !updated.isDirectFallback && !updated.auditIncomplete &&
+      !updated.warning && !updated.routingIssue && !r.risks?.some(k => k.access)) {
+    setCachedLeg(job.cacheKey, { ...updated, risks: r.risks, needsManualVerify: r.needsManualVerify }, updated.viaCoords)
+  } else legCache.delete(job.cacheKey)
+  const started = firstFrameStarts.get(leg.coordinates)
+  if (started !== undefined && !updated.isDirectFallback) firstFrameStarts.set(updated.coordinates, started)
+  const legs = state.legs.map(l => l === leg ? updated : l)
+  useAppStore.setState({ legs, cuePoints: syncCueDistances(state.cuePoints, legs) })
+}
+
+// Drag starts invalidate only the touched spans. Return the new reference for
+// the map's identity-based drag guard, including when Escape cancels the edit.
+export function interruptLegReview(leg: RouteLeg): RouteLeg {
+  if (!leg.reviewPending) return leg
+  forgetReview(leg.id, true)
+  const stopped: RouteLeg = { ...leg, reviewPending: undefined, needsManualVerify: true,
+    diagnostics: leg.diagnostics && { ...leg.diagnostics, reviewStatus: 'unavailable' } }
+  useAppStore.setState(s => ({ legs: s.legs.map(l => l === leg ? stopped : l) }))
+  return stopped
+}
 
 function beginLegJob(legId: string): number {
   cancelLegJob(legId)
@@ -357,12 +435,31 @@ function isLegJobActive(legId: string, token: number): boolean {
 function finishLegJob(legId: string, token: number, warning = '本段算路未完成，可单独重算'): void {
   if (!isLegJobActive(legId, token)) return
   activeLegTokens.delete(legId)
+  const job = reviews.get(legId)
+  if (job) {
+    const s = useAppStore.getState()
+    if (!currentReview(s, job, s.legs.find(l => l.id === legId))) forgetReview(legId, job.handedOff)
+    else if (job.early) applyReview(job.early)
+    else job.watchdog = setTimeout(() => {
+      const leg = useAppStore.getState().legs.find(l => l.id === legId)
+      if (leg && reviews.get(legId) === job) interruptLegReview(leg)
+    }, 22_000)
+  }
   useAppStore.setState((state) => {
     const isRouting = activeLegTokens.size > 0
     const { [legId]: _completed, ...routeProgress } = state.routeProgress
     const { [legId]: _completedTile, ...routeTileProgress } = state.routeTileProgress
-    const index = state.legs.findIndex((leg) => leg.id === legId && leg.isPending)
+    const index = state.legs.findIndex((leg) => leg.id === legId)
     if (index < 0) return { isRouting, routeProgress, routeTileProgress }
+    const current = state.legs[index]
+    if (!current.isPending) {
+      // A failed refresh may have kept the former geometry. Its review was
+      // cancelled when this edit began, so the old hold must not survive it.
+      if (!current.reviewPending || reviews.has(legId)) return { isRouting, routeProgress, routeTileProgress }
+      const legs = [...state.legs]
+      legs[index] = { ...current, reviewPending: undefined, needsManualVerify: true }
+      return { isRouting, routeProgress, routeTileProgress, legs }
+    }
     // A rejected or cancelled request must release its still-current placeholder.
     const legs = [...state.legs]
     const leg = legs[index]
@@ -382,6 +479,7 @@ async function stopEngineRoute(key?: string): Promise<void> {
 }
 
 function cancelLegJob(legId: string): void {
+  forgetReview(legId, !activeLegTokens.has(legId))
   const token = activeLegTokens.get(legId)
   if (token === undefined) return
   activeLegTokens.delete(legId)
@@ -396,6 +494,7 @@ function cancelLegJob(legId: string): void {
 }
 
 function clearAllLegJobs(): void {
+  for (const id of reviews.keys()) forgetReview(id, !activeLegTokens.has(id))
   activeLegTokens.clear()
   for (const stopWaiting of pendingLegReplies.values()) stopWaiting()
   useAppStore.setState({ routeProgress: {}, routeTileProgress: {} })
@@ -404,7 +503,7 @@ function clearAllLegJobs(): void {
 type RouteJobOptions = Pick<RouteComputeOptions, 'strategyChange' | 'dragEdit'>
 
 function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: string, token: number,
-  options: RouteJobOptions = {}): Promise<RouteResult | undefined> {
+  cacheKey: string, options: RouteJobOptions = {}): Promise<RouteResult | undefined> {
   const api = getRoadPlanApi()
   const key = routeJobKey(token)
   const routeTimeout = options.strategyChange ? STRATEGY_REPLY_TIMEOUT_MS : ROUTE_REPLY_TIMEOUT_MS
@@ -445,7 +544,17 @@ function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: s
         })
       }
     })
-    api.computeRoute(points, mode, buildComputeRouteArg(key, options)).then(resolve, reject)
+    let arg = buildComputeRouteArg(key, options)
+    const s = useAppStore.getState()
+    const leg = s.legs.find(l => l.id === legId)
+    if (leg && isCyclingMode(mode) && typeof api.onRouteReviewUpdate === 'function') {
+      unsubscribeReviews ??= api.onRouteReviewUpdate(applyReview)
+      const pins = pinSignature(s, leg, mode, points.slice(1, -1))
+      const reviewContext = { projectRevision, legId, legRevision: token, inputHash: inputHash(JSON.stringify([points, pins])) }
+      reviews.set(legId, { id: { ...reviewContext, requestKey: key }, pins, cacheKey })
+      arg = { ...(typeof arg === 'string' ? { requestKey: key } : arg), reviewContext }
+    }
+    api.computeRoute(points, mode, arg).then(resolve, reject)
   }).finally(() => {
     clearTimeout(timer)
     unsubscribe?.()
@@ -455,7 +564,7 @@ function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: s
 
 function buildComputeRouteArg(requestKey: string, { strategyChange, dragEdit }: RouteJobOptions): string | RouteComputeOptions {
   const amapReviewKey = useAppStore.getState().amapKey.trim() || undefined
-  if (!strategyChange && !dragEdit && !amapReviewKey && currentClimbPreference === 'balanced' && currentNogoPoints.length === 0) {
+  if (!strategyChange && !dragEdit && !amapReviewKey && currentNogoPoints.length === 0) {
     return requestKey
   }
   return {
@@ -463,7 +572,6 @@ function buildComputeRouteArg(requestKey: string, { strategyChange, dragEdit }: 
     strategyChange,
     dragEdit,
     amapReviewKey,
-    climbPreference: currentClimbPreference,
     nogos: currentNogoPoints.length > 0 ? currentNogoPoints : undefined
   }
 }
@@ -478,7 +586,6 @@ export function clearLegCacheForTests(): void {
   clearAllLegJobs()
   legSeqCounter = 0
   legJobTokenSeq = 0
-  currentClimbPreference = 'balanced'
   currentNogoPoints = []
   currentDismissedRiskKeys = []
   currentDismissedRiskSet = new Set()
@@ -489,7 +596,6 @@ export function clearLegCacheForTests(): void {
   }
   try {
     useAppStore?.setState({
-      climbPreference: 'balanced',
       nogoPoints: [],
       focusedRisk: null,
       dismissedRiskKeys: []
@@ -577,9 +683,8 @@ function buildLegCacheKey(
           .map((n) => `${n.lon},${n.lat},${n.radiusM}`)
           .join(';')
       : ''
-  const climbPreference = mode === 'cycle-frontage' || mode === 'cycle-main' ? currentClimbPreference : 'balanced'
   const mapRevision = useAppStore.getState().localRoutingStatus?.revision ?? ''
-  return `${projectRevision}|${from.lon},${from.lat}->${to.lon},${to.lat}|${mode}|${climbPreference}|${viaStr}|${nogoStr}|${mapRevision}`
+  return `${projectRevision}|${from.lon},${from.lat}->${to.lon},${to.lat}|${mode}|${viaStr}|${nogoStr}|${mapRevision}`
 }
 
 function cloneCoords(coords: Coord[]): Coord[] {
@@ -622,6 +727,7 @@ function getCachedLeg(
   const filteredRisks = filterDismissedRisks(hit.risks, currentDismissedRiskSet)
   return {
     ...hit,
+    diagnostics: hit.diagnostics && { ...hit.diagnostics, reused: true },
     id: preserveId ?? nextLegId(`leg_${from.id}_${to.id}`),
     fromIndex,
     toIndex,
@@ -659,6 +765,7 @@ function createSnapshot(
     waypoints: s.waypoints.map((w) => ({ ...w })),
     legs: s.legs.map((l) => ({
       ...l,
+      ...(l.reviewPending ? { reviewPending: undefined, isPending: true } : {}),
       viaCoords: l.viaCoords ? l.viaCoords.map((v) => [v[0], v[1]]) : undefined,
       coordinates: cloneCoords(l.coordinates)
     })),
@@ -711,14 +818,19 @@ async function computeLeg(
   if (lowerBoundM > ROUTE_LEG_LIMIT_M) return overLimit(lowerBoundM)
   if (!options?.bypassCache) {
     const cached = getCachedLeg(from, to, fromIndex, toIndex, mode, viaCoords, preserveId)
-    if (cached) return cached
+    // An explicit strategy switch must re-check dynamic crossing evidence.
+    if (cached && !(options?.strategyChange && cached.review)) return cached
   }
   const cacheKey = buildLegCacheKey(from, to, mode, viaCoords)
   const routingProjectRevision = projectRevision
+  const started = performance.now()
 
   let res: RouteResult | undefined
   try {
-    res = await requestLegRoute(routePts, mode, preserveId, jobToken, options)
+    res = await requestLegRoute(routePts, mode, preserveId, jobToken, cacheKey, options)
+    const job = reviews.get(preserveId)
+    if (job && sameReview(job.id, res?.reviewPending)) job.handedOff = true
+    else if (res?.reviewPending) void stopEngineRoute(routeJobKey(jobToken))
   } catch (error) {
     if (isLegJobActive(preserveId, jobToken)) {
       const timedOut = error instanceof Error && error.message === routeReplyTimedOut
@@ -755,6 +867,7 @@ async function computeLeg(
   const parts = res.parts ?? (res.coordinates.length >= 2 ?
     [{ startIndex: 0, endIndex: res.coordinates.length - 1, source: res.source }] : undefined)
   const leg: ComputedLeg = {
+    diagnostics: res.diagnostics,
     id: preserveId,
     fromIndex,
     toIndex,
@@ -776,9 +889,12 @@ async function computeLeg(
     needsManualVerify: needsVerification({ ...res, parts }, mode, filteredRisks),
     warning: res.warning,
     risks: filteredRisks,
+    reviewPending: routingProjectRevision === projectRevision && reviews.has(preserveId) ? res.reviewPending : undefined,
     review: routingProjectRevision === projectRevision ? res.review : undefined
   }
-  if (!isDirectFallback && !leg.review && !leg.warning && !leg.auditIncomplete &&
+  if (res.diagnostics?.timings && !isDirectFallback) firstFrameStarts.set(leg.coordinates, started)
+  if (leg.reviewPending) legCache.delete(cacheKey)
+  if (!res.reviewPending && !isDirectFallback && !leg.review && !leg.warning && !leg.auditIncomplete &&
       routingProjectRevision === projectRevision) {
     // Store unfiltered risks in cache so restoreDismissedRisks or cache hits filter dynamically
     setCachedLeg(cacheKey, { ...leg, risks: rawRisks, needsManualVerify: res.needsManualVerify }, viaCoords)
@@ -1123,6 +1239,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   showElevationDrawer: true,
   showHeatmapOverlay: false,
   showRouteAlternatives: true,
+  choicePrompt: null,
 
   project: null,
   importedRawTracks: [],
@@ -1131,7 +1248,6 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   routeName: '新建骑行路书',
   defaultRoutingMode: 'cycle-main',
-  climbPreference: currentClimbPreference,
   nogoPoints: currentNogoPoints,
   waypoints: [],
   legs: [],
@@ -1205,25 +1321,31 @@ export const useAppStore = create<AppState>((set, get) => ({
   setSelectedSegmentId: (selectedSegmentId) => set({ selectedSegmentId }),
   setRoadCandidates: (roadCandidates) => set({ roadCandidates }),
   setHoverCoord: (hoverCoord) => set({ hoverCoord }),
-  selectRouteAlternative: (legId, choiceId) => set((s) => {
+  selectRouteAlternative: (legId, choiceId, at) => {
+    const s = get()
+    if (s.choicePrompt) set({ choicePrompt: null })
     const leg = s.legs.find((item) => item.id === legId)
-    if (!leg?.review || leg.isPending || activeLegTokens.has(legId) || leg.selectedAlternativeId === choiceId) return s
+    const expired = () => s.pushToast('路线方案已更新，请重新选择', 'warning')
+    if (!leg?.review) return expired()
     const option = choiceId ? leg.review.alternatives?.find((choice) => choice.id === choiceId) : undefined
-    if (option?.reviewOnly) return s
+    if (option?.reviewOnly) return set({ choicePrompt: { hits: [{ legId, choiceId }], at } })
+    if (leg.isPending || activeLegTokens.has(legId)) return s.pushToast('该路段正在核对，请稍后再选')
+    if (leg.selectedAlternativeId === choiceId) return s.pushToast('当前已使用这条路线')
     const path = choiceId ? option?.path : leg.originalPath
-    if (!path || (isCyclingMode(leg.mode) && path.distanceM > ROUTE_LEG_LIMIT_M)) return s
+    if (!path || path.coordinates.length < 2) return expired()
+    if (isCyclingMode(leg.mode) && path.distanceM > ROUTE_LEG_LIMIT_M) return s.pushToast(ROUTE_LEG_LIMIT_MESSAGE, 'warning')
     const risks = filterDismissedRisks(path.risks, currentDismissedRiskSet)
     const updated: RouteLeg = {
-      ...leg, ...routeGeometry(path), risks,
+      ...leg, ...routeGeometry(path), risks, reviewPending: undefined,
       isDirectFallback: path.parts?.some((part) => part.source === 'direct') || undefined,
       needsManualVerify: needsVerification(path, leg.mode, risks),
       originalPath: choiceId ? leg.originalPath ?? routeGeometry(leg) : undefined,
       selectedAlternativeId: choiceId
     }
     const legs = s.legs.map((item) => item === leg ? updated : item)
-    return { legs, cuePoints: syncCueDistances(s.cuePoints, legs), focusedRisk: null,
-      undoStack: [...s.undoStack.slice(-24), createSnapshot(s)], redoStack: [] }
-  }),
+    set({ legs, cuePoints: syncCueDistances(s.cuePoints, legs), focusedRisk: null,
+      undoStack: [...s.undoStack.slice(-24), createSnapshot(s)], redoStack: [] })
+  },
   focusRiskSegment: (legIndex, risk) => {
     const s = get()
     const span = resolveRiskDistanceSpan(s.legs, legIndex, risk)
@@ -1403,22 +1525,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     const indices = s.legs.flatMap((leg, index) => isCyclingMode(leg.mode) ? [index] : [])
     await changeCyclingStrategy(get, set, indices, mode)
-  },
-
-  setClimbPreference: async (pref) => {
-    const s = get()
-    if (s.climbPreference === pref) return
-    currentClimbPreference = pref
-    saveClimbPreference(pref)
-    set({ climbPreference: pref })
-
-    const indices = s.legs.flatMap((leg, index) => {
-      const mode = leg.requestedMode ?? leg.mode
-      return mode === 'cycle-frontage' || mode === 'cycle-main' ? [index] : []
-    })
-    await recomputeLegsBatch(get, set, indices, {
-      refreshInPlace: true, keepSolvedOnFailure: true, toastOnErrorPrefix: '切换坡度偏好重算失败'
-    })
   },
 
   addNogoPoint: async (lon, lat, label = '禁行绕开', radiusM = 120) => {
@@ -1624,7 +1730,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const active = () => isLegJobActive(id, token)
       try {
         let resolved: (RouteLeg & { aborted?: boolean }) | undefined
-        if (fixed) {
+        if (fixed && typeof plannerApi()?.onRouteReviewUpdate !== 'function') {
           const [x, y] = moveEnd ? fixed.coordinates.at(-1)! : fixed.coordinates[0]
           const viaWp = { ...(moveEnd ? from : to), lon: x, lat: y }
           const changed = await computeLeg(moveEnd ? viaWp : from, moveEnd ? to : viaWp,
@@ -1835,6 +1941,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         redoStack: [],
         isRouting: activeLegTokens.size > 0
       })
+      if (isCyclingMode(mode) && typeof plannerApi()?.onRouteReviewUpdate === 'function') {
+        await recomputeLegsBatch(get, set, [legIndex, legIndex + 1], { bypassCache: true })
+      }
       return { waypointId: wp.id, index: legIndex + 1 }
     }
 
@@ -2261,6 +2370,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       undoStack: [...s.undoStack.slice(-24), snap],
       redoStack: []
     })
+    if (isCyclingMode(mode) && typeof plannerApi()?.onRouteReviewUpdate === 'function') {
+      void recomputeLegsBatch(get, set, [startLegIndex], { bypassCache: true })
+    }
     return true
   },
 
@@ -2530,3 +2642,27 @@ export const useAppStore = create<AppState>((set, get) => ({
     return base
   }
 }))
+
+// A single structural guard also covers undo/redo, reindex, project or privacy
+// changes, an alternative chosen by the rider and future editor entry points.
+useAppStore.subscribe((state, prev) => {
+  if (state.legs === prev.legs && state.waypoints === prev.waypoints && state.nogoPoints === prev.nogoPoints &&
+      state.amapKey === prev.amapKey && state.project === prev.project) return
+  for (const [id, job] of reviews) {
+    if (isLegJobActive(id, job.id.legRevision)) {
+      if (job.id.projectRevision !== projectRevision || state.amapKey !== prev.amapKey || state.nogoPoints !== prev.nogoPoints) {
+        // A footprint edit can advance the project revision while an unrelated
+        // foreground solve is running. Drop its review, not its primary route.
+        // Opening a project or changing privacy already cancels both in main.
+        const inputChanged = state.amapKey !== prev.amapKey || state.nogoPoints !== prev.nogoPoints
+        forgetReview(id, inputChanged || job.handedOff)
+      }
+      continue
+    }
+    if (state.amapKey !== prev.amapKey || !currentReview(state, job, state.legs.find(l => l.id === id))) forgetReview(id, true)
+  }
+  if (!state.legs.some(l => l.reviewPending && !sameReview(l.reviewPending, reviews.get(l.id)?.id))) return
+  const legs = state.legs.map(l => !l.reviewPending || sameReview(l.reviewPending, reviews.get(l.id)?.id) ? l :
+    { ...l, reviewPending: undefined, needsManualVerify: true })
+  useAppStore.setState({ legs })
+})

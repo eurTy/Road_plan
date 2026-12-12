@@ -57,6 +57,8 @@ it('announces only actual mapped AMap choices and distinguishes them from review
   expect(render()).toContain('高德方案已上图')
   expect(render()).toContain('1 条可选')
   expect(render()).toContain('1 条待核')
+  expect(render()).toContain('待核 · 查看原因')
+  expect(render()).toContain('切换路线')
   state.showRouteAlternatives = false
   expect(render()).toContain('高德备选图层已隐藏')
   expect(render()).not.toContain('高德方案已上图')
@@ -70,4 +72,13 @@ it('rechecks the displayed leg directly and disables its button only while that 
   expect(state.retryLeg).toHaveBeenCalledExactlyOnceWith('middle')
   state.busyLeg = 'middle'
   expect(render().disabled).toBe(true)
+})
+
+it('renders a standalone pending card without a marker or a map slot', async () => {
+  const module = '../renderer/src/components/RouteChoicePrompt.tsx'
+  const { PendingChoiceCard } = await import(module)
+  const choice = alternative('amap', true)
+  choice.path.warning = '桥隧车道通行待核'
+  const html = renderToStaticMarkup(PendingChoiceCard({ choice, link: section().amapUrl, busy: false, retry: vi.fn() }))
+  for (const label of ['桥隧车道通行待核', '仅供对比', '重新核对', '在高德打开']) expect(html).toContain(label)
 })

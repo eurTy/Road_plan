@@ -4,8 +4,9 @@
  */
 import type {
   AuditReportSummary,
+  BRouterProbe,
+  BRouterTarget,
   LocalRoutingStatus,
-  ClimbPreference,
   Coord,
   FootprintSegment,
   ImportReport,
@@ -15,8 +16,10 @@ import type {
   ProjectStatePayload,
   RoadCandidate,
   RouteComputeOptions,
+  RouteReviewUpdate,
   RoutePlan,
   RouteProgressStage,
+  RoutePreview,
   RouteResult,
   RoutingCacheLimitMiB,
   RoutingTileProgress,
@@ -52,6 +55,7 @@ export const IPC = {
   EXPORT_ROUTE: 'export:route',
 
   ROUTE_COMPUTE: 'route:compute',
+  ROUTE_REVIEW_UPDATE: 'route:review-update',
   ROUTE_PROGRESS: 'route:progress',
   ROUTE_CANCEL: 'route:cancel',
   ROUTE_PREVIEW: 'route:preview',
@@ -61,6 +65,7 @@ export const IPC = {
   STRAVA_OPEN_HEATMAP: 'strava:open-heatmap',
 
   LOCAL_ROUTING_STATUS: 'routing:local-status',
+  ROUTING_ONLINE_TEST: 'routing:online-test',
   ROUTING_ONLINE_BACKUP_SET: 'routing:online-backup-set',
   ROUTING_TILE_CACHE_LIMIT_SET: 'routing:tile-cache-limit-set',
   ROUTING_CACHED_TILE_DELETE: 'routing:cached-tile-delete',
@@ -109,21 +114,20 @@ export interface RoadPlanAPI {
     mode: RoutingMode,
     requestKeyOrOpts?: string | RouteComputeOptions
   ) => Promise<RouteResult>
+  onRouteReviewUpdate: (listener: (update: RouteReviewUpdate) => void) => () => void
   onRouteProgress: (requestKey: string, listener: (stage: RouteProgressStage, tile?: RoutingTileProgress) => void) => () => void
   cancelRoute: (requestKey?: string) => Promise<void>
   previewRoute: (
     legs: { waypoints: [number, number][]; mode: RoutingMode }[],
-    options?: { climbPreference?: ClimbPreference; nogos?: NogoPoint[] }
-  ) => Promise<{
-    aborted: boolean
-    coordinatesList: Coord[][]
-  }>
+    options?: { nogos?: NogoPoint[] }
+  ) => Promise<RoutePreview>
   cancelPreviewRoute: () => Promise<void>
   fetchRoadCandidates: (bbox: [number, number, number, number]) => Promise<RoadCandidate[]>
   searchPlace: (query: string, options?: SearchPlaceOptions) => Promise<SearchPlaceResult[]>
   openStravaHeatmapWindow: (view: { lon: number; lat: number; zoom: number }) => Promise<void>
 
   getLocalRoutingStatus: () => Promise<LocalRoutingStatus>
+  testOnlineRouting: (target: BRouterTarget) => Promise<BRouterProbe>
   setOnlineRoutingBackup: (url: string) => Promise<LocalRoutingStatus>
   setTileCacheLimit: (limitMiB: RoutingCacheLimitMiB) => Promise<LocalRoutingStatus>
   deleteCachedTile: (name: string) => Promise<LocalRoutingStatus>

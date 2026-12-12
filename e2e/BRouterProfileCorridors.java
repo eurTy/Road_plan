@@ -253,30 +253,16 @@ class BRouterProfileCorridors {
     return node;
   }
 
-  private static String withClimbTier(String brf, String tier) {
-    if (tier.equals("balanced")) return brf;
-    String[] factors = tier.equals("flat") ? new String[]{"145", "0.8", "60", "1.2"} : new String[]{"18", "3.5", "15", "2.5"};
-    String[] keys = {"uphillcost", "uphillcutoff", "downhillcost", "downhillcutoff"};
-    for (int i = 0; i < keys.length; i++) {
-      brf = brf.replaceFirst("(?m)^(\\s*assign\\s+" + keys[i] + "\\s*=\\s*)[\\d.]+", "$1 " + factors[i]);
-    }
-    return brf;
-  }
-
   private static Map<String, Path> profiles(Path working, Path official, Path current, Path old) throws Exception {
     var profiles = new LinkedHashMap<String, Path>();
     Files.copy(official.resolve("lookups.dat"), working.resolve("lookups.dat"), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
     for (String version : List.of("old", "current")) {
       for (String mode : List.of("frontage-first", "main-road")) {
         var profile = (version.equals("current") ? current : old).resolve("cycling-" + mode + ".brf");
-        for (String tier : List.of("flat", "balanced", "climber")) {
-          String id = version + "/" + mode + "/" + tier;
-          Path target = working.resolve(id.replace('/', '-') + ".brf");
-          String content = Files.readString(profile);
-          Files.writeString(target, version.equals("current") && mode.equals("main-road")
-            ? content : withClimbTier(content, tier));
-          profiles.put(id, target);
-        }
+        String id = version + "/" + mode;
+        Path target = working.resolve(id.replace('/', '-') + ".brf");
+        Files.writeString(target, Files.readString(profile));
+        profiles.put(id, target);
       }
     }
     profiles.put("upstream/trekking", official.resolve("trekking.brf"));
@@ -285,7 +271,7 @@ class BRouterProfileCorridors {
   }
 
   private static String expectedBranch(String scenario, String profile) {
-    boolean frontage = profile.contains("/frontage-first/");
+    boolean frontage = profile.endsWith("/frontage-first");
     return switch (scenario) {
       case "road-class", "protected-cycleway", "painted-bike-lane", "shared-lane-with-traffic", "residential-vs-fast",
            "trunk-tunnel-with-sidewalk", "trunk-bridge-mixed-traffic", "rough-vs-paved" ->
@@ -293,7 +279,7 @@ class BRouterProfileCorridors {
       case "bicycle-prohibited-with-track", "secondary-against-oneway", "turn-restriction" -> "detour";
       case "bicycle-access-override", "trunk-bridge-with-bike-track", "negative-oneway-exempt",
            "ferry-vs-motorway", "turn-except-bicycle" -> "direct";
-      case "ridge" -> !frontage || profile.endsWith("/climber") ? "direct" : "detour";
+      case "ridge" -> !frontage ? "direct" : "detour";
       case "no-legal-path" -> "no-route";
       default -> null;
     };
@@ -338,7 +324,7 @@ class BRouterProfileCorridors {
         if (entry.getKey().startsWith("current/") && expected != null && !expected.equals(branch)) {
           throw new IllegalStateException(scenario + ": " + entry.getKey() + " expected " + expected + ", got " + branch);
         }
-        if (entry.getKey().startsWith("current/main-road/") && track.cost != track.distance) {
+        if (entry.getKey().equals("current/main-road") && track.cost != track.distance) {
           throw new IllegalStateException(scenario + ": main-road cost " + track.cost + " differs from length " + track.distance);
         }
       }

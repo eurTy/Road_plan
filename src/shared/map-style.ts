@@ -526,11 +526,12 @@ function buildWorkbenchOverlayLayers(): maplibregl.LayerSpecification[] {
         'line-opacity': 0.96
       }
     },
-    // Strava-style translucent live drag preview (solid translucent road-snapped lines)
+    // Solved previews, review-only crossings and unresolved guides share one source.
     {
       id: 'planner-preview-casing',
       type: 'line',
       source: 'planner-preview',
+      filter: ['==', ['get', 'provisional'], false],
       layout: { 'line-cap': 'round', 'line-join': 'round' },
       paint: { 'line-color': '#ffffff', 'line-width': 7, 'line-opacity': 0.55 }
     },
@@ -538,8 +539,16 @@ function buildWorkbenchOverlayLayers(): maplibregl.LayerSpecification[] {
       id: 'planner-preview-line',
       type: 'line',
       source: 'planner-preview',
+      filter: ['==', ['get', 'provisional'], false],
       layout: { 'line-cap': 'round', 'line-join': 'round' },
-      paint: { 'line-color': '#38bdf8', 'line-width': 4.5, 'line-opacity': 0.65 }
+      paint: { 'line-color': ['case', ['==', ['get', 'review'], true], '#f97316', '#0ea5e9'], 'line-width': 4.5, 'line-opacity': 0.88 }
+    },
+    {
+      id: 'planner-preview-guide',
+      type: 'line',
+      source: 'planner-preview',
+      filter: ['==', ['get', 'provisional'], true],
+      paint: { 'line-color': '#38bdf8', 'line-width': 3, 'line-opacity': 0.75, 'line-dasharray': [2, 2] }
     }
   ]
 }

@@ -214,7 +214,7 @@ export const App: React.FC = () => {
             onClick={() => setActiveModal('local-routing')}
             className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200"
           >
-            <Cpu className="w-3.5 h-3.5 text-emerald-400" /> 离线算路
+            <Cpu className="w-3.5 h-3.5 text-emerald-400" /> 算路与缓存
           </button>
 
           <button

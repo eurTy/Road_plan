@@ -461,10 +461,16 @@ export function routeAccessHold(leg: Pick<RouteLeg, 'risks' | 'routingIssue'>): 
   return undefined
 }
 
+export const REVIEW_EXPORT_HOLD = '桥隧复核进行中，请稍候或人工核验后再导出'
+
 export function navigationExportIssue(legs: RouteLeg[]): string | undefined {
+  if (legs.some((leg) => leg.reviewPending)) return REVIEW_EXPORT_HOLD
   if (legs.some((leg) => leg.isPending)) return '路线仍有未完成的分段，请先完成算路'
   if (legs.some((leg) => isCyclingMode(leg.mode) && (leg.limitExceededM || leg.distanceM > ROUTE_LEG_LIMIT_M))) {
     return ROUTE_LEG_LIMIT_MESSAGE
+  }
+  if (legs.some((leg) => leg.routingIssue?.code === 'blocked-ferry')) {
+    return '轮渡未允许普通自行车登船，请绕行或使用 GeoJSON 保存草稿'
   }
   if (legs.some((leg) => routeAccessHold(leg))) {
     return '路线包含禁骑或通行待核实的桥隧，请绕行或使用 GeoJSON 保存草稿'
@@ -475,7 +481,7 @@ export function navigationExportIssue(legs: RouteLeg[]): string | undefined {
     if (status === 'unknown') return '轮渡携车条件待核，请选择可携车路线或用 GeoJSON 保存草稿'
   }
   if (legs.some((leg) => isCyclingMode(leg.mode) && lacksRoutingCoverage(leg.routingIssue))) {
-    return '路线缺少部分地区的路网，请在「离线算路」补齐后重算'
+    return '路线缺少部分地区的路网，请在「算路与缓存」补齐后重算'
   }
   if (legs.some((leg) => isCyclingMode(leg.mode) && leg.coordinates.length < 2)) {
     return '路线有未接通的骑行分段，请先重算该段'

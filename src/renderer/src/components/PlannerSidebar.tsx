@@ -37,8 +37,9 @@ import { ferryStatus } from '@shared/route-ferry'
 import { AMAP_BICYCLING_PROFILE, canPrepareRoutingCoverage, isCyclingMode, lacksRoutingCoverage } from '@shared/route-choices'
 import { LegFerry } from './LegFerry'
 import { CUE_TYPE_META, CYCLING_ROUTE_PALETTE, inferCueTypeFromText } from '@shared/opacity'
-import type { ClimbPreference, CuePoint, CyclingMode, RouteLeg, RouteRiskSegment, RoutingIssue, RoutingMode } from '@shared/types'
+import type { CuePoint, CyclingMode, RouteLeg, RouteRiskSegment, RoutingIssue, RoutingMode } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
+import { LegRouteSource } from './RoutingDetails'
 import { RouteReviewCard } from './RouteReviewCard'
 
 const STRATEGIES = [
@@ -63,6 +64,7 @@ const ROUTING_ISSUE_LABELS: Record<RoutingIssue['code'], string> = {
   disconnected: '路网未接通',
   'blocked-stop': '点位在避让范围内',
   'blocked-crossing': '桥隧禁止骑行',
+  'blocked-ferry': '轮渡通行受限',
   'no-route': '无可骑路线',
   unavailable: '算路暂不可用',
   timeout: '算路超时'
@@ -141,7 +143,7 @@ function LegRetry({ legId, index }: { legId: string; index: number }) {
     return () => window.clearInterval(timer)
   }, [busy, legId, stage])
   const downloading = busy && stage === 'preparing-coverage'
-  const text = downloading ? '下载路网' : stage === 'routing-online' ? '在线 BRouter 算路' : stage === 'routing' ? '接通路线' : '算路中'
+  const text = downloading ? '下载路网' : stage === 'routing-online' ? '在线 BRouter 算路' : stage === 'routing' ? '本地 BRouter 算路' : '算路中'
   return <>{busy && <span role="status" data-testid={`leg-progress-${index}`}
     data-stage={stage} className="text-[11px] text-emerald-400 tabular-nums">
     {text}{seconds >= 3 ? <span aria-hidden="true"> {seconds} 秒</span> : '…'}
@@ -168,15 +170,7 @@ function LegTileProgress({ legId, index }: { legId: string; index: number }) {
   </div>
 }
 
-export function LegRouteSource({ leg, index }: { leg: RouteLeg; index: number }) {
-  if (leg.isPending) return null
-  const sources = new Set(leg.parts?.map(({ source }) => source))
-  if (!sources.has('online-brouter') && !sources.has('local-brouter')) return null
-  return <div className="flex flex-wrap gap-x-2 text-[10px] text-neutral-400">
-    {sources.has('online-brouter') && <span data-testid={`leg-online-brouter-${index}`}>在线 BRouter</span>}
-    {sources.has('local-brouter') && <span data-testid={`leg-local-brouter-${index}`}>本地离线 BRouter</span>}
-  </div>
-}
+export { LegRouteSource } from './RoutingDetails'
 
 export function LegNavigationHold({ leg, index }: { leg: RouteLeg; index: number }) {
   const hold = routeAccessHold(leg)
@@ -196,8 +190,6 @@ export const PlannerSidebar: React.FC = () => {
   const defaultRoutingMode = useAppStore((s) => s.defaultRoutingMode)
   const setDefaultRoutingMode = useAppStore((s) => s.setDefaultRoutingMode)
   const setCyclingStrategy = useAppStore((s) => s.setCyclingStrategy)
-  const climbPreference = useAppStore((s) => s.climbPreference)
-  const setClimbPreference = useAppStore((s) => s.setClimbPreference)
   const [strategyScope, setStrategyScope] = useState<'all' | 'next'>('all')
   const nogoPoints = useAppStore((s) => s.nogoPoints)
   const addNogoPoint = useAppStore((s) => s.addNogoPoint)
@@ -568,15 +560,6 @@ export const PlannerSidebar: React.FC = () => {
               </button>
             })}
           </div>
-          <label className="flex items-center justify-between gap-2 text-[11px] text-neutral-300">
-            骑行坡度偏好
-            <select value={climbPreference} onChange={(event) => void setClimbPreference(event.target.value as ClimbPreference)}
-              className="rounded border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-neutral-200 focus-visible:outline">
-              <option value="flat">更偏平缓</option>
-              <option value="balanced">均衡标准</option>
-              <option value="climber">接受爬坡</option>
-            </select>
-          </label>
         </div>
 
         <div className="flex items-center gap-1.5">

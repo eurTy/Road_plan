@@ -6,7 +6,7 @@
  */
 import { contextBridge, ipcRenderer } from 'electron'
 import { IPC, type RoadPlanAPI } from '../shared/ipc'
-import type { RouteProgressStage, RoutingTileProgress } from '../shared/types'
+import type { RouteReviewUpdate, RouteProgressStage, RoutingTileProgress } from '../shared/types'
 
 const progressListeners = new Map<string, (stage: RouteProgressStage, tile?: RoutingTileProgress) => void>()
 ipcRenderer.on(IPC.ROUTE_PROGRESS, (_event, payload: { requestKey: string; stage: RouteProgressStage; tile?: RoutingTileProgress }) => {
@@ -42,6 +42,11 @@ const api: RoadPlanAPI = {
 
   computeRoute: (waypoints, mode, requestKeyOrOpts) =>
     ipcRenderer.invoke(IPC.ROUTE_COMPUTE, waypoints, mode, requestKeyOrOpts),
+  onRouteReviewUpdate: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, update: RouteReviewUpdate) => listener(update)
+    ipcRenderer.on(IPC.ROUTE_REVIEW_UPDATE, handler)
+    return () => { ipcRenderer.removeListener(IPC.ROUTE_REVIEW_UPDATE, handler) }
+  },
   onRouteProgress: (requestKey, listener) => {
     progressListeners.set(requestKey, listener)
     return () => {
@@ -56,6 +61,7 @@ const api: RoadPlanAPI = {
   openStravaHeatmapWindow: (view) => ipcRenderer.invoke(IPC.STRAVA_OPEN_HEATMAP, view),
 
   getLocalRoutingStatus: () => ipcRenderer.invoke(IPC.LOCAL_ROUTING_STATUS),
+  testOnlineRouting: (target) => ipcRenderer.invoke(IPC.ROUTING_ONLINE_TEST, target),
   setOnlineRoutingBackup: (url) => ipcRenderer.invoke(IPC.ROUTING_ONLINE_BACKUP_SET, url),
   setTileCacheLimit: (limitMiB) => ipcRenderer.invoke(IPC.ROUTING_TILE_CACHE_LIMIT_SET, limitMiB),
   deleteCachedTile: (name) => ipcRenderer.invoke(IPC.ROUTING_CACHED_TILE_DELETE, name),

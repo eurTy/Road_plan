@@ -2,18 +2,20 @@ import { ChevronRight, ExternalLink } from 'lucide-react'
 import type { RouteReview, RouteReviewSection } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
 
-const CHECK_LABELS = {
+export const CHECK_LABELS = {
   corroborated: '同向匹配',
   'national-road': '国道匹配',
   detour: '高德绕行',
   uncertain: '待核',
   'rate-limited': '限流',
   unavailable: '服务未完成',
+  'not-requested': '未请求高德',
   'missing-key': '未配置 Key'
 } as const
 
-function checkStatus(section: RouteReviewSection): keyof typeof CHECK_LABELS {
+export function checkStatus(section: RouteReviewSection): keyof typeof CHECK_LABELS {
   const status: string | undefined = section.amapCheck?.status
+  if (status === 'unavailable' && section.amapCheck?.detail?.includes('未请求高德')) return 'not-requested'
   if (status === 'unavailable' && /\b10021\b|HTTP\s*429\b|限流|频控/i.test(section.amapCheck?.detail ?? '')) return 'rate-limited'
   return status && Object.hasOwn(CHECK_LABELS, status) ? status as keyof typeof CHECK_LABELS : 'uncertain'
 }
@@ -22,8 +24,11 @@ export function RouteReviewCard({ legId, review }: { legId: string; review: Rout
   const busy = useAppStore((s) => s.isLegRouting(legId))
   const retry = useAppStore((s) => s.retryLeg)
   const showAlternatives = useAppStore((s) => s.showRouteAlternatives)
+  const select = useAppStore((s) => s.selectRouteAlternative)
+  const selected = useAppStore((s) => s.legs?.find((leg) => leg.id === legId)?.selectedAlternativeId)
   const sections = [review, ...(review.otherSections ?? [])]
-  if (sections.every((section) => section.reason === 'strategy')) return (
+  const alternatives = (review.alternatives ?? []).filter((choice) => choice.source === 'amap' && choice.path.coordinates.length >= 2)
+  if (!alternatives.length && sections.every((section) => section.reason === 'strategy')) return (
     <div data-testid="local-route-review" className="text-[11px] text-neutral-400">
       {showAlternatives ? '本地备选已在地图上显示' : '本地备选图层已隐藏'}
     </div>
@@ -41,7 +46,6 @@ export function RouteReviewCard({ legId, review }: { legId: string; review: Rout
       failureDetails.set(status, details)
     }
   }
-  const alternatives = (review.alternatives ?? []).filter((choice) => choice.source === 'amap' && choice.path.coordinates.length >= 2)
   const pending = alternatives.filter((choice) => choice.reviewOnly).length
   const available = alternatives.length - pending
   const link = sections.find((section) => section.amapUrl)?.amapUrl
@@ -71,6 +75,15 @@ export function RouteReviewCard({ legId, review }: { legId: string; review: Rout
           {available > 0 && <span>{available} 条可选</span>}
           {pending > 0 && <span className="text-amber-300">{pending} 条待核</span>}
         </p>}
+        {alternatives.map((choice) => <button key={choice.id} type="button" data-testid="sidebar-amap-choice"
+          data-review-only={choice.reviewOnly || undefined} aria-pressed={selected === choice.id}
+          onClick={() => select(legId, choice.id)}
+          className={`flex w-full items-center justify-between rounded border px-2 py-1 text-left ${choice.reviewOnly
+            ? 'border-amber-700/60 text-amber-300' : 'border-sky-700/60 text-sky-300'}`}>
+          <span>高德骑行 · {(choice.path.distanceM / 1000).toFixed(2)} km</span>
+          <span>{choice.reviewOnly ? '待核 · 查看原因' : selected === choice.id ? '已选中' : '切换路线'}</span>
+        </button>)}
+        {selected && <button type="button" className="text-sky-300" onClick={() => select(legId)}>恢复原路线</button>}
         <div className="flex items-center gap-3">
           {link && <a href={link} target="_blank" rel="noopener noreferrer" title="在高德打开局部核查位置" className="inline-flex items-center gap-1 text-sky-300">
             高德自行车 <ExternalLink className="h-3 w-3" aria-hidden="true" />

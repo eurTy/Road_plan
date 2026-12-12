@@ -7,6 +7,7 @@ import React, { useEffect, useState } from 'react'
 import { CheckCircle2, Cpu, Download, History, Shield, Trash2, X } from 'lucide-react'
 import { canPrepareRoutingCoverage } from '@shared/route-choices'
 import type { LocalRoutingStatus, PrivacyZone, RoutingCacheLimitMiB } from '@shared/types'
+import { OnlineProbe } from './RoutingDetails'
 import { useAppStore } from '../store/useAppStore'
 
 export const Modals: React.FC = () => {
@@ -110,7 +111,7 @@ export const Modals: React.FC = () => {
             )}
             {activeModal === 'local-routing' && (
               <>
-                <Cpu className="w-4 h-4 text-emerald-400" /> 本地 BRouter 离线算路
+                <Cpu className="w-4 h-4 text-emerald-400" /> 本地 BRouter 算路与缓存
               </>
             )}
             {activeModal === 'audit' && (
@@ -304,6 +305,8 @@ export const Modals: React.FC = () => {
                 </div>
                 <p id="online-routing-backup-help" className="text-neutral-400">支持社区 BRouter 服务，留空关闭备用服务。</p>
               </form>
+              {localRouting?.online && <OnlineProbe key={localRouting.online.backupUrl ?? ''}
+                online={localRouting.online} disabled={routingBusy} />}
               {cache && <div className="space-y-2 rounded border border-neutral-700/80 bg-neutral-900/70 p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="font-medium tabular-nums text-neutral-200">非内置缓存 {formatCacheSize(cache.usageBytes)}</p>
@@ -341,7 +344,7 @@ export const Modals: React.FC = () => {
               </div>}
               <p className="text-neutral-400">切换到本地算路时，缺少的 5° × 5° 路网瓦片会按需下载。</p>
               {downloading && <p role="status" className="text-sky-300">正在下载瓦片。可在规划侧栏查看进度或取消。</p>}
-              {tileStatusError && localRouting && <p role="alert" className="text-rose-300">未能刷新瓦片状态，请重新打开离线算路。</p>}
+              {tileStatusError && localRouting && <p role="alert" className="text-rose-300">未能刷新瓦片状态，请重新打开算路与缓存。</p>}
               {retryLegs.length > 0 && (
                 <button type="button" disabled={localRouting?.state === 'unavailable' || localRouting?.state === 'invalid'}
                   data-testid="retry-local-coverage"

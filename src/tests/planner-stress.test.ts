@@ -66,7 +66,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
       },
       previewRoute: async (legs: { waypoints: [number, number][]; mode: RoutingMode }[]) => ({
         aborted: false,
-        coordinatesList: legs.map((l) => buildCurvedLegCoords(l.waypoints[0], l.waypoints[l.waypoints.length - 1], 80))
+        segments: legs.map((l) => ({ status: 'ready', coordinates: buildCurvedLegCoords(l.waypoints[0], l.waypoints[l.waypoints.length - 1], 80) }))
       }),
       cancelPreviewRoute: async () => {},
       onRouteProgress: (_key: string, _listener: (stage: RouteProgressStage) => void) => () => {},
@@ -407,6 +407,23 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     expect(useAppStore.getState().routeProgress).toEqual({})
   })
 
+  it('describes this leg’s coverage, privacy, fallback and checks without consulting another request', async () => {
+    const store = useAppStore.getState()
+    await store.addWaypoint(115.83, 28.68)
+    await store.addWaypoint(115.89, 28.68)
+    const [leg] = useAppStore.getState().legs
+    const review: RouteReview = { reason: 'structure', label: '桥梁', options: [], amapUrl: '',
+      amapCheck: { status: 'detour', detail: '绕行' } }
+    const online = await renderSourceBadge({ ...leg, review, diagnostics: { policy: 'online',
+      attempts: [{ target: 'public', result: 'http-error', httpStatus: 403 }], cached: true, downloaded: true, reused: true } })
+    for (const label of ['已缓存', 'HTTP 403', '已补图', '路线复用', '高德 · 建议绕行']) expect(online).toContain(label)
+    const local = await renderSourceBadge({ ...leg, diagnostics: { policy: 'privacy', attempts: [], bundled: true },
+      review: { ...review, amapCheck: { status: 'unavailable', detail: '本段仅使用本地算路，未请求高德' } } })
+    for (const label of ['内置路网', '隐私保护', '高德 · 未请求']) expect(local).toContain(label)
+    expect(local).not.toContain('403')
+    expect(local).not.toContain('服务未完成')
+  })
+
   it('retries with original pins and preserves the online result if the replacement fails', async () => {
     const store = useAppStore.getState()
     const start: [number, number] = [-0.135, 51.50]
@@ -429,7 +446,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     expect(await renderSourceBadge(local)).toContain('本地离线 BRouter')
   })
 
-  it('passes current online slope preference and identifies drag edits for public network debounce', async () => {
+  it('identifies drag edits for public network debounce', async () => {
     const store = useAppStore.getState()
     const start: [number, number] = [14.40, 50.08]
     const end: [number, number] = [14.43, 50.08]
@@ -438,19 +455,16 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     const compute = vi.spyOn(api, 'computeRoute').mockImplementation(solve)
     await store.addWaypoint(...start)
     await store.addWaypoint(...end)
-    await store.setClimbPreference('climber')
-    expect(compute).toHaveBeenLastCalledWith([start, end], 'cycle-main', expect.objectContaining({ climbPreference: 'climber' }))
     const shifted: [number, number] = [14.44, 50.09]
     await store.moveWaypoint(1, ...shifted)
-    expect(compute).toHaveBeenLastCalledWith([start, shifted], 'cycle-main', expect.objectContaining({ dragEdit: true, climbPreference: 'climber' }))
+    expect(compute).toHaveBeenLastCalledWith([start, shifted], 'cycle-main', expect.objectContaining({ dragEdit: true }))
   })
 
-  it.each(['cycle-main', 'cycle-frontage'] as const)('uses distinct slope cache entries for %s with the same pins', async (mode) => {
+  it.each(['cycle-main', 'cycle-shortest'] as const)('keeps cache entries separate across strategies for %s', async (mode) => {
     const store = useAppStore.getState()
     const start: [number, number] = [14.40, 50.08], end: [number, number] = [14.43, 50.08]
-    const compute = vi.spyOn(api, 'computeRoute').mockImplementation(async (points, _mode, options) => {
-      const preference = typeof options === 'object' ? options.climbPreference : 'balanced'
-      const climb = preference === 'flat' ? 10 : preference === 'climber' ? 75 : 38
+    const compute = vi.spyOn(api, 'computeRoute').mockImplementation(async (points, strategy) => {
+      const climb = strategy === 'cycle-low-climb' ? 10 : 38
       return { coordinates: [points[0], [14.415, 50.08, climb], points[1]],
         distanceM: 2200, ascentM: climb, descentM: climb, source: 'local-brouter' }
     })
@@ -458,14 +472,11 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     await store.addWaypoint(...start)
     await store.addWaypoint(...end)
     expect(useAppStore.getState().legs[0].ascentM).toBe(38)
-    await store.setClimbPreference('flat')
-    expect(compute).toHaveBeenLastCalledWith([start, end], mode, expect.objectContaining({ climbPreference: 'flat' }))
+    await store.setCyclingStrategy('cycle-low-climb')
     expect(useAppStore.getState().legs[0].ascentM).toBe(10)
-    await store.setClimbPreference('climber')
-    expect(compute).toHaveBeenLastCalledWith([start, end], mode, expect.objectContaining({ climbPreference: 'climber' }))
-    expect(useAppStore.getState().legs[0].ascentM).toBe(75)
-    await store.setClimbPreference('balanced')
-    expect(compute).toHaveBeenCalledTimes(3)
+    await store.setCyclingStrategy(mode)
+    expect(compute.mock.calls.map((call) => call[1])).toEqual([mode, 'cycle-low-climb'])
+    expect(useAppStore.getState().legs[0].ascentM).toBe(38)
     expect(useAppStore.getState().legs[0].ascentM).toBe(38)
     expect(useAppStore.getState().waypoints.map(({ lon, lat }) => [lon, lat])).toEqual([start, end])
   })
@@ -756,10 +767,12 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
       review: { reason: 'structure' as const, label: '桥隧待核', amapUrl: '', options: [],
         alternatives: [preview, { ...preview, id: 'amap-confirmed', reviewOnly: false }] } }
     useAppStore.setState({ legs: [draft] })
-    store.selectRouteAlternative(draft.id, preview.id)
+    store.selectRouteAlternative(draft.id, preview.id, { x: 125, y: 210 })
+    expect(useAppStore.getState().choicePrompt).toEqual({ hits: [{ legId: draft.id, choiceId: preview.id }], at: { x: 125, y: 210 } })
     expect(useAppStore.getState().legs[0]).toBe(draft)
     expect(store.getRoutePlan().totalDistanceM).toBe(0)
     store.selectRouteAlternative(draft.id, 'amap-confirmed')
+    expect(useAppStore.getState().choicePrompt).toBeNull()
     expect(store.getRoutePlan().totalDistanceM).toBe(previous.distanceM)
     expect(useAppStore.getState().legs[0].isDirectFallback).toBeUndefined()
     store.selectRouteAlternative(draft.id)
@@ -912,8 +925,8 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     const completed = settled.filter((r) => !r.aborted)
     expect(abortedCount).toBe(9)
     expect(completed.length).toBe(1)
-    expect(completed[0].coordinatesList[0].length).toBe(3)
-    expect(completed[0].coordinatesList[0].at(-1)).toEqual([116.418, 39.91, 45])
+    expect(completed[0].segments[0].coordinates.length).toBe(3)
+    expect(completed[0].segments[0].coordinates.at(-1)).toEqual([116.418, 39.91, 45])
     expect(fetchSpy).toHaveBeenCalled()
   })
 
@@ -945,7 +958,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
       },
       previewRoute: async (legs: { waypoints: [number, number][]; mode: RoutingMode }[]) => ({
         aborted: false,
-        coordinatesList: legs.map((l) => buildCurvedLegCoords(l.waypoints[0], l.waypoints[l.waypoints.length - 1], 20))
+        segments: legs.map((l) => ({ status: 'ready', coordinates: buildCurvedLegCoords(l.waypoints[0], l.waypoints[l.waypoints.length - 1], 20) }))
       }),
       cancelPreviewRoute: async () => {}
     }
@@ -1031,7 +1044,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
       },
       previewRoute: async (legs: { waypoints: [number, number][]; mode: RoutingMode }[]) => ({
         aborted: false,
-        coordinatesList: legs.map((l) => buildCurvedLegCoords(l.waypoints[0], l.waypoints[l.waypoints.length - 1], 30))
+        segments: legs.map((l) => ({ status: 'ready', coordinates: buildCurvedLegCoords(l.waypoints[0], l.waypoints[l.waypoints.length - 1], 30) }))
       }),
       cancelPreviewRoute: async () => {},
       cancelRoute: async (requestKey?: string) => {
@@ -1162,7 +1175,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
       { waypoints: [[116.3, 39.9], [118.5, 40.5]], mode: 'cycle-frontage' }
     ])
     expect(widePreview.aborted).toBe(false)
-    expect(widePreview.coordinatesList[0]).toEqual([])
+    expect(widePreview.segments[0].coordinates).toEqual([])
 
     // B) 10 parallel route() calls never exceed MAX_ONLINE_CONCURRENCY = 2
     await svc.route([[116.39, 39.9], [116.4, 39.91]], 'cycle-frontage')
@@ -1230,7 +1243,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     expect(st.legs[6].coordinates.length).toBeGreaterThan(50)
   })
 
-  it('maintains leg-waypoint invariants across merge, split, move, reverse, undo, redo, climb pref, and nogos', async () => {
+  it('maintains leg-waypoint invariants across merge, split, move, reverse, undo, redo, strategy change, and nogos', async () => {
     const assertInvariant = () => {
       const s = useAppStore.getState()
       expect(s.legs.length).toBe(Math.max(0, s.waypoints.length - 1))
@@ -1269,7 +1282,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     useAppStore.getState().redoPlanner()
     assertInvariant()
 
-    await useAppStore.getState().setClimbPreference('flat')
+    await useAppStore.getState().setCyclingStrategy('cycle-low-climb')
     assertInvariant()
     await useAppStore.getState().addNogoPoint(118.05, 24.44, '避让测试', 150)
     expect(useAppStore.getState().nogoPoints.length).toBe(1)
@@ -1338,7 +1351,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
           risks: [mockBridgeRisk]
         }
       },
-      previewRoute: async () => ({ aborted: false, coordinatesList: [] }),
+      previewRoute: async () => ({ aborted: false, segments: [] }),
       cancelPreviewRoute: async () => {},
       cancelRoute: async () => {}
     }
@@ -1357,13 +1370,13 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     expect(useAppStore.getState().legs[0].isDirectFallback).toBeUndefined()
     expect(useAppStore.getState().legs[0].risks?.length).toBe(1)
 
-    // Dismiss risk -> saved to localStorage and survives climb preference re-route
+    // Dismiss risk -> saved to localStorage and survives strategy change re-route
     useAppStore.getState().dismissLegRisk(0, mockBridgeRisk)
     expect(useAppStore.getState().legs[0].risks?.length).toBe(0)
     expect(useAppStore.getState().dismissedRiskKeys.length).toBe(1)
     expect(storeMem.get('roadplan_dismissed_risks')).toBeTruthy()
 
-    await useAppStore.getState().setClimbPreference('flat')
+    await useAppStore.getState().setCyclingStrategy('cycle-low-climb')
     expect(useAppStore.getState().legs[0].risks?.length).toBe(0)
 
     // Restore dismissed risks -> re-appears
@@ -1374,17 +1387,16 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     delete (globalThis as unknown as { localStorage?: unknown }).localStorage
   })
 
-  it('never drops same-leg recompute when an aborted addWaypoint request finishes late after setClimbPreference', async () => {
+  it('never drops same-leg recompute when an aborted addWaypoint request finishes late after strategy change', async () => {
     const pendingControllers = new Map<string, (aborted: boolean) => void>()
 
     const mockApi = {
       computeRoute: (
         waypoints: [number, number][],
         _mode: RoutingMode,
-        reqOrOpts?: string | { requestKey?: string; climbPreference?: string }
+        reqOrOpts?: string | { requestKey?: string }
       ) => {
         const requestKey = typeof reqOrOpts === 'string' ? reqOrOpts : reqOrOpts?.requestKey
-        const climbPref = typeof reqOrOpts === 'object' ? reqOrOpts.climbPreference : 'balanced'
         if (requestKey && pendingControllers.has(requestKey)) {
           pendingControllers.get(requestKey)!(true)
         }
@@ -1396,7 +1408,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
           source: 'online-brouter'
           aborted?: boolean
         }>((resolve) => {
-          const delay = climbPref === 'flat' ? 60 : 200
+          const delay = _mode === 'cycle-low-climb' ? 60 : 200
           let settled = false
           const finish = (aborted: boolean) => {
             if (settled) return
@@ -1413,7 +1425,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
           const timer = setTimeout(() => finish(false), delay)
         })
       },
-      previewRoute: async () => ({ aborted: false, coordinatesList: [] }),
+      previewRoute: async () => ({ aborted: false, segments: [] }),
       cancelPreviewRoute: async () => {},
       cancelRoute: async () => {}
     }
@@ -1423,13 +1435,13 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
 
     useAppStore.getState().setDefaultRoutingMode('cycle-frontage')
     await useAppStore.getState().addWaypoint(121.46006, 31.14098, '上海')
-    // Start Leg 0 without awaiting (simulating 189km leg still routing while user clicks climb pref)
+    // Start Leg 0 without awaiting (simulating 189km leg still routing while user clicks strategy change)
     const addPromise = useAppStore.getState().addWaypoint(119.84672, 30.15671, '富阳')
     await new Promise((r) => setTimeout(r, 15))
     expect(useAppStore.getState().legs[0].isPending).toBe(true)
 
-    const climbPromise = useAppStore.getState().setClimbPreference('flat')
-    await Promise.all([addPromise, climbPromise])
+    const changePromise = useAppStore.getState().setCyclingStrategy('cycle-low-climb')
+    await Promise.all([addPromise, changePromise])
 
     const finalState = useAppStore.getState()
     expect(finalState.isRouting).toBe(false)
@@ -1442,12 +1454,11 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
       computeRoute: async (
         waypoints: [number, number][],
         _mode: RoutingMode,
-        reqOrOpts?: string | { requestKey?: string; climbPreference?: string; nogos?: unknown[] }
+        reqOrOpts?: string | { requestKey?: string; nogos?: unknown[] }
       ) => {
-        const climbPref = typeof reqOrOpts === 'object' ? reqOrOpts.climbPreference : 'balanced'
         const isLeg0 = Math.abs(waypoints[0][0] - 121.46) < 0.05
-        // Leg 0 takes much longer when recomputing under climbPref=flat
-        const delay = climbPref === 'flat' ? (isLeg0 ? 140 : 15) : 10
+        // Leg 0 takes much longer when recomputing in low-climb mode
+        const delay = _mode === 'cycle-low-climb' ? (isLeg0 ? 140 : 15) : 10
         await new Promise((r) => setTimeout(r, delay))
         const coords = buildCurvedLegCoords(waypoints[0], waypoints[waypoints.length - 1], 60)
         return {
@@ -1458,7 +1469,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
           source: 'online-brouter' as const
         }
       },
-      previewRoute: async () => ({ aborted: false, coordinatesList: [] }),
+      previewRoute: async () => ({ aborted: false, segments: [] }),
       cancelPreviewRoute: async () => {},
       cancelRoute: async () => {}
     }
@@ -1471,15 +1482,15 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     await useAppStore.getState().addWaypoint(119.84, 30.15, 'Mid')
     await useAppStore.getState().addWaypoint(118.63, 29.41, 'End')
 
-    // Start climb preference batch (recomputes Leg 0 slow + Leg 1 fast)
-    const climbPromise = useAppStore.getState().setClimbPreference('flat')
+    // Start strategy change batch (recomputes Leg 0 slow + Leg 1 fast)
+    const changePromise = useAppStore.getState().setCyclingStrategy('cycle-low-climb')
     await new Promise((r) => setTimeout(r, 40))
 
     // Leg 1 already finished while Leg 0 is still in flight; click "绕开" on Leg 1!
     const leg1Mid = useAppStore.getState().legs[1].coordinates[30]
     const nogoPromise = useAppStore.getState().addNogoPoint(leg1Mid[0], leg1Mid[1], '绕开隧道', 150)
 
-    await Promise.all([climbPromise, nogoPromise])
+    await Promise.all([changePromise, nogoPromise])
 
     const finalState = useAppStore.getState()
     expect(finalState.isRouting).toBe(false)

@@ -240,18 +240,18 @@ try {
     return results
   }
 
-  async function verify(definition, mode = 'cycle-main', climbPreference = 'balanced') {
+  async function verify(definition, mode = 'cycle-main') {
     if (captureCrossings) await app.evaluate(() => { globalThis.stage3.traces = [] })
     const start = performance.now()
-    const route = await win.evaluate(({ points, mode, climbPreference }) =>
-      window.roadplan.computeRoute(points, mode, { climbPreference, onlineFallback: 'never' }), { ...definition, mode, climbPreference })
+    const route = await win.evaluate(({ points, mode }) =>
+      window.roadplan.computeRoute(points, mode, { onlineFallback: 'never' }), { ...definition, mode })
     const elapsedMs = Math.round(performance.now() - start)
     assert(!route.aborted)
     const { coordinates: line, distanceM, ascentM, descentM, warning, source, routingIssue, strategyEvaluation } = route
     const risks = captureCrossings ? collectCrossingEvidence(route, await app.evaluate(() => globalThis.stage3.traces)) :
       (route.risks ?? []).filter(({ access }) => access).map(({ access, kind, label, distanceM }) => ({ access, kind, label, distanceM }))
     const { gpx } = delta ? {} : await exportAttempt(definition, route, ['gpx'])
-    return { route, metrics: { ...definition, mode, climbPreference, source, distanceM, ascentM, descentM, elapsedMs,
+    return { route, metrics: { ...definition, mode, source, distanceM, ascentM, descentM, elapsedMs,
       pointsInRoute: line.length, geometryHash: sha256(JSON.stringify(line)), routingIssue, warning,
       navigation: gpx?.state === 'dialog' ? 'allowed' : gpx?.state, risks, strategyEvaluation } }
   }
@@ -259,38 +259,25 @@ try {
   const report = { offline: true, amapKeyPresent: false, tileHashes }
   if (slopeOnly) {
     const generated = path.join(profile, 'brouter', 'profiles2')
-    report.climbProfiles = Object.fromEntries(['main-road', 'frontage-first'].flatMap((mode) =>
-      ['flat', 'balanced', 'climber'].map((pref) => {
-        const name = `cycling-${mode}${pref === 'balanced' ? '' : `-${pref}`}`
-        const file = path.join(generated, `${name}.brf`)
-        if (!fs.existsSync(file)) return [name, null]
-        const content = fs.readFileSync(file, 'utf8')
-        const fields = Object.fromEntries(['uphillcost', 'uphillcutoff', 'downhillcost', 'downhillcutoff'].map((field) => {
-          const value = new RegExp(`^assign ${field} *= *([0-9.]+)`, 'm').exec(content)?.[1]
-          return [field, value === undefined ? null : Number(value)]
-        }))
-        if (final) assert.deepEqual(Object.values(fields), {
-          flat: [145, 0.8, 60, 1.2], balanced: [65, 1.5, 40, 1.5], climber: [18, 3.5, 15, 2.5]
-        }[pref])
-        return [name, fields]
-      })))
-    if (final) assert(Object.values(report.climbProfiles).every(Boolean), 'Missing one of the six generated cycling profiles')
+    report.climbProfiles = Object.fromEntries(['main-road', 'frontage-first'].map((mode) => {
+      const name = 'cycling-' + mode
+      const file = path.join(generated, `${name}.brf`)
+      if (!fs.existsSync(file)) return [name, null]
+      const content = fs.readFileSync(file, 'utf8')
+      const fields = Object.fromEntries(['uphillcost', 'uphillcutoff', 'downhillcost', 'downhillcutoff'].map((field) => {
+        const value = new RegExp(`^assign ${field} *= *([0-9.]+)`, 'm').exec(content)?.[1]
+        return [field, value === undefined ? null : Number(value)]
+      }))
+      if (final) assert.deepEqual(Object.values(fields), [65, 1.5, 40, 1.5])
+      return [name, fields]
+  }))
+    if (final) assert(Object.values(report.climbProfiles).every(Boolean), 'Missing fixed cycling profile')
     report.climb = []
-    for (const test of slopeCases) for (const mode of ['cycle-main', 'cycle-frontage']) {
-      const runs = []
-      for (const pref of ['flat', 'balanced', 'climber']) {
-        const { route, metrics } = await verify(test, mode, pref)
-        runs.push({ ...metrics, profiles: [...new Set(route.parts?.map((part) => part.profile).filter(Boolean))] })
-      }
-      report.climb.push({ ...test, mode, runs })
-      console.log(`${test.label} ${mode} ${runs.map(({ distanceM, ascentM, geometryHash }) => `${distanceM}m↑${ascentM}m (${geometryHash.slice(0, 8)})`).join(' / ')}`)
-    }
-    if (final && slopeFixtureIndex < 0) {
-      for (const mode of ['cycle-main', 'cycle-frontage']) {
-        assert(report.climb.some((entry) => entry.mode === mode &&
-          new Set(entry.runs.filter(({ source }) => source === 'local-brouter').map(({ geometryHash }) => geometryHash)).size > 1),
-        `No distinct offline geometry was returned for ${mode}`)
-      }
+    for (const test of slopeCases) for (const mode of ['cycle-main', 'cycle-low-climb', 'cycle-shortest']) {
+      const { route, metrics } = await verify(test, mode)
+      if (final) assert.equal(route.source, 'local-brouter')
+      report.climb.push({ ...metrics, profiles: [...new Set(route.parts?.map((part) => part.profile).filter(Boolean))] })
+      console.log(`${test.label} ${mode} ${metrics.distanceM}m↑${metrics.ascentM}m`)
     }
   } else {
     const measured = []

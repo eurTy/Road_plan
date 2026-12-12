@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { gcj02ToWgs84Coord, wgs84ToGcj02Coord } from '../../shared/coords'
 import { computeDistanceAlongRouteMeters, computeGeodesicLengthMeters, fastHaversineMeters } from '../../shared/geo'
 import { alignment, matchesCyclingPath, usesReviewedCrossing } from '../../shared/route-alignment'
-import type { Coord, RoutePart, RouteReview, RouteReviewOption } from '../../shared/types'
+import type { Coord, RoutePart, RouteReview, RouteReviewOption, RouteTimings } from '../../shared/types'
 import { clipByDistance, distanceSamples, reviewEndpoints, sameReviewPath, type ReviewWindow } from './local-route-review'
 import { followedNationalRoad } from './national-roads'
 import { fetchWithProxy, untilCancelled } from './net-fetch'
@@ -26,35 +26,83 @@ interface AmapResponse {
   route?: { paths?: AmapPath[] }
 }
 type BicycleReply = { status: number; data: AmapResponse | null; code: string; limited: boolean }
-export type CyclingQueryCache = Map<string, Promise<BicycleReply>>
+type Ends = ReturnType<typeof reviewEndpoints>
+export class CyclingQueryCache {
+  readonly exact = new Map<string, Promise<BicycleReply>>()
+  readonly corridors: { ends: Ends; window: ReviewWindow; reply: Promise<BicycleReply> }[] = []
+  constructor(readonly timings?: RouteTimings) {}
+}
+
+// Sharing applies only to the raw response. The graph checks every connection again.
+// Both ends must be close, in order, on the same audited structure or directed deck.
+export function sameReviewCorridor(a: ReviewWindow, b: ReviewWindow) {
+  if (!a.crossing || !b.crossing || !a.kind || a.kind !== b.kind || a.reason !== b.reason ||
+      a.waypointSpan !== b.waypointSpan || a.roadEvidence !== b.roadEvidence) return false
+  const ends = reviewEndpoints(b.coordinates)
+  if (!reviewEndpoints(a.coordinates).every((p, i) => gap(p, ends[i]) <= 15)) return false
+  if (a.crossing === b.crossing) return true
+  if (!a.roadEvidence || !sameDirectedCrossing(a, b)) return false
+  const x = distanceSamples(a.crossing, 7), y = distanceSamples(b.crossing, 7)
+  return x.length === y.length && x.every((p, i) => gap(p, y[i]) <= 1.5)
+}
 
 const requestIntervalMs = 1050
 const rateLimitBackoffMs = 1250
 const rateLimitCodes = new Set(['10014', '10015', '10019', '10020', '10021'])
 let nextRequestAt = 0
-let requestQueue = Promise.resolve()
+type Request = { priority: number; signal: AbortSignal; execute: () => Promise<void> }
+const requests: Request[] = []
+let serving = false
 
-function requestBicycleRoute(params: URLSearchParams, signal: AbortSignal) {
-  // Pace AMap lookups across legs and skip requests cancelled while queued.
-  const pending = requestQueue.then(async () => {
-    signal.throwIfAborted()
-    const wait = Math.ceil(nextRequestAt - performance.now())
-    if (wait > 0) await delay(wait, undefined, { signal })
-    signal.throwIfAborted()
-    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(6500)])
-    nextRequestAt = performance.now() + requestIntervalMs
-    const response = await untilCancelled(fetchWithProxy('https://restapi.amap.com/v5/direction/bicycling?' + params,
-      { signal: requestSignal }), requestSignal)
-    requestSignal.throwIfAborted()
-    const data = response.ok ? await untilCancelled(response.json(), requestSignal) as AmapResponse | null : null
-    requestSignal.throwIfAborted()
-    const code = String(data?.infocode ?? '')
-    const limited = response.status === 429 || rateLimitCodes.has(code)
-    if (limited) nextRequestAt = performance.now() + rateLimitBackoffMs
-    return { status: response.status, data, code, limited }
+async function serveRequests() {
+  if (serving) return
+  serving = true
+  try {
+    while (requests.length) {
+      const wait = Math.ceil(nextRequestAt - performance.now())
+      if (wait > 0) await delay(wait)
+      // Pick after pacing, so an urgent request arriving during the interval can go first.
+      const next = requests.shift()
+      if (next && !next.signal.aborted) await next.execute()
+    }
+  } finally { serving = false }
+}
+
+function requestBicycleRoute(params: URLSearchParams, signal: AbortSignal, priority: number, timings?: RouteTimings) {
+  signal.throwIfAborted()
+  const queued = performance.now()
+  return new Promise<BicycleReply>((resolve, reject) => {
+    const cancel = () => {
+      const index = requests.indexOf(item)
+      if (index >= 0) requests.splice(index, 1)
+      reject(signal.reason)
+    }
+    const item: Request = { priority, signal, execute: async () => {
+      signal.removeEventListener('abort', cancel)
+      const start = performance.now()
+      if (timings) {
+        timings.amapQueueWaitMs += Math.round(start - queued)
+        timings.amapRequests++
+      }
+      try {
+        const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(6500)])
+        nextRequestAt = start + requestIntervalMs
+        const response = await untilCancelled(fetchWithProxy('https://restapi.amap.com/v5/direction/bicycling?' + params,
+          { signal: requestSignal }), requestSignal)
+        const data = response.ok ? await untilCancelled(response.json(), requestSignal) as AmapResponse | null : null
+        requestSignal.throwIfAborted()
+        const code = String(data?.infocode ?? '')
+        const limited = response.status === 429 || rateLimitCodes.has(code)
+        if (limited) nextRequestAt = performance.now() + rateLimitBackoffMs
+        resolve({ status: response.status, data, code, limited })
+      } catch (error) { reject(error) }
+      finally { if (timings) timings.amapHttpMs += Math.round(performance.now() - start) }
+    } }
+    signal.addEventListener('abort', cancel, { once: true })
+    const pos = requests.findIndex(other => other.priority < priority)
+    requests.splice(pos < 0 ? requests.length : pos, 0, item)
+    void serveRequests()
   })
-  requestQueue = pending.then(() => undefined, () => undefined)
-  return untilCancelled(pending, signal)
 }
 
 const routeIds = ['amap-1', 'amap-2', 'amap-3'] as const
@@ -179,6 +227,8 @@ export async function queryAmapCyclingPaths(ends: ReturnType<typeof reviewEndpoi
   key: string | undefined, signal: AbortSignal, settings: {
     graphEnds?: ReturnType<typeof reviewEndpoints>; endpointRadiusM?: number
     cache?: CyclingQueryCache
+    window?: ReviewWindow
+    optional?: boolean
   } = {}): Promise<{ candidates: RouteReviewOption[]; complete: boolean } | { failure: Check }> {
   if (!key?.trim()) return { failure: { status: 'missing-key', detail: '在搜索框齿轮填入高德 Web 服务 Key 后重算' } }
   const [origin, destination] = ends.map((p) => wgs84ToGcj02Coord(p).slice(0, 2).map((v) => v.toFixed(6)).join(','))
@@ -186,16 +236,21 @@ export async function queryAmapCyclingPaths(ends: ReturnType<typeof reviewEndpoi
   try {
     // Only the provider response is shared. Each graph route still independently
     // verifies its direction, carriageway, legal evidence and accepted endpoints.
-    const pair = origin + '>' + destination
-    let pending = settings.cache?.get(pair)
-    if (!pending) {
-      pending = (async () => {
-        const first = await requestBicycleRoute(params, signal)
-        return first.limited ? requestBicycleRoute(params, signal) : first
-      })()
-      settings.cache?.set(pair, pending)
+    const { cache, window } = settings
+    const pair = JSON.stringify([origin, destination, window?.reason, window?.kind, window?.roadEvidence, window?.waypointSpan])
+    const priority = !window ? 2 : window.crossing && !settings.optional ? 1 : 0
+    let pending = cache?.exact.get(pair)
+    if (!pending && window?.crossing) {
+      pending = cache?.corridors.find(item => item.ends.every((p, i) => gap(p, ends[i]) <= 15) &&
+        sameReviewCorridor(item.window, window))?.reply
     }
-    const reply = await pending
+    if (!pending) {
+      const request = () => requestBicycleRoute(params, signal, priority, cache?.timings)
+      pending = request().then(reply => reply.limited ? request() : reply)
+      cache?.exact.set(pair, pending)
+      if (window?.crossing) cache?.corridors.push({ ends, window, reply: pending })
+    } else if (cache?.timings) cache.timings.amapReuses++
+    const reply = await untilCancelled(pending, signal)
     signal.throwIfAborted()
     const { data, code, limited, status } = reply
     if (limited) return { failure: { status: 'rate-limited', detail: '高德请求频率受限，可稍后重新核对' } }
@@ -221,8 +276,8 @@ export async function queryAmapCyclingPaths(ends: ReturnType<typeof reviewEndpoi
 export async function verifyAmapCycling(window: ReviewWindow, mode: RouteReviewOption['mode'],
   options: RouteReviewOption[], key: string | undefined, signal: AbortSignal,
   providerPaths?: RouteReviewOption[], bypassedPortions?: Coord[][], graphEnds?: ReturnType<typeof reviewEndpoints>,
-  native?: RouteAlignmentWorker, cache?: CyclingQueryCache): Promise<Check> {
-  const lookup = await queryAmapCyclingPaths(reviewEndpoints(window.coordinates), mode, key, signal, { graphEnds, cache })
+  native?: RouteAlignmentWorker, cache?: CyclingQueryCache, optional = false): Promise<Check> {
+  const lookup = await queryAmapCyclingPaths(reviewEndpoints(window.coordinates), mode, key, signal, { graphEnds, cache, window, optional })
   if ('failure' in lookup) return lookup.failure
   const { candidates, complete } = lookup
   try {

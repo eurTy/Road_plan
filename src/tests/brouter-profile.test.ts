@@ -4,7 +4,6 @@ import os from 'os'
 import path from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  applyClimbPreferenceToBrf,
   auditRouteRisks,
   BRouterService,
   formatNogosParam,
@@ -74,7 +73,7 @@ afterEach(() => {
   vi.unstubAllEnvs()
 })
 
-describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Blacklist', () => {
+describe('BRouter China Cycling Profiles, Risk Auditor, Profile Migration & Nogo Blacklist', () => {
   const profilesDir = path.resolve(process.cwd(), 'resources', 'profiles')
 
   it('validates cycling-frontage-first.brf and cycling-main-road.brf rules and lookup vocabulary', () => {
@@ -163,19 +162,25 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
     expect(profileAssignment(profile, 'elevationbufferreduce')).toBe('0.333')
   })
 
-  it('dynamically rewrites uphill/downhill costs for flat, balanced, and climber tiers', () => {
-    const base = fs.readFileSync(path.join(profilesDir, 'cycling-frontage-first.brf'), 'utf8')
-    expect(applyClimbPreferenceToBrf(base, 'balanced')).toBe(base)
-
-    const flat = applyClimbPreferenceToBrf(base, 'flat')
-    expect(flat).toContain('assign uphillcost = 145')
-    expect(flat).toContain('assign uphillcutoff = 0.8')
-    expect(flat).toContain('assign downhillcost = 60')
-
-    const climber = applyClimbPreferenceToBrf(base, 'climber')
-    expect(climber).toContain('assign uphillcost = 18')
-    expect(climber).toContain('assign uphillcutoff = 3.5')
-    expect(climber).toContain('assign downhillcost = 15')
+  it('syncs just the three current profiles and removes only obsolete generated variants', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'roadplan-profiles-'))
+    try {
+      const service = new BRouterService(dir, profilesDir)
+      const profiles = path.join(dir, 'brouter', 'profiles2')
+      fs.mkdirSync(profiles, { recursive: true })
+      for (const base of ['cycling-frontage-first', 'cycling-main-road']) {
+        for (const suffix of ['flat', 'climber']) fs.writeFileSync(path.join(profiles, base + '-' + suffix + '.brf'), 'old')
+      }
+      fs.writeFileSync(path.join(profiles, 'my-flat.brf'), 'custom')
+      service['syncLocalProfiles'](profiles)
+      service['syncLocalProfiles'](profiles)
+      expect(fs.readdirSync(profiles).sort()).toEqual([
+        'cycling-distance.brf', 'cycling-frontage-first.brf', 'cycling-main-road.brf', 'my-flat.brf'
+      ])
+      expect(fs.readFileSync(path.join(profiles, 'my-flat.brf'), 'utf8')).toBe('custom')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('formats nearby nogo points and filters distant points outside route bounding box', () => {
@@ -421,12 +426,12 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
     expect(span.midLon).toBeCloseTo(121.494, 2)
   })
 
-  it('uploads the climb-adjusted script once and keeps no-go points on subsequent online requests', async () => {
+  it('uploads the fixed script once and keeps no-go points on subsequent online requests', async () => {
     const service = new BRouterService(os.tmpdir(), profilesDir)
     const coordinates: Coord[] = [[118.0865, 24.579, 10], [118.0955, 24.5918, 12]]
     const fetch = mockBRouter((request, script) => {
       expect(script).toBeDefined()
-      expect(profileAssignment(script!, 'uphillcost')).toBe('145')
+      expect(profileAssignment(script!, 'uphillcost')).toBe('65')
       expect(request.searchParams.get('profile:uphillcost')).toBeNull()
       expect(request.searchParams.get('profile:processUnusedTags')).toBe('1')
       expect(request.searchParams.get('nogos')?.split('|')).toContain('118.090000,24.585000,120')
@@ -437,7 +442,6 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
       coordinates.map(([lon, lat]) => [lon, lat]),
       'cycle-frontage',
       {
-        climbPreference: 'flat',
         nogos: [{ id: 'ng1', lon: 118.09, lat: 24.585, radiusM: 120 }]
       }
     )

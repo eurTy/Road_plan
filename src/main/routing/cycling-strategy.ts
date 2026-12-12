@@ -1,5 +1,5 @@
 import { computeElevationGain, computeElevationStats, computeGeodesicLengthMeters, ROUTE_LEG_LIMIT_M, unknownGradeEdges } from '../../shared/geo'
-import type { ClimbPreference, Coord, CyclingStrategy, RouteResult } from '../../shared/types'
+import type { Coord, CyclingStrategy, RouteResult } from '../../shared/types'
 import { isTrueContraflowTags, parseTags, taggedAccess, type StructureAuditRow } from './structure-access'
 
 export interface CyclingRouteMetrics {
@@ -140,10 +140,7 @@ export function climbBenefit(baseline: CyclingRouteMetrics, route: CyclingRouteM
 }
 
 const scoreEpsilon = 0.000001
-const mainRoadClimbWeights: Readonly<Record<ClimbPreference, number>> = { flat: 17, balanced: 8, climber: 3 }
-
-export function mainRoadSelection(baseline: CyclingRouteMetrics, candidates: CyclingRouteMetrics[],
-  pref: ClimbPreference = 'balanced'): { index: number; elevationComparable: boolean } {
+export function mainRoadSelection(baseline: CyclingRouteMetrics, candidates: CyclingRouteMetrics[]): { index: number; elevationComparable: boolean } {
   const pool = [baseline, ...candidates]
   if (baseline.distanceM > ROUTE_LEG_LIMIT_M) {
     return { index: chooseCyclingStrategy('cycle-shortest', baseline, candidates), elevationComparable: false }
@@ -156,7 +153,7 @@ export function mainRoadSelection(baseline: CyclingRouteMetrics, candidates: Cyc
   // A single absolute ascent term would bias routes with partial or different-source elevation.
   const elevationComparable = eligible.length > 0 ? eligible.every((i) => gains[i] !== undefined) :
     comparableAscentSaving(baseline, baseline) !== undefined
-  const weight = elevationComparable ? mainRoadClimbWeights[pref] : 0
+  const weight = elevationComparable ? 8 : 0
   const score = (i: number) => weightedRoadDistance(pool[i]) - weight * (gains[i] ?? 0)
   let index = 0
   for (const i of eligible) {
@@ -169,9 +166,8 @@ export function mainRoadSelection(baseline: CyclingRouteMetrics, candidates: Cyc
 }
 
 /** Index 0 is the shortest legal baseline. All candidates must connect the same fixed road points. */
-export function chooseCyclingStrategy(mode: CyclingStrategy, baseline: CyclingRouteMetrics, candidates: CyclingRouteMetrics[],
-  pref: ClimbPreference = 'balanced'): number {
-  if (mode === 'cycle-main') return mainRoadSelection(baseline, candidates, pref).index
+export function chooseCyclingStrategy(mode: CyclingStrategy, baseline: CyclingRouteMetrics, candidates: CyclingRouteMetrics[]): number {
+  if (mode === 'cycle-main') return mainRoadSelection(baseline, candidates).index
   const pool = [baseline, ...candidates]
   let best = 0, bestBenefit = 0
   for (let i = 1; i < pool.length; i++) {

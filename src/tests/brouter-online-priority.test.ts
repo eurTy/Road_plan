@@ -58,13 +58,13 @@ describe('online BRouter and bundled fallback', () => {
     const tile = vi.spyOn(BRouterTileCache.prototype, 'has').mockResolvedValue(false)
     const download = vi.spyOn(BRouterTileCache.prototype, 'ensure')
     const local = vi.spyOn(localRuntime, 'localHttp')
-    const first = await service.route(points, 'cycle-frontage', { climbPreference: 'flat' })
-    const warm = await service.route(points, 'cycle-frontage', { climbPreference: 'flat' })
-    const different = await service.route(points, 'cycle-frontage', { climbPreference: 'climber' })
+    const first = await service.route(points, 'cycle-frontage')
+    const warm = await service.route(points, 'cycle-frontage')
+    const different = await service.route(points, 'cycle-shortest')
     expect(first).toMatchObject({ source: 'online-brouter', ascentM: 8,
-      parts: [{ source: 'online-brouter', profile: 'cycling-frontage-first-flat' }] })
+      parts: [{ source: 'online-brouter', profile: 'cycling-frontage-first' }] })
     expect(warm).toEqual(first)
-    expect(different.parts?.[0].profile).toBe('cycling-frontage-first-climber')
+    expect(different.parts?.[0].profile).toBe('cycling-distance')
     expect(graph.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(2)
     expect(tile).toHaveBeenCalledWith('E5_N45.rd5')
     expect(download).not.toHaveBeenCalled()
@@ -83,6 +83,8 @@ describe('online BRouter and bundled fallback', () => {
     const result = await service.route(points, 'cycle-frontage', { requestKey: 'deny' }, undefined, [], (stage) => stages.push(stage))
     expect(stages).toEqual(['routing-online', 'routing'])
     expect(result.source).toBe('local-brouter')
+    expect(result.diagnostics).toMatchObject({ policy: 'online', cached: true,
+      attempts: [{ target: 'public', result: 'upload', httpStatus: status, retryAt: expect.any(Number) }] })
     const statusResult = await service.getStatus()
     expect(statusResult.online?.publicCheck).toMatchObject({ outcome: 'http-error', httpStatus: status })
     expect(statusResult.online!.publicCheck!.retryAt! - Date.now()).toBeGreaterThan(115_000)
@@ -101,7 +103,7 @@ describe('online BRouter and bundled fallback', () => {
     vi.spyOn(BRouterTileCache.prototype, 'has').mockResolvedValueOnce(false).mockResolvedValue(true)
     vi.spyOn(localRuntime, 'localHttp').mockImplementation(async () => road())
     expect((await service.route(points, 'cycle-frontage')).source).toBe('local-brouter')
-    expect(deadline).toHaveBeenCalledWith(7000)
+    expect(deadline).toHaveBeenCalledWith(7000) // single request timeout
     expect((await service.getStatus()).online?.publicCheck).toMatchObject({ outcome: 'timeout' })
     expect((await service.route(points, 'cycle-frontage')).source).toBe('local-brouter')
     expect(fetch).toHaveBeenCalledTimes(2)
@@ -186,14 +188,46 @@ describe('online BRouter and bundled fallback', () => {
     vi.spyOn(localRuntime, 'localHttp').mockImplementation(async () => road())
     expect((await service.route(points, 'cycle-main')).source).toBe('local-brouter')
     const preview = await service.previewLegs([{ waypoints: points, mode: 'cycle-frontage' }])
-    expect(preview.coordinatesList[0]).toHaveLength(3)
+    expect(preview.segments[0].coordinates).toHaveLength(3)
     const privateRoute = await service.route(points, 'cycle-frontage', undefined, undefined,
       [{ zoneId: 'p', name: 'private', enabled: true, shapeType: 'circle', coordinates: [points[0]], radiusM: 30,
         exitGates: [], createdAt: '2026-12-12T00:00:00+08:00' }])
     expect(privateRoute.source).toBe('local-brouter')
+    expect(privateRoute.diagnostics).toMatchObject({ policy: 'privacy', attempts: [] })
     network.mockReturnValue(false)
     expect((await service.route(points, 'cycle-frontage')).source).toBe('local-brouter')
     expect(fetch).not.toHaveBeenCalled()
     expect(download).not.toHaveBeenCalled()
+  })
+
+  it('runs a real upload and GET against only the chosen endpoint with fixed synthetic input and a cooldown', async () => {
+    await service.setOnlineBackup(community)
+    vi.stubEnv('AMAP_WEB_SERVICE_KEY', 'never-send-this')
+    const fetch = vi.spyOn(net, 'fetchWithProxy').mockImplementation(async (url, init) => {
+      expect(url.startsWith(community)).toBe(true)
+      if (init?.method === 'POST') return receipt(url, init)
+      const points = new URL(url).searchParams.get('lonlats')!
+      expect(points).toBe('6.363631,43.734857|6.367347,43.735509')
+      return Response.json({ features: [{ geometry: { type: 'LineString',
+        coordinates: points.split('|').map(p => p.split(',').map(Number)) } }] })
+    })
+    const probe = await service.testOnline('backup', [])
+    expect(probe).toMatchObject({ address: community, uploadMs: expect.any(Number), routeMs: expect.any(Number) })
+    expect(probe.error).toBeUndefined()
+    expect((await service.testOnline('backup', [])).error).toContain('冷却')
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(JSON.stringify(fetch.mock.calls)).not.toContain('never-send-this')
+  })
+
+  it('never probes when privacy fails and never echoes a rejected profile body', async () => {
+    const fetch = vi.spyOn(net, 'fetchWithProxy').mockResolvedValue(new Response('sensitive', { status: 403 }))
+    expect((await service.testOnline('public', null)).error).toContain('隐私')
+    expect((await service.testOnline('public', [{ zoneId: 'p', name: 'private', enabled: true, shapeType: 'circle',
+      coordinates: [[6.363631,43.734857]], radiusM: 30, exitGates: [], createdAt: '' }])).error).toContain('隐私')
+    expect(fetch).not.toHaveBeenCalled()
+    const result = await service.testOnline('public', [])
+    expect(result.error).toContain('HTTP 403')
+    expect(JSON.stringify(result)).not.toContain('sensitive')
+    expect(fetch).toHaveBeenCalledTimes(1)
   })
 })

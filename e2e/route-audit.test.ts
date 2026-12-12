@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { applyClimbPreferenceToBrf, BRouterService, normalizeBRouterBackupUrl, type SingleRouteResult } from '../src/main/routing/brouter-service'
+import { BRouterService, normalizeBRouterBackupUrl, type SingleRouteResult } from '../src/main/routing/brouter-service'
 import { longNationalRoadGuides, type NationalRoadSource } from '../src/main/routing/national-roads'
 import { structureClosures } from '../src/main/routing/structure-restrictions'
 import * as network from '../src/main/routing/net-fetch'
@@ -11,7 +11,7 @@ import { useAppStore } from '../src/renderer/src/store/useAppStore'
 import { computeGeodesicLengthMeters, destinationPointMeters, detectSteepGradeRisks, ROUTE_LEG_LIMIT_MESSAGE } from '../src/shared/geo'
 import { gcj02ToWgs84Coord, wgs84ToGcj02Coord } from '../src/shared/coords'
 import { AMAP_BICYCLING_PROFILE } from '../src/shared/route-choices'
-import type { ClimbPreference, Coord, PrivacyZone } from '../src/shared/types'
+import type { Coord, PrivacyZone } from '../src/shared/types'
 
 vi.mock('node:timers/promises', () => ({ setTimeout: async () => undefined }))
 
@@ -20,21 +20,14 @@ type Point = [number, number]
 const profilesDir = resolve('resources/profiles')
 const tempRoot = realpathSync(tmpdir())
 const fixturePrefix = 'roadplan-audit-'
-const tiers = [
-  ['flat', 145, '0.8'],
-  ['balanced', 65, '1.5'],
-  ['climber', 18, '3.5']
-] as const
-
-function profileId(name: string, preference?: ClimbPreference): string {
-  const original = readFileSync(join(profilesDir, `${name}.brf`), 'utf8')
-  const script = preference ? applyClimbPreferenceToBrf(original, preference) : original
+function profileId(name: string): string {
+  const script = readFileSync(join(profilesDir, `${name}.brf`), 'utf8')
   return `custom_${createHash('sha256').update(script).digest('hex')}`
 }
 
 const distanceProfile = profileId('cycling-distance')
-const mainProfile = profileId('cycling-main-road', 'balanced')
-const frontageProfile = profileId('cycling-frontage-first', 'balanced')
+const mainProfile = profileId('cycling-main-road')
+const frontageProfile = profileId('cycling-frontage-first')
 
 let fixtureNumber = 0
 let origin: Point
@@ -171,7 +164,6 @@ afterEach(async () => {
   if (globalThis.window?.roadplan) {
     const store = useAppStore.getState()
     store.clearRoute()
-    await store.setClimbPreference('balanced')
   }
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -639,30 +631,26 @@ describe('routing preference and fault matrix', () => {
     expect(result.review?.options[0].coordinates[0][0]).toBeGreaterThan(a[0])
   })
 
-  it.each(tiers)(
-    'uploads frontage / %s with the chosen slope weights',
-    async (climbPreference: ClimbPreference, cost: number, cutoff: string) => {
-      const { engine, routes, uploads } = recordOnline()
-      const result = await engine.route([point(0), point(3)], 'cycle-frontage', { climbPreference })
-      expect(result.source).toBe('online-brouter')
-      const profile = profileId('cycling-frontage-first', climbPreference)
-      expect(uploads).toEqual([{ profile, body: expect.stringContaining(`assign uphillcost = ${cost}`) }])
-      expect(uploads[0].body).toContain(`assign uphillcutoff = ${cutoff}`)
-      expect(routes[0].searchParams.get('profile')).toBe(profile)
-    }
-  )
-
-  it('reuses the same distance profile for every climb preference in main-road mode', async () => {
+  it('uploads frontage with the fixed road weights', async () => {
     const { engine, routes, uploads } = recordOnline()
-    for (const [climbPreference] of tiers) {
+    const result = await engine.route([point(0), point(3)], 'cycle-frontage')
+    expect(result.source).toBe('online-brouter')
+    expect(uploads).toEqual([{ profile: frontageProfile, body: expect.stringContaining('assign uphillcost = 65') }])
+    expect(uploads[0].body).toContain('assign uphillcutoff = 1.5')
+    expect(routes[0].searchParams.get('profile')).toBe(frontageProfile)
+  })
+
+  it('reuses the distance and main-road uploads across requests', async () => {
+    const { engine, routes, uploads } = recordOnline()
+    for (let i = 0; i < 3; i++) {
       const start = routes.length
-      const result = await engine.route([point(0), point(3)], 'cycle-main', { climbPreference })
+      const result = await engine.route([point(0), point(3)], 'cycle-main')
       expect(result.source).toBe('online-brouter')
       expect(routes.slice(start).map((u) => [u.searchParams.get('profile'), u.searchParams.get('profile:roadplan_strategy')]))
-        .toEqual([[distanceProfile, '0'], [profileId('cycling-main-road', climbPreference), null]])
+        .toEqual([[distanceProfile, '0'], [mainProfile, null]])
     }
     expect(uploads.filter(({ profile }) => profile === distanceProfile)).toHaveLength(1)
-    expect(uploads).toHaveLength(4)
+    expect(uploads).toHaveLength(2)
   })
 
   it('uses the distinct BRouter objectives for low-climb and shortest on both engines', async () => {
@@ -670,12 +658,12 @@ describe('routing preference and fault matrix', () => {
     const { engine, routes, uploads } = recordOnline((_, points) =>
       auditedGraph([points[0], [point(5)[0], origin[1], 65], points[1]].map((c) => [c[0], c[1], c[2] ?? 5]), 'highway=tertiary'), { find })
     const stops = [point(0), point(10)]
-    await engine.route(stops, 'cycle-low-climb', { climbPreference: 'climber' })
+    await engine.route(stops, 'cycle-low-climb')
     expect(routes.every((u) => u.searchParams.get('profile') === distanceProfile)).toBe(true)
     expect(routes.map((u) => u.searchParams.get('profile:roadplan_strategy')).sort()).toEqual(['0', '2'])
     Object.assign(engine, { localRunning: true })
     for (const mode of ['cycle-low-climb', 'cycle-shortest'] as const) {
-      expect((await engine.route(stops, mode, { climbPreference: 'climber', onlineFallback: 'never' })).source).toBe('local-brouter')
+      expect((await engine.route(stops, mode, { onlineFallback: 'never' })).source).toBe('local-brouter')
     }
     const local = routes.filter((r) => r.hostname === '127.0.0.1')
     expect(local.every((r) => r.searchParams.get('profile') === 'cycling-distance')).toBe(true)
@@ -834,6 +822,17 @@ describe('routing preference and fault matrix', () => {
     expect(routes.some((u) => u.hostname === 'brouter.de')).toBe(true)
   })
 
+  it('does not reclassify a refused bicycle ferry as a network outage', async () => {
+    const path = [0, 8, 23, 30].map(point)
+    const { engine } = recordOnline((url) => url.hostname === 'restapi.amap.com'
+      ? bicycles(bicyclePath(path))
+      : geoJson(path, ['highway=cycleway', 'route=ferry bicycle=no', 'highway=cycleway']))
+    const route = await engine.route([path[0], path[3]], 'cycle-main', { amapReviewKey: 'fixture' })
+    expect(route.source).toBe('direct')
+    expect(route).toMatchObject({ blockedByProhibition: true, routingIssue: { code: 'blocked-ferry' }, coordinates: [] })
+    expect(route.warning).toContain('轮渡未允许普通自行车登船')
+  })
+
   it('keeps Amap fallback and independent retry policy when both BRouter addresses fail', async () => {
     const end = point(30), path: Point[] = [origin, [point(13)[0], origin[1] + 0.005], end]
     const { engine, routes } = recordOnline((url) => {
@@ -984,7 +983,7 @@ describe('routing preference and fault matrix', () => {
     const { engine, routes, uploads } = recordOnline((u) => u.hostname === '127.0.0.1' || u.searchParams.has('nogos') ? geoJson(base) :
       geoJson(short, scenario === 'prohibited' ? 'highway=primary bridge=yes bicycle=no' : 'highway=cycleway'), { find })
     Object.assign(engine, { localRunning: true })
-    const route = await engine.route([a, via, b], 'cycle-shortest', { climbPreference: 'flat' })
+    const route = await engine.route([a, via, b], 'cycle-shortest')
     expect(route.coordinates).toEqual(scenario === 'ridable' ? short : base)
     expect(route.distanceM).toBe(Math.round(computeGeodesicLengthMeters(route.coordinates)))
     expect(routes.filter((q) => q.hostname === 'brouter.de').every((q) =>
@@ -1256,17 +1255,17 @@ describe('routing preference and fault matrix', () => {
     })
     const engine = new BRouterService(engineUserData, profilesDir)
     Object.assign(engine, { localRunning: true })
-    const main = await engine.route([point(0), point(4)], 'cycle-main', { climbPreference: 'flat' })
+    const main = await engine.route([point(0), point(4)], 'cycle-main')
     expect(main.source).toBe('local-brouter')
     expect(new Set(requests.filter((r) => r.hostname === 'brouter.de').map((r) => r.pathname))).toEqual(new Set([
-      `/brouter/profile/${distanceProfile}`, `/brouter/profile/${profileId('cycling-main-road', 'flat')}`
+      `/brouter/profile/${distanceProfile}`, `/brouter/profile/${mainProfile}`
     ]))
     expect(requests.filter((r) => r.hostname === '127.0.0.1').map((r) => r.searchParams.get('profile')))
-      .toEqual(['cycling-distance', 'cycling-main-road-flat'])
+      .toEqual(['cycling-distance', 'cycling-main-road'])
     const beforeFrontage = requests.length
-    const frontage = await engine.route([point(0), point(4)], 'cycle-frontage', { climbPreference: 'flat' })
+    const frontage = await engine.route([point(0), point(4)], 'cycle-frontage')
     expect(requests.slice(beforeFrontage).map((r) => [r.hostname, r.searchParams.get('profile')])).toEqual([
-      ['brouter.de', null], ['127.0.0.1', 'cycling-frontage-first-flat']
+      ['brouter.de', null], ['127.0.0.1', 'cycling-frontage-first']
     ])
     expect(frontage.source).toBe('local-brouter')
   })
@@ -1725,7 +1724,7 @@ describe('planner state under rapid edits', () => {
     const dragging = Array.from({ length: 45 }, (_, i) =>
       store.moveWaypoint(20, point(20)[0], origin[1] + (i + 1) * 0.00002)
     )
-    await Promise.all([...dragging, store.setClimbPreference('climber')])
+    await Promise.all([...dragging, store.setCyclingStrategy('cycle-low-climb')])
     const final = useAppStore.getState()
     expect(final.legs).toHaveLength(49)
     expect(final.waypoints).toHaveLength(50)

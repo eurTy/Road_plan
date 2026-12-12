@@ -8,7 +8,8 @@ import { lineString, pointToLineDistance } from '@turf/turf'
 import gcoord from 'gcoord'
 
 const [exe = 'node_modules/electron/dist/electron.exe', source = path.join(process.env.APPDATA, 'roadplan-studio')] = process.argv.slice(2)
-const output = path.resolve('dist/routing-safety-cache')
+const matrixVersion = process.env.ROADPLAN_ROUTING_MATRIX
+const output = path.resolve(matrixVersion ? 'dist/batch-b' : 'dist/routing-safety-cache')
 fs.mkdirSync(output, { recursive: true })
 const stdout = path.join(output, 'tunnel-live.stdout.log')
 fs.writeFileSync(stdout, '')
@@ -48,6 +49,12 @@ try {
   fs.mkdirSync(to, { recursive: true })
   for (const f of fs.readdirSync(from, { throwIfNoEntry: false }) ?? []) {
     if (/^(CURRENT|MANIFEST-\d+|\d+\.(?:log|ldb))$/.test(f)) fs.copyFileSync(path.join(from, f), path.join(to, f))
+  }
+  if (matrixVersion) {
+    assert(['before', 'after'].includes(matrixVersion))
+    const cache = path.join(profile, 'brouter', 'segments4')
+    fs.mkdirSync(cache, { recursive: true })
+    fs.copyFileSync('dist/brouter-stage3-data/E110_N20.rd5', path.join(cache, 'E110_N20.rd5'))
   }
   const dev = /^electron\.exe$/i.test(path.basename(exe))
   const env = { ...process.env, ROADPLAN_ALLOW_MULTI_INSTANCE: '1' }
@@ -137,6 +144,10 @@ try {
     await Promise.all(pending.splice(0))
     return calls
   })
+  if (matrixVersion) {
+    const { matrix } = await import('./progressive-matrix.mjs')
+    await matrix({ win, cases, measure, report, output, calls, setLabel, environmentKey, version: matrixVersion })
+  } else {
   const run = async (test, kind, options) => {
     const label = test.id + '/' + kind
     await setLabel(label, Boolean(options.simulate403), Boolean(options.localOnly))
@@ -218,6 +229,7 @@ try {
   assert.equal(warm.result.source, 'local-brouter')
   assert.equal(warm.geometry.geometrySha256, fallback.geometry.geometrySha256)
   assert(!warm.network.some((n) => ['brf-post', 'brouter-get', 'rd5'].includes(n.name)))
+  }
 } finally {
   if (app) await app.close()
   assert.equal(path.dirname(fs.realpathSync(profile)), tmpRoot)

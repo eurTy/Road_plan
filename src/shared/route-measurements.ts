@@ -1,4 +1,5 @@
 import { completedRouteParts, computeDistanceAlongRouteMeters, computeElevationGain, fastHaversineMeters, sampleElevationProfile } from './geo'
+import { previewVertex } from './route-preview'
 import { isCyclingMode } from './route-choices'
 import { ferryStatus, FERRY_LABELS } from './route-ferry'
 import type { Coord, ElevationSample, RouteLeg, RoadRole, SegmentKind } from './types'
@@ -157,7 +158,8 @@ export function projectOnCompletedRoute(legs: RouteLeg[], lon: number, lat: numb
 
 /** Read the adjacent road anchors and locate a new bend among the existing hidden via points. */
 export function prepareLegBend(leg: RouteLeg, picked: [number, number]):
-  { viaIndex: number; replace: boolean; from: [number, number]; to: [number, number] } | undefined {
+  { viaIndex: number; replace: boolean; from: [number, number]; to: [number, number]
+    localFrom: [number, number]; localTo: [number, number] } | undefined {
   if (!isCyclingMode(leg.mode) || leg.isPending || leg.isDirectFallback || leg.coordinates.length < 2) return
   const hit = computeDistanceAlongRouteMeters([leg], ...picked)
   if (!hit.segmentEndIndex || leg.parts?.some((part) =>
@@ -172,8 +174,12 @@ export function prepareLegBend(leg: RouteLeg, picked: [number, number]):
   const following = controls[viaIndex + Number(replace)]
   const [startLon, startLat] = leg.coordinates[0]
   const [endLon, endLat] = leg.coordinates[leg.coordinates.length - 1]
-  return { viaIndex, replace, from: previous ? [previous.snappedLon, previous.snappedLat] : [startLon, startLat],
-    to: following ? [following.snappedLon, following.snappedLat] : [endLon, endLat] }
+  const from: [number, number] = previous ? [previous.snappedLon, previous.snappedLat] : [startLon, startLat]
+  const to: [number, number] = following ? [following.snappedLon, following.snappedLat] : [endLon, endLat]
+  const origin: [number, number] = [hit.snappedLon, hit.snappedLat]
+  return { viaIndex, replace, from, to,
+    localFrom: previewVertex(leg.coordinates, origin, hit.segmentEndIndex - 1, -1, from, hit.distanceM - (previous?.distanceM ?? 0)),
+    localTo: previewVertex(leg.coordinates, origin, hit.segmentEndIndex, 1, to, (following?.distanceM ?? Infinity) - hit.distanceM) }
 }
 
 /** Convert the audit's original distance axis to the axis of calculated roads.

@@ -14,7 +14,6 @@ import { computeGeodesicLengthMeters, navigationExportIssue, navigationExportRev
 import { IPC } from '../shared/ipc'
 import type {
   BRouterStatus,
-  ClimbPreference,
   Coord,
   FootprintSegment,
   LocalRoutingStatus,
@@ -49,6 +48,7 @@ function localRoutingStatus(status: BRouterStatus): LocalRoutingStatus {
     segments: { bundled, cached },
     cache: status.cache,
     onlineBackupUrl,
+    online: status.online,
     revision: JSON.stringify([bundled, cached, onlineBackupUrl])
   }
 }
@@ -262,6 +262,7 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
   })
 
   ipcMain.handle(IPC.EXPORT_ROUTE, async (event, plan: RoutePlan, format: 'gpx' | 'fit' | 'geojson') => {
+    // The same gate is enforced for direct IPC calls before any confirmation or file dialog.
     const issue = format === 'geojson' ? undefined : navigationExportIssue(plan.legs)
     if (issue) throw new Error(issue)
     let navigationReviewed = false
@@ -319,7 +320,9 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
       const requestKey = typeof requestKeyOrOpts === 'string' ? requestKeyOrOpts : requestKeyOrOpts?.requestKey
       return routing.route(waypoints, mode, requestKeyOrOpts, undefined, privacyZones, requestKey ? (stage, tile) => {
         if (!_ev.sender.isDestroyed()) _ev.sender.send(IPC.ROUTE_PROGRESS, { requestKey, stage, tile })
-      } : undefined)
+      } : undefined, (update) => {
+        if (!_ev.sender.isDestroyed()) _ev.sender.send(IPC.ROUTE_REVIEW_UPDATE, update)
+      })
     }
   )
 
@@ -332,9 +335,9 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
     async (
       _ev,
       legs: { waypoints: [number, number][]; mode: RoutingMode }[],
-      options?: { climbPreference?: ClimbPreference; nogos?: NogoPoint[] }
+      options?: { nogos?: NogoPoint[] }
     ) => {
-      if (!Array.isArray(legs)) return { aborted: true, coordinatesList: [] }
+      if (!Array.isArray(legs)) return { aborted: true, segments: [] }
       return routing.previewLegs(legs, { ...options, privacyZones: routingPrivacyZones() })
     }
   )
@@ -410,6 +413,10 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
   )
 
   ipcMain.handle(IPC.LOCAL_ROUTING_STATUS, async () => localRoutingStatus(await routing.getStatus()))
+  ipcMain.handle(IPC.ROUTING_ONLINE_TEST, (_event, target: unknown) => {
+    if (target !== 'public' && target !== 'backup') throw new Error('无效的测试服务')
+    return routing.testOnline(target, routingPrivacyZones())
+  })
   ipcMain.handle(IPC.ROUTING_ONLINE_BACKUP_SET, async (_event, value: unknown) =>
     localRoutingStatus(await routing.setOnlineBackup(value)))
   ipcMain.handle(IPC.ROUTING_TILE_CACHE_LIMIT_SET, async (_event, value: unknown) =>

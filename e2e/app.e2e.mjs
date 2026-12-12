@@ -9,7 +9,8 @@ import { length } from '@turf/turf'
 import gcoord from 'gcoord'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const rootDir = path.resolve(__dirname, '..')
+const stressBaseline = process.argv.includes('--progressive-baseline')
+const rootDir = path.resolve(__dirname, '..', stressBaseline ? 'dist/batch-b/baseline' : '.')
 const tmpUserData = fs.mkdtempSync(path.join(os.tmpdir(), 'roadplan-e2e-ud-'))
 
 const STUB_PBF = Buffer.alloc(0)
@@ -105,6 +106,9 @@ async function main() {
   let releaseRouteGate
   let bridgeNeedsReview = false
   let allowBridgeBypass = false
+  const progressiveStress = stressBaseline || process.argv.includes('--progressive-stress')
+  let releaseReview
+  const holdReview = progressiveStress ? new Promise(resolve => { releaseReview = resolve }) : undefined
   let reviewBridge = false
   let mainFerry
   let graphUnavailable = false
@@ -123,6 +127,9 @@ async function main() {
       const reqUrl = req.url || ''
       if (reqUrl.startsWith('/fixture-cycling?')) {
         fixtureAmapRequests++
+        if (holdReview && fixtureAmapRequests === 1) setTimeout(releaseReview, 1500)
+        if (holdReview) await holdReview
+        if (res.destroyed) return
         const query = new URL(reqUrl, 'http://127.0.0.1').searchParams
         const [a, b] = ['origin', 'destination'].map((key) => gcoord.transform(query.get(key).split(',').map(Number), gcoord.GCJ02, gcoord.WGS84))
         const points = Array.from({ length: 25 }, (_, i) => a.map((v, j) => v + (b[j] - v) * i / 24))
@@ -191,7 +198,9 @@ async function main() {
             '0',
             '0',
             '0',
-            network?.baseline && c[0] > 116.411 && c[0] < 116.431
+            progressiveStress && idx >= 4 && idx <= 7
+              ? 'highway=primary bridge=yes estimated_river_class=6 lanes=3'
+              : network?.baseline && c[0] > 116.411 && c[0] < 116.431
               ? 'highway=primary bridge=yes oneway=yes lanes=3'
               : network && c[1] > 39.905 && c[0] > 116.411 && c[0] < 116.431
                 ? 'route=ferry bicycle=yes name=客渡航线'
@@ -355,14 +364,14 @@ async function main() {
       shell.openExternal = async (url) => { globalThis.reviewTestOpenedUrls.push(url) }
       process.env.AMAP_WEB_SERVICE_KEY = 'fixture-local-only'
     })
-    const clickReviewStops = async () => {
-      for (const [index, point] of reviewStops.entries()) {
-        const pixel = await win.evaluate((point) => {
+    const clickReviewStops = async (points = reviewStops) => {
+      for (const [index, point] of points.entries()) {
+        const pixel = await win.evaluate(({ point, fixed }) => {
           const m = window.__roadplanMap
-          m.jumpTo({ center: point, zoom: 18 })
+          if (!fixed) m.jumpTo({ center: point, zoom: 18 })
           const p = m.project(point), rect = m.getCanvas().getBoundingClientRect()
           return { x: rect.x + p.x, y: rect.y + p.y }
-        }, point)
+        }, { point, fixed: progressiveStress })
         if (index === 0) await win.mouse.dblclick(pixel.x, pixel.y)
         else await win.mouse.click(pixel.x, pixel.y)
         await win.locator('[data-waypoint-index="' + index + '"]').waitFor()
@@ -380,8 +389,8 @@ async function main() {
       assert.strictEqual(await app.evaluate(() => globalThis.reviewTestOpenedUrls[0]), reviewUrl.href)
     }
     const verifyLocalStatusModal = async () => {
-      await win.getByRole('button', { name: '离线算路', exact: true }).click()
-      await win.getByText('本地 BRouter 离线算路', { exact: true }).waitFor({ timeout: 5000 })
+      await win.getByRole('button', { name: '算路与缓存', exact: true }).click()
+      await win.getByText('本地 BRouter 算路与缓存', { exact: true }).waitFor({ timeout: 5000 })
       const localStatus = await win.evaluate(() => window.roadplan.getLocalRoutingStatus())
       const statusText = {
         ready: localStatus.running ? '本地引擎正在运行' : '本地引擎就绪', missing: '尚无本地瓦片',
@@ -393,6 +402,81 @@ async function main() {
       await win.getByText(`内置 ${localStatus.segments.bundled.length} 块`, { exact: true }).waitFor()
       if (localStatus.cache) await win.getByText(/^非内置缓存 /).waitFor()
       else await win.getByText(`已缓存 ${localStatus.segments.cached.length} 块`, { exact: true }).waitFor()
+    }
+    if (progressiveStress) {
+      await enableFixtureAmap()
+      const frames = []
+      win.on('console', msg => {
+        const prefix = 'route:first-frame '
+        if (msg.text().startsWith(prefix)) frames.push(JSON.parse(msg.text().slice(prefix.length)).firstRouteVisibleMs)
+      })
+      const pins = Array.from({ length: 5 }, (_, i) => [116.31 + .022 * i, 39.91 + .004 * i])
+      await win.evaluate(pins => {
+        const m = window.__roadplanMap
+        m.fitBounds([pins[0], pins.at(-1)], { padding:115, duration:0 })
+      }, pins)
+      // Let tiles and labels for the fixed camera settle before timing pins.
+      await win.waitForFunction(() => window.__roadplanMap.loaded() && !window.__roadplanMap.isMoving())
+      const start = performance.now()
+      await clickReviewStops(pins)
+      const lines = () => win.evaluate(async () => (await window.__roadplanMap.getSource('planner-route').getData())
+        .features.map(f => f.geometry.coordinates))
+      await win.getByTestId('leg-routing-details-3').waitFor({ state:'attached', timeout:20000 })
+      if (stressBaseline) await win.getByTestId('route-review').nth(3).waitFor({ state:'attached', timeout:20000 })
+      await win.waitForFunction(async () => {
+        const fc = await window.__roadplanMap.getSource('planner-route').getData()
+        const visible = fc.features.filter(f => !f.properties.isPending && f.geometry.coordinates.length > 2)
+        return new Set(visible.map(f => f.properties.legIndex)).size === 4 &&
+          document.querySelectorAll('[data-testid^="leg-routing-details-"]').length === 4
+      }, undefined, { timeout: 20000 })
+      const readyMs = Math.round(performance.now() - start)
+      await win.waitForFunction(() => {
+        const roads = window.__roadplanMap.queryRenderedFeatures({ layers:['planner-route-line'] })
+        return new Set(roads.map(f => f.properties.legIndex)).size === 4
+      })
+      const allVisible = Math.round(performance.now() - start)
+      const pending = await win.locator('[data-testid^="review-pending-"]').count()
+      assert.equal(pending,stressBaseline ? 0 : 4)
+      assert(fixtureAmapRequests > 0, 'An old provider review is held in the server')
+      const before = await lines()
+      assert(before.every(line => line.length > 2))
+      if (stressBaseline) {
+        assert.equal(await win.getByTestId('route-review').count(), 4)
+        assert.equal(fixtureAmapRequests, 4)
+        await assertIsolated()
+        assert.deepEqual(runtimeErrors,[])
+        console.log('E2E PASS baseline', JSON.stringify({ pins:pins.length,readyMs,allVisible, pending, graphRequests, fixtureAmapRequests }))
+        return
+      }
+      const hit = await win.evaluate(point => {
+        const m = window.__roadplanMap
+        m.jumpTo({ center:point,zoom:15 })
+        const rect = m.getCanvas().getBoundingClientRect()
+        return { x:rect.x + rect.width/2, y:rect.y + rect.height/2 }
+      },before[0][6].slice(0,2))
+      await win.waitForFunction(() => {
+        const m = window.__roadplanMap
+        return m.queryRenderedFeatures(m.project(m.getCenter()), {layers:['planner-route-line']}).length
+      })
+      await win.mouse.move(hit.x,hit.y)
+      await win.mouse.down()
+      await win.mouse.move(hit.x + 10,hit.y - 55,{steps:5})
+      await win.mouse.up()
+      await win.waitForFunction(async () =>
+        (await window.__roadplanMap.getSource('planner-route').getData()).features.some(f => f.geometry.coordinates.length > 13))
+      await win.locator('[data-cycling-strategy="cycle-shortest"]').first().click()
+      await win.getByTitle('撤销 (Ctrl+Z)').click()
+      await win.getByTitle('清空路线').click()
+      releaseReview()
+      await win.waitForTimeout(1250)
+      assert.equal((await lines()).length,0)
+      assert.equal(await win.locator('[data-testid^="review-pending-"]').count(),0)
+      assert.equal(await win.getByTestId('route-review').count(),0)
+      await assertIsolated()
+      assert.deepEqual(runtimeErrors,[])
+      console.log('E2E PASS progressive',JSON.stringify({pins:pins.length,readyMs,allVisible,pending,graphRequests,
+        fixtureAmapRequests,firstFramesMs:frames.slice(0,4),staleOverwrites:0,actions:['bend','globalStrategy','undo','clear']}))
+      return
     }
     if (process.argv.includes('--routing-contract-only')) {
       await enableFixtureAmap()
@@ -474,9 +558,7 @@ async function main() {
     assert.equal(await strategyGroup.locator('button svg').count(), 3)
     assert.equal(new Set(await strategyGroup.locator('button').evaluateAll((els) => els.map((el) => getComputedStyle(el).color))).size, 3)
     assert.equal(await strategy('cycle-main').getAttribute('aria-pressed'), 'true')
-    const climbPreference = win.getByRole('combobox', { name: '骑行坡度偏好' })
-    assert.deepEqual(await climbPreference.locator('option').allTextContents(), ['更偏平缓', '均衡标准', '接受爬坡'])
-    assert.equal(await climbPreference.inputValue(), 'balanced')
+    assert.equal(await win.getByRole('combobox', { name: '骑行坡度偏好' }).count(), 0)
     assert.equal(await win.locator('[data-waypoint-mode]').count(), 0)
     await win.getByText('双击地图设起点，单击添加途经点').waitFor()
     const firstX = box.x + box.width * .32, firstY = box.y + box.height * .6
@@ -494,14 +576,9 @@ async function main() {
     await waitForMode('cycle-main', 2)
     await legSelector(0).selectOption('cycle-frontage')
     await waitForLegModes(['cycle-frontage', 'cycle-main'])
-    for (const preference of ['flat', 'climber', 'balanced']) {
-      await climbPreference.selectOption(preference)
-      await waitForLegModes(['cycle-frontage', 'cycle-main'])
-      assert.equal(await climbPreference.inputValue(), preference)
-    }
     await legSelector(0).selectOption('cycle-main')
     await waitForMode('cycle-main', 2)
-    console.log('E2E: per-segment frontage and all three climbing preferences passed')
+    console.log('E2E: per-segment frontage and main-road strategies passed')
     const firstTwo = await allLegLines(), beforeNext = graphRequests
     await scope('next').click()
     await strategy('cycle-shortest').click()
@@ -761,7 +838,7 @@ async function main() {
       await win.locator('[data-testid="route-map"][data-bending="true"]').waitFor()
       await win.waitForFunction(async () => {
         const preview = await window.__roadplanMap.getSource('planner-preview').getData()
-        return preview.features.some((f) => f.properties.provisional === true && f.geometry.coordinates.length === 3)
+        return preview.features.length === 2 && preview.features.every((f) => f.properties.provisional === true && f.geometry.coordinates.length === 2)
       })
       assert.deepEqual(await allLegLines(), before, 'Dragging must not modify the original route while the road preview loads')
       assert.deepEqual(await explicitStops(), unchangedStops)
@@ -1249,6 +1326,7 @@ async function main() {
     if (runtimeErrors.length) console.error(runtimeErrors.join('\n'))
     throw error
   } finally {
+    releaseReview?.()
     releaseRouteGate?.()
     if (app) {
       await app.close()

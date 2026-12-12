@@ -72,17 +72,16 @@ describe('Cycling strategy decisions relative to the shortest legal road', () =>
     expect(chooseCyclingStrategy('cycle-main', d0, [road(104_000, { mainRoadM: 25_000 })])).toBe(0)
   })
 
-  it('ranks three bounded main-road candidates differently for the three climb preferences', () => {
+  it('uses eight metres per saved metre in main-road scoring with comparable elevations', () => {
     const shortest = road(10_000, { ascentM: 70 })
     const steeperMain = road(10_300, { mainRoadM: 7000, ascentM: 140 })
     const flatter = road(10_700, { mainRoadM: 4000, ascentM: 45 })
     const beyondCap = road(10_801, { mainRoadM: 10_801, ascentM: 0 })
     const alternatives = [steeperMain, flatter, beyondCap]
-    const preferences = ['flat', 'balanced', 'climber'] as const
-    expect(preferences.map((pref) => mainRoadSelection(shortest, alternatives, pref))).toEqual([
-      { index: 2, elevationComparable: true }, { index: 0, elevationComparable: true }, { index: 1, elevationComparable: true }
-    ])
-    expect(mainRoadSelection(shortest, [steeperMain, { ...flatter, elevationSource: 'online' }], 'flat'))
+    expect(mainRoadSelection(shortest, alternatives)).toEqual({ index: 0, elevationComparable: true })
+    expect(mainRoadSelection(shortest, [{ ...flatter, ascentM: 32 }]).index).toBe(1)
+    expect(mainRoadSelection(shortest, [{ ...flatter, ascentM: 33 }]).index).toBe(0)
+    expect(mainRoadSelection(shortest, [steeperMain, { ...flatter, elevationSource: 'online' }]))
       .toEqual({ index: 1, elevationComparable: false })
   })
 

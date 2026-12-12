@@ -1,0 +1,174 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { navigationExportIssue, REVIEW_EXPORT_HOLD } from '../shared/geo'
+import type { Coord, ProjectStatePayload, RouteComputeOptions, RouteResult, RouteReviewUpdate, RoutingMode } from '../shared/types'
+import { useAppStore, clearLegCacheForTests, interruptLegReview } from '../renderer/src/store/useAppStore'
+
+const state = useAppStore.getState
+const cancel = vi.fn(async (_key?: string) => {})
+let deliver: (packet: RouteReviewUpdate) => void
+const replies: RouteReviewUpdate[] = []
+let early = false
+
+function geometry(coordinates: Coord[], distanceM: number): RouteResult {
+  return { coordinates, source: 'local-brouter', distanceM, ascentM: 12, descentM: 9,
+    parts: [{ startIndex: 0, endIndex: coordinates.length - 1, source: 'local-brouter' }] }
+}
+
+const computeRoute = vi.fn(async (points: [number,number][], _mode: RoutingMode, opts: RouteComputeOptions) => {
+  const identity = { requestKey: opts.requestKey!, ...opts.reviewContext! }
+  const line: Coord[] = points.map(([x, y], i) => [x, y, 25 + i])
+  const pin: [number,number] = [line[0][0] + .003, line[0][1] + .002]
+  const review = { label: '备选路线', reason: 'strategy' as const, amapUrl: '', options: [], alternatives: [{
+    id: 'pick', section: 0, source: 'brouter' as const, anchor: pin, path: geometry([line[0],pin,line.at(-1)!],1200)
+  }] }
+  const reply: RouteReviewUpdate = { ...identity, result: geometry(line, 999), status: 'reviewed' }
+  replies.push(reply)
+  if (early) deliver(reply)
+  return { ...geometry(line, 1000), reviewPending: identity, review }
+})
+const add = (i: number) => state().addWaypoint(114.2 + i * .01, 30.5)
+async function plan(n = 2) {
+  for (let i = 0; i < n; i++) await add(i)
+}
+const settled = () => vi.waitFor(() => expect(state().isRouting).toBe(false))
+
+beforeEach(() => {
+  clearLegCacheForTests()
+  state().clearRoute()
+  useAppStore.setState({ defaultRoutingMode: 'cycle-main', nogoPoints: [], amapKey: '' })
+  early = false
+  replies.length = 0
+  vi.clearAllMocks()
+  vi.stubGlobal('window', { roadplan: {
+    computeRoute, cancelRoute: cancel,
+    onRouteReviewUpdate(listener: typeof deliver) { deliver = listener; return () => {} }
+  } })
+})
+afterEach(() => { state().clearRoute(); vi.unstubAllGlobals(); vi.useRealTimers() })
+
+describe('progressive planner', () => {
+  it('unblocks editing immediately, checks all five fields and caches only the reviewed route', async () => {
+    await plan()
+    expect(state().isRouting).toBe(false)
+    expect(state().getRoutePlan().totalDistanceM).toBe(1000)
+    expect(navigationExportIssue(state().legs)).toBe(REVIEW_EXPORT_HOLD)
+    for (const field of ['projectRevision', 'requestKey', 'legId', 'legRevision', 'inputHash']) {
+      deliver({ ...replies[0], [field]: 'stale' })
+      expect(state().legs[0].distanceM).toBe(1000)
+    }
+    await state().removeWaypoint(1)
+    await add(1)
+    expect(computeRoute).toHaveBeenCalledTimes(2)
+    deliver(replies[1])
+    expect(state().legs[0].distanceM).toBe(999)
+    expect(navigationExportIssue(state().legs)).toBeUndefined()
+    await state().removeWaypoint(1)
+    await add(1)
+    expect(computeRoute).toHaveBeenCalledTimes(2)
+    expect(state().legs[0].distanceM).toBe(999)
+  })
+
+  it('refreshes dynamic provider evidence when returning to a previously reviewed strategy', async () => {
+    await plan()
+    const packet = replies[0]
+    deliver({ ...packet, result: { ...packet.result, review: state().legs[0].review } })
+    await state().setCyclingStrategy('cycle-shortest')
+    await state().setCyclingStrategy('cycle-main')
+    expect(computeRoute).toHaveBeenCalledTimes(3)
+    expect(state().legs[0].reviewPending?.requestKey).toBe(replies[2].requestKey)
+  })
+
+  it('keeps the foreground route on footprint edits but cancels review of the old project revision', async () => {
+    const project = { filePath:'planner.gpkg', privacyZones:[], fileSha256:'v1' } as unknown as ProjectStatePayload
+    state().setProject(project)
+    await add(0)
+    const adding = add(1)
+    state().setProject({ ...project, fileSha256:'v2' })
+    expect(cancel).not.toHaveBeenCalledWith(replies[0].requestKey)
+    expect(state().legs[0].isPending).toBe(true)
+    await adding
+    expect(cancel).toHaveBeenCalledWith(replies[0].requestKey)
+    deliver(replies[0])
+    expect(state().legs[0]).toMatchObject({distanceM:1000, reviewPending:undefined})
+  })
+
+  it('holds early events until the first response is installed', async () => {
+    early = true
+    await plan()
+    expect(state().legs[0]).toMatchObject({ distanceM: 999, reviewPending: undefined })
+  })
+
+  it('leaves export after timeout subject to the existing ferry and access gates', async () => {
+    await plan()
+    deliver({ ...replies[0], status: 'timeout', result: geometry(state().legs[0].coordinates, 1000) })
+    expect(navigationExportIssue(state().legs)).toBeUndefined()
+    await state().retryLeg(state().legs[0].id)
+    const last = replies.at(-1)!
+    deliver({ ...last, result: { ...last.result, source: 'direct', blockedByProhibition: true, routingIssue: { code: 'blocked-ferry' } } })
+    expect(navigationExportIssue(state().legs)).toContain('轮渡')
+  })
+
+  it('releases a lost IPC subscription and never trusts a late answer', async () => {
+    vi.useFakeTimers()
+    await plan()
+    await vi.advanceTimersByTimeAsync(23000)
+    expect(state().legs[0].reviewPending).toBeUndefined()
+    expect(cancel).toHaveBeenCalledWith(replies[0].requestKey)
+    deliver(replies[0])
+    expect(state().legs[0].distanceM).toBe(1000)
+  })
+
+  const edits = {
+    drag: () => state().moveWaypoint(1,114.215,30.502),
+    bend: () => state().reshapeLeg(state().legs[0],0,false,[114.204,30.501]),
+    startDrag: () => interruptLegReview(state().legs[0]),
+    retry: () => state().retryLeg(state().legs[0].id),
+    change: () => state().setLegMode(0,'cycle-shortest'),
+    global: () => state().setCyclingStrategy('cycle-low-climb'),
+    split: () => state().insertWaypointAtLeg(0,114.205,30.5),
+    remove: () => state().removeWaypoint(1),
+    merge: () => state().mergeLegs(0,1),
+    reverse: () => state().reverseRoute(),
+    reorder: () => state().reorderWaypoints(0,1),
+    clear: () => state().clearRoute(),
+    undo: () => state().undoPlanner(),
+    project: () => state().setProject({ filePath: 'new.gpkg', privacyZones: [] } as unknown as ProjectStatePayload),
+    alternative: () => state().selectRouteAlternative(state().legs[0].id,'pick'),
+    avoid: () => state().addNogoPoint(114.2,30.5),
+    hidden: () => useAppStore.setState(s => ({ legs: [{ ...s.legs[0], viaCoords: [[114.206,30.501]] }, s.legs[1]] })),
+    pin: () => useAppStore.setState(s => ({ waypoints: [{ ...s.waypoints[0], lon:114.199 }, ...s.waypoints.slice(1)] }))
+  }
+  it.each(Object.keys(edits) as (keyof typeof edits)[])('cancels and drops the old reply on %s', async key => {
+    await plan(3)
+    const old = replies[0]
+    await edits[key]()
+    await settled()
+    const before = state().legs
+    deliver(old)
+    expect(state().legs).toBe(before)
+    expect(cancel).toHaveBeenCalledWith(old.requestKey)
+    expect(state().legs.every(l => l.reviewPending?.requestKey !== old.requestKey)).toBe(true)
+    if (key === 'alternative') expect(state().legs[0].distanceM).toBe(1200)
+  })
+
+  it('rapidly places five pins, bends, switches all, undoes, redoes and clears without stale writes', async () => {
+    await Promise.all([0,1,2,3,4].map(add))
+    expect(state().legs.map(l => !!l.reviewPending)).toEqual([true,true,true,true])
+    await state().reshapeLeg(state().legs[1],0,false,[114.215,30.501])
+    expect(cancel).toHaveBeenCalledWith(replies[1].requestKey)
+    expect(cancel).not.toHaveBeenCalledWith(replies[0].requestKey)
+    await state().setCyclingStrategy('cycle-shortest')
+    state().undoPlanner()
+    await settled()
+    state().redoPlanner()
+    await settled()
+    expect(state().legs.every(l => l.mode === 'cycle-shortest' && l.reviewPending)).toBe(true)
+    const current = state().legs
+    for (const packet of replies.slice(0,-4)) deliver(packet)
+    expect(state().legs).toBe(current)
+    state().clearRoute()
+    for (const packet of replies) deliver(packet)
+    expect(state().legs).toEqual([])
+    expect(replies.length).toBeGreaterThanOrEqual(17)
+  })
+})
