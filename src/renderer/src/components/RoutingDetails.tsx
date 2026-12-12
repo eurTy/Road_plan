@@ -1,7 +1,10 @@
-import { useEffect, useState } from 'react'
-import type { BRouterAttempt, BRouterOnlineCheck, BRouterProbe, BRouterTarget, LocalRoutingStatus, RouteLeg } from '@shared/types'
+import { useEffect, useState, type ReactNode } from 'react'
+import { ChevronDown, ChevronRight } from 'lucide-react'
+import { AMAP_BICYCLING_PROFILE } from '@shared/route-choices'
+import { ferryStatus } from '@shared/route-ferry'
+import type { BRouterAttempt, BRouterOnlineCheck, BRouterProbe, BRouterTarget, LocalRoutingStatus, RouteLeg, RouteRiskSegment } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
-import { checkStatus, CHECK_LABELS } from './RouteReviewCard'
+import { checkStatus, CHECK_LABELS, hasProviderReview } from './RouteReviewCard'
 
 const resultLabels = {
   route: '已接通', 'no-route': '未找到路线', 'network-error': '网络故障', 'http-error': '请求失败',
@@ -18,13 +21,36 @@ const resultLabel = (item: BRouterAttempt) => {
   return [status, resultLabels[item.result]].filter(Boolean).join(' · ')
 }
 
-export function LegRouteSource({ leg, index }: { leg: RouteLeg; index: number }) {
-  if (leg.isPending) return null
+const riskNames = { bridge: '桥梁', tunnel: '隧道', steep: '陡坡', contraflow: '逆行', 'road-access': '通行' }
+
+function legNotice(leg: RouteLeg, risks: RouteRiskSegment[]) {
+  const blocked = leg.routingIssue?.code
+  if (blocked === 'blocked-ferry') return { label: '轮渡受限', danger: true }
+  if (blocked === 'blocked-crossing' || risks.some(r => r.access === 'prohibited')) return { label: '禁骑', danger: true }
+  if (leg.reviewPending) return { label: '已出线，复核中' }
+  if (ferryStatus(leg) === 'unknown') return { label: '轮渡待核' }
+  if (leg.diagnostics?.reviewStatus === 'timeout') return { label: '复核超时' }
+  if (leg.diagnostics?.reviewStatus === 'unavailable') return { label: '复核未完成' }
+  if (risks.some(r => r.access === 'unverified')) return { label: '通行待核' }
+  if (risks.length) {
+    const sameKind = risks.every(r => r.kind === risks[0].kind)
+    return { label: (sameKind ? riskNames[risks[0].kind] : '风险') + ' ' + risks.length }
+  }
+}
+
+export function LegRouteSource({ leg, index, risks = leg.risks ?? [], children }: {
+  leg: RouteLeg; index: number; risks?: RouteRiskSegment[]; children?: ReactNode
+}) {
+  const [showLog, setShowLog] = useState(false)
+  if (leg.isPending) return children
   const sources = new Set(leg.parts?.map(({ source }) => source))
   const local = sources.has('local-brouter'), online = sources.has('online-brouter')
+  const amap = !leg.isDirectFallback && sources.has('amap-cycling')
+  const go = !leg.isDirectFallback && sources.has('local-go')
+  const fallback = amap && leg.parts?.some(p => p.source === 'amap-cycling' && p.profile === AMAP_BICYCLING_PROFILE)
   const d = leg.diagnostics
+  if (!online && !local && !amap && !go && !d && !leg.review && !leg.reviewPending) return children
   const coverage = local && d ? [d.bundled && '内置路网', d.cached && '已缓存'].filter(Boolean).join(' + ') : ''
-  const fallback = d?.attempts.find((a) => a.result !== 'route')
   const reviews = leg.review ? [leg.review, ...leg.review.otherSections ?? []].filter((r) => r.reason !== 'strategy' && r.amapCheck) : []
   const checkLabels = reviews.map((r) => {
     const status = checkStatus(r)
@@ -32,34 +58,54 @@ export function LegRouteSource({ leg, index }: { leg: RouteLeg; index: number })
     return status === 'detour' ? '建议绕行' : CHECK_LABELS[status]
   })
   const checks = [...new Set(checkLabels)]
-  if (!online && !local && !sources.has('amap-cycling') && !d) return null
-  return <details data-testid={`leg-routing-details-${index}`} className="text-[11px] leading-5 text-neutral-300">
-    <summary className="cursor-pointer" aria-label="本次算路详情">
-      {online && <span data-testid={`leg-online-brouter-${index}`} className="mr-1 rounded bg-sky-950 px-1.5 py-0.5 text-sky-200">在线 BRouter</span>}
-      {local && <span data-testid={`leg-local-brouter-${index}`} className="mr-1 rounded bg-emerald-950 px-1.5 py-0.5 text-emerald-200">
-        本地离线 BRouter{coverage && ' · ' + coverage}</span>}
-      {sources.has('amap-cycling') && <span className="mr-1 text-sky-300">高德骑行</span>}
-      {d?.policy === 'privacy' && <span className="mr-1 text-violet-300">隐私保护</span>}
-      {fallback && <span className="mr-1 text-amber-300">{resultLabel(fallback)}{local && ' → 本地'}</span>}
-      {d?.reused && <span className="mr-1">路线复用</span>}
-      {leg.reviewPending && <span data-testid={`review-pending-${index}`} className="text-sky-300">已出线，复核中</span>}
-      {d?.reviewStatus === 'timeout' && <span className="text-amber-300">复核超时 · 可重算</span>}
-      {d?.reviewStatus === 'unavailable' && <span className="text-amber-300">复核未完成 · 可重算</span>}
-      {!leg.reviewPending && checks.length > 0 && <span className="text-sky-300">高德 · {checks.join(' / ')}</span>}
-      {!online && !local && !sources.has('amap-cycling') && '算路详情'}
-    </summary>
-    <div className="mt-1 border-l border-neutral-600 pl-2">
-      {d?.reused && <p>本次复用已算路线，以下为原求解记录</p>}
-      {leg.selectedAlternativeId && d && <p>已切换备选，以下为原算路记录</p>}
-      {d && <p>{policies[d.policy]}{d.downloaded && ' · 已补图'}</p>}
-      {d?.timings && <p>首线 {d.timings.firstRouteVisibleMs} ms{!leg.reviewPending && ' · 全程 ' + d.timings.finalReviewMs + ' ms'}
-        {' · 高德 ' + d.timings.amapRequests + ' 次 · 复用 ' + d.timings.amapReuses + ' 次'}</p>}
-      {d?.attempts.map((a) => <p key={a.target}>{a.target === 'public' ? '公网' : '备用'} · {resultLabel(a)}
-        {a.retryAt && ' · 冷却至 ' + time(a.retryAt)}</p>)}
-      {!!leg.parts?.length && <p>当前路线 · {[...new Set(leg.parts.map((part) => part.profile || part.source))].join(' / ')}</p>}
-      {reviews.map((r, i) => <p key={i}>{r.label} · {checkLabels[i]}</p>)}
-    </div>
-  </details>
+  const alternatives = leg.review?.alternatives?.filter(a => a.path.coordinates.length >= 2).length ?? 0
+  const notice = legNotice(leg, risks)
+  const detailId = `leg-diagnostics-${index}`
+  return <div data-testid={`leg-routing-details-${index}`} className="text-xs leading-5 text-muted">
+    <details data-testid={leg.review && hasProviderReview(leg.review) ? 'route-review' : undefined} className="group/leg">
+      <summary className="relative flex min-h-6 cursor-pointer list-none flex-wrap items-center gap-x-1 rounded pr-4 text-[11px] hover:text-ink"
+        aria-label="本次算路详情">
+        <span>
+          {online && <span data-testid={`leg-online-brouter-${index}`}>在线 BRouter</span>}
+          {local && <span data-testid={`leg-local-brouter-${index}`} title={coverage ? '本地离线 BRouter · ' + coverage : undefined}>
+            {online && ' + '}{coverage || '本地离线 BRouter'}</span>}
+          {go && <span data-testid={`leg-local-go-${index}`}>{(online || local) && ' + '}本地 Go</span>}
+          {amap && <span data-testid={fallback ? `leg-amap-fallback-${index}` : undefined}
+            title={fallback ? '高德普通自行车算路，采用高德的骑行策略' : undefined}>
+            {(local || online || go) && ' + '}{fallback ? '高德兜底' : local || online || go ? '高德' : '高德骑行'}</span>}
+          {!online && !local && !amap && !go && '算路详情'}
+        </span>
+        {alternatives > 0 && <span className="shrink-0">· {alternatives} 条备选</span>}
+        {notice && <span className="inline-flex shrink-0 items-center gap-1.5"
+          data-testid={leg.reviewPending ? `review-pending-${index}` : undefined}>
+          <span aria-hidden="true" className={notice.danger ? 'ui-dot is-danger' : 'ui-dot is-warning'} />
+          {notice.label}
+        </span>}
+        <ChevronDown aria-hidden="true" className="absolute right-0 top-1/2 size-3.5 -translate-y-1/2 group-open/leg:rotate-180" />
+      </summary>
+      <div className="space-y-1.5 py-1.5">
+        {children}
+        {(d || leg.parts?.length || reviews.length > 0) && <div>
+          <button type="button" aria-expanded={showLog} aria-controls={detailId}
+            onClick={() => setShowLog(!showLog)} className="flex min-h-6 items-center gap-1 text-[11px] hover:text-ink">
+            <ChevronRight aria-hidden="true" className={`h-3 w-3 ${showLog ? 'rotate-90' : ''}`} />
+            算路记录{d?.policy === 'privacy' && ' · 隐私保护'}{d?.reused && ' · 路线复用'}
+          </button>
+          <div id={detailId} hidden={!showLog} className="mt-1 break-words rounded-md bg-workspace px-2.5 py-2 text-[11px] tabular-nums">
+            {leg.selectedAlternativeId && d && <p>已切换备选，以下为原算路记录</p>}
+            {d && <p>{policies[d.policy]}{d.downloaded && ' · 已补图'}</p>}
+            {d?.timings && <p>首线 {d.timings.firstRouteVisibleMs} ms{!leg.reviewPending && ' · 全程 ' + d.timings.finalReviewMs + ' ms'}
+              {' · 高德 ' + d.timings.amapRequests + ' 次 · 复用 ' + d.timings.amapReuses + ' 次'}</p>}
+            {d?.attempts.map((a) => <p key={a.target}>{a.target === 'public' ? '公网' : '备用'} · {resultLabel(a)}
+              {a.retryAt && ' · 冷却至 ' + time(a.retryAt)}</p>)}
+            {!!leg.parts?.length && <p>当前路线 · {[...new Set(leg.parts.map((part) => part.profile || part.source))].join(' / ')}</p>}
+            {!leg.reviewPending && checks.length > 0 && <p>高德 · {checks.join(' / ')}</p>}
+            {reviews.length > 1 && reviews.map((r, i) => <p key={i}>{r.label} · {checkLabels[i]}</p>)}
+          </div>
+        </div>}
+      </div>
+    </details>
+  </div>
 }
 
 function EndpointStatus({ check }: { check?: BRouterOnlineCheck }) {
@@ -100,21 +146,22 @@ export function OnlineProbe({ online, disabled }: { online: NonNullable<LocalRou
       setBusy(false)
     }
   }
-  return <div className="space-y-1.5 rounded border border-neutral-700 bg-neutral-900/70 p-3">
+  return <div className="space-y-1.5 rounded-lg border border-white/[0.07] bg-panel p-3">
     <div className="flex items-center justify-between gap-2">
       <select aria-label="测试服务" value={target} disabled={busy || disabled}
-        className="rounded bg-neutral-800 px-2 py-1.5" onChange={(e) => { setTarget(e.target.value as BRouterTarget); setNow(Date.now()) }}>
+        className="rounded-md bg-hover px-2 py-1.5 text-ink" onChange={(e) => { setTarget(e.target.value as BRouterTarget); setNow(Date.now()) }}>
         <option value="public">公网 BRouter</option>
         {online.backupUrl && <option value="backup">备用 BRouter</option>}
       </select>
       <button type="button" onClick={() => void test()} disabled={busy || disabled || seconds > 0 || !address}
-        className="rounded bg-sky-800 px-2.5 py-1.5 font-medium text-sky-50 disabled:opacity-50">
+        className="ui-key rounded-md bg-hover px-2.5 py-1.5 font-medium text-ink hover:bg-white/10 disabled:opacity-50">
         {busy ? '测试中…' : '测试在线 BRouter'}{!busy && seconds > 0 && ' (' + seconds + 's)'}</button>
     </div>
-    <p className="break-all text-sky-200">{address}</p>
-    <p className="text-neutral-400">仅发送固定测试点与距离策略，不提交当前路线。<br /><EndpointStatus check={check} /></p>
+    <p className="break-all text-ink">{address}</p>
+    <p className="text-muted">仅发送固定测试点与距离策略，不提交当前路线。<br /><EndpointStatus check={check} /></p>
     {result?.address === address && result && <p role="status" data-testid="brouter-probe-result"
-      className={result.error ? 'text-amber-300' : 'text-emerald-300'}>
+      className="text-ink tabular-nums">
+      {result.error && <span aria-hidden="true" className="ui-dot is-warning mr-1.5" />}
       {result.uploadMs !== undefined && 'BRF 上传 ' + result.uploadMs + ' ms · '}
       {result.error ?? 'GET 算路 ' + result.routeMs + ' ms · 成功'}
     </p>}

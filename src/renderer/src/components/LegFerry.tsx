@@ -40,16 +40,17 @@ export function LegFerry({ leg, index }: { leg: RouteLeg; index: number }) {
   const mapped = current !== 'manual' && parts.length > 0
   const choose = option && (!current || (current === 'unknown' && option.status !== 'unknown'))
   const label = current && FERRY_LABELS[current]
-  return <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
-    {current && <span data-testid={`ferry-status-${index}`} className={'inline-flex items-center gap-1 ' +
-      (current === 'manual' || current === 'unknown' ? 'text-amber-300' : 'text-cyan-300')}>
+  return <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] leading-6 text-muted">
+    {current && <span data-testid={`ferry-status-${index}`} className="inline-flex items-center gap-1.5">
+      {(current === 'manual' || current === 'unknown') && <span aria-hidden="true" className="ui-dot is-warning" />}
       <Ship className="h-3 w-3" aria-hidden="true" />
-      {mapped ? <button type="button" title={detail + ' · 定位渡线'} onClick={() => showCrossing(leg, parts)}>{label}</button> : label}
+      {mapped ? <button type="button" title={detail + ' · 定位渡线'} className="text-ink hover:underline"
+        onClick={() => showCrossing(leg, parts)}>{label}</button> : label}
     </span>}
     {choose && <button type="button" data-testid={`choose-ferry-${index}`} onClick={() => select(leg.id, option.id)}
-      className="inline-flex items-center gap-1 text-cyan-300 hover:underline" title={`两点间 ${(option.path.distanceM / 1000).toFixed(2)} km`}>
+      className="inline-flex items-center gap-1 rounded bg-hover px-1.5 text-ink hover:bg-white/10" title={`两点间 ${(option.path.distanceM / 1000).toFixed(2)} km`}>
       <Ship className="h-3 w-3" aria-hidden="true" />选{FERRY_LABELS[option.status]}</button>}
-    {current && original && !ferryStatus(original) && <button type="button" className="text-neutral-400 hover:underline"
+    {current && original && !ferryStatus(original) && <button type="button" className="hover:text-ink hover:underline"
       onClick={() => select(leg.id, undefined)}>恢复原路线</button>}
   </div>
 }

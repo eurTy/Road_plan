@@ -1,8 +1,10 @@
 import { useEffect, useRef } from 'react'
+import { X } from 'lucide-react'
 import type { Map as RoadMap } from 'maplibre-gl'
 import type { RouteAlternative } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
-import { CorridorChoice } from './CorridorChoice'
+import { CorridorChoice, ReviewDot } from './CorridorChoice'
+import { movablePanel } from './movable-panel'
 
 const close = () => {
   if (useAppStore.getState().choicePrompt) useAppStore.setState({ choicePrompt: null })
@@ -14,18 +16,18 @@ export function PendingChoiceCard({ choice, link, busy, retry, legId }: {
   const trip = choice.providerTrip
   const href = trip?.amapUrl ?? link
   return <div data-testid="route-choice-info">
-    <div className="flex items-center gap-2"><b>{choice.source === 'amap' ? '高德骑行' : '路网备选'}</b>
+    <div data-move-handle="" className="flex min-h-6 items-center gap-2 tabular-nums"><b className="font-semibold">{choice.source === 'amap' ? '高德骑行' : '路网备选'}</b>
       <span>{trip && '原报 '}{((trip?.reportedDistanceM ?? choice.path.distanceM) / 1000).toFixed(2)} km</span></div>
-    {trip && <p className="mt-1 text-slate-600">{trip.connectedDistanceM == null
+    {trip && <p className="text-ink/75 tabular-nums">{trip.connectedDistanceM == null
       ? '接驳后里程尚未确定' : '接驳后 ' + (trip.connectedDistanceM / 1000).toFixed(2) + ' km'}</p>}
-    <p className="mt-2 font-medium text-amber-900">{choice.path.warning || '通行条件待核对'}</p>
-    <p className="mt-1 text-slate-600">仅供对比，暂不能切换为主线。</p>
+    <p className="mt-2 flex items-baseline gap-1.5 leading-5"><ReviewDot choice={choice} />{choice.path.warning || '通行条件待核对'}</p>
+    <p className="mb-1 text-[11px] text-ink/70">仅供对比，暂不能切换为主线。</p>
     {legId && <CorridorChoice legId={legId} choice={choice} popup />}
-    <div className="mt-3 flex items-center gap-4 text-sky-800">
-      <button type="button" disabled={busy} onClick={retry} className="font-semibold disabled:opacity-50">
+    <div className="mt-2 flex items-center gap-4 text-ink/85">
+      <button type="button" disabled={busy} onClick={retry} className="min-h-6 hover:text-ink disabled:opacity-50">
         {busy ? '核对中…' : '重新核对'}
       </button>
-      {href && <a href={href} target="_blank" rel="noopener noreferrer">在高德打开{trip ? '整段' : ''} ↗</a>}
+      {href && <a href={href} className="hover:text-ink" target="_blank" rel="noopener noreferrer">在高德打开{trip ? '整段' : ''} ↗</a>}
     </div>
   </div>
 }
@@ -38,6 +40,7 @@ export function RouteChoicePrompt({ map }: { map: RoadMap | null }) {
   const show = useAppStore((s) => s.showRouteAlternatives)
   useEffect(() => {
     if (!prompt || !map) return
+    const release = movablePanel(ref.current)
     const key = (e: KeyboardEvent) => { if (e.key === 'Escape') close() }
     const outside = (e: PointerEvent) => {
       // MapCanvas handles its own clicks so dismissal doesn't add a waypoint.
@@ -48,6 +51,7 @@ export function RouteChoicePrompt({ map }: { map: RoadMap | null }) {
     document.addEventListener('keydown', key, true)
     document.addEventListener('pointerdown', outside, true)
     return () => {
+      release?.()
       zoom.unsubscribe()
       drag.unsubscribe()
       document.removeEventListener('keydown', key, true)
@@ -77,21 +81,22 @@ export function RouteChoicePrompt({ map }: { map: RoadMap | null }) {
   const sections = leg.review ? [leg.review, ...leg.review.otherSections ?? []] : []
   const { clientWidth, clientHeight } = map.getCanvas()
   const { x, y } = prompt.at ?? { x: 0, y: clientHeight / 3 }
+  const maxHeight = Math.min(280, clientHeight - 16)
   return <div ref={ref} role="dialog" aria-label="路线方案" data-testid="route-choice-prompt"
-    className="absolute z-30 w-64 max-w-[95%] overflow-auto rounded-lg bg-white p-3 text-xs text-slate-800 shadow-lg ring-1 ring-black/15"
-    style={{ left: Math.max(8, Math.min(x + 12, clientWidth - 268)), top: Math.max(8, Math.min(y + 12, clientHeight - 210)), maxHeight: 198 }}
+    className="ui-glass absolute z-30 w-64 max-w-[95%] overflow-auto px-3 py-2.5 text-xs"
+    style={{ left: Math.max(8, Math.min(x + 12, clientWidth - 268)), top: Math.max(8, Math.min(y + 12, clientHeight - maxHeight - 8)), maxHeight }}
     onMouseDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
-    <button type="button" className="float-right px-1 text-sm" aria-label="关闭路线方案" onClick={close}>×</button>
+    <button type="button" className="ui-icon-btn float-right -mr-1 size-6" aria-label="关闭路线方案" onClick={close}><X aria-hidden="true" className="size-3.5" /></button>
     {prompt.hits.length === 1 && choice?.reviewOnly
       ? <PendingChoiceCard choice={choice} legId={leg.id} busy={busy}
           link={sections[choice.section]?.amapUrl}
           retry={() => { close(); void useAppStore.getState().retryLeg(leg.id) }} />
-      : <><b>选择重叠路线</b>
+      : <><b data-move-handle="" className="block font-semibold leading-6">选择重叠路线</b>
         {items.map(({ leg, choice, active }) => <button type="button" key={leg.id + '/' + (choice?.id ?? '')}
-          className="mt-1 flex w-full justify-between rounded px-1 py-2 text-left hover:bg-sky-50"
+          className="mt-1 flex w-full justify-between rounded-md px-1.5 py-2 text-left hover:bg-white/10"
           onClick={() => active ? close() : useAppStore.getState().selectRouteAlternative(leg.id, choice?.id, prompt.at)}>
           <span>{active ? '当前路线' : !choice ? '原路线' : choice.source === 'amap' ? '高德骑行' : '路网备选'}
-            {choice?.reviewOnly && <span className="text-amber-800"> · 待核</span>}</span>
+            {choice?.reviewOnly && <span className="ml-1.5 inline-flex items-center gap-1 text-ink/80"><ReviewDot choice={choice} />待核</span>}</span>
           <span>{choice?.providerTrip && (choice.reviewOnly ? '原报 ' : '接驳后 ')}{((choice?.path ?? leg.originalPath ?? leg).distanceM / 1000).toFixed(2)} km</span>
         </button>)}</>}
   </div>

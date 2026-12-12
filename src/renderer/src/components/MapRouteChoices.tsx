@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { controlsMoved, movablePanel } from './movable-panel'
 import { Marker, type GeoJSONSource, type Map as RoadMap } from 'maplibre-gl'
 import { transformGeoJSONForDisplay, transformLineCoordsForDisplay } from '@shared/coords'
 import { CYCLING_ROUTE_PALETTE } from '@shared/opacity'
@@ -7,6 +8,7 @@ import { isCyclingMode } from '@shared/route-choices'
 import { FERRY_LABELS, ferryStatus } from '@shared/route-ferry'
 import type { Coord, RouteAlternative, RouteLeg } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
+import { ReviewDot } from './CorridorChoice'
 import { badgeDiameter, hitWidth, placeRouteBadges, type BadgeBranch, type BadgeSlot } from './route-badge-layout'
 
 type Palette = typeof CYCLING_ROUTE_PALETTE[keyof typeof CYCLING_ROUTE_PALETTE]
@@ -36,7 +38,9 @@ function ChoiceBadge({ map, badge, slot, opened, setDetail }: {
   setDetail: (action: DetailAction) => void
 }) {
   const { choice, leg, number, palette } = badge
-  const { position, offset } = slot
+  const { position, offset: anchorOffset } = slot
+  const [shift, setShift] = useState({ x: 0, y: 0 })
+  const offset = [anchorOffset[0] + shift.x, anchorOffset[1] + shift.y]
   const [element] = useState(() => document.createElement('div'))
   const marker = useRef<Marker | null>(null)
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -44,12 +48,14 @@ function ChoiceBadge({ map, badge, slot, opened, setDetail }: {
   const selected = leg.selectedAlternativeId === choice.id
   const cancelTimer = () => { clearTimeout(timer.current) }
   useEffect(() => {
-    const newMarker = new Marker({ element, anchor: 'center', subpixelPositioning: true, offset })
+    const newMarker = new Marker({ element, anchor: 'center', subpixelPositioning: true, offset: anchorOffset })
       .setLngLat(position).addTo(map)
     marker.current = newMarker
     return () => { cancelTimer(); newMarker.remove(); marker.current = null }
   }, [element, map])
-  useEffect(() => { marker.current?.setLngLat(position).setOffset(offset) }, [position, offset])
+  useEffect(() => { marker.current?.setLngLat(position).setOffset(anchorOffset) }, [position, anchorOffset])
+  // Keep the leader attached to the road while moving only the screen label.
+  useEffect(() => movablePanel(buttonRef.current?.parentElement ?? null, setShift), [])
   useEffect(() => { element.style.zIndex = opened ? '5' : '1' }, [element, opened])
   const refM = leg.originalPath?.distanceM ?? leg.distanceM
   const difference = leg.isDirectFallback || leg.originalPath?.parts?.some((part) => part.source === 'direct')
@@ -75,7 +81,8 @@ function ChoiceBadge({ map, badge, slot, opened, setDetail }: {
       <span aria-hidden="true" className="pointer-events-none absolute top-1/2 left-1/2 h-px origin-left"
         style={{ width: Math.max(0, Math.hypot(...offset) - radius - 6), background: palette.outline,
           transform: 'rotate(' + Math.atan2(-offset[1], -offset[0]) + 'rad) translateX(' + (radius + 1) + 'px)' }} />
-      <button type="button" ref={buttonRef} data-testid="route-choice-badge" data-choice-id={choice.id} data-leg-id={leg.id}
+      <button type="button" ref={buttonRef} data-move-handle="" onPointerDown={cancelTimer}
+        data-testid="route-choice-badge" data-choice-id={choice.id} data-leg-id={leg.id}
         data-choice-source={choice.source}
         data-review-only={choice.reviewOnly || undefined}
         aria-label={(choice.reviewOnly ? '待核路线 ' : '路线方案 ') + number} aria-pressed={selected} aria-expanded={opened}
@@ -94,16 +101,19 @@ function ChoiceBadge({ map, badge, slot, opened, setDetail }: {
           setDetail(choice.reviewOnly ? 'dismiss' : 'pin')
         }}
         className="relative grid cursor-pointer place-items-center rounded-full border-0 bg-transparent p-0 focus-visible:outline-2"
-        style={{ width: hitWidth(number), height: 24, color: choice.reviewOnly ? '#451a03' : palette.ink }}>
-        <span data-route-choice-symbol="" aria-hidden="true" className="pointer-events-none grid place-items-center rounded-full border border-white text-[10px] font-semibold leading-none tabular-nums"
-          style={{ width: diameter, height: 16, background: choice.reviewOnly ? '#fbbf24' : selected ? palette.active : palette.pale,
-            boxShadow: '0 0 0 1px ' + palette.outline }}>{number}</span>
+        style={{ width: hitWidth(number), height: 24 }}>
+        <span data-route-choice-symbol="" aria-hidden="true"
+          className={`pointer-events-none relative grid place-items-center rounded-full border border-white/75 text-[10px] font-semibold leading-none shadow-sm tabular-nums ${selected ? 'bg-ink/90 text-workspace ring-1 ring-workspace' : 'bg-panel/80 text-ink'}`}
+          style={{ width: diameter, height: 16 }}>
+          {number}
+          {choice.reviewOnly && <ReviewDot choice={choice} className="absolute -right-0.5 -top-0.5 ring-1 ring-panel" />}
+        </span>
       </button>
       {opened && <div data-testid="route-choice-info" role="status"
-        className={'pointer-events-none absolute z-10 w-max max-w-52 rounded-md bg-white px-2 py-1 text-left text-xs text-slate-800 shadow-md ring-1 ring-slate-900/15 ' + away}>
+        className={'ui-glass pointer-events-none absolute z-10 w-max max-w-52 px-2.5 py-2 text-left text-xs ' + away}>
         <div className="flex items-baseline gap-2"><b>{choice.source === 'amap' ? '高德骑行' : '路网备选'}</b>
           <span className="tabular-nums">{(choice.path.distanceM / 1000).toFixed(2)} km</span></div>
-        {details && <div className="mt-0.5 text-[11px] text-slate-600">{details}</div>}
+        {details && <div className="mt-1 text-[11px] leading-4 text-ink/75">{details}</div>}
       </div>}
     </div>, element)
 }
@@ -167,12 +177,18 @@ export function MapRouteChoices({ map, legs, crs, enabled, interactive, styleEpo
     const close = () => setOpen(null)
     const moving = () => { dirty = true; close(); setSlots(new Map()) }
     const changed = () => { dirty = true; schedule() }
+    const surface = map.getContainer().parentElement
+    surface?.addEventListener(controlsMoved, changed)
     const subscriptions = [map.on('click', close), map.on('movestart', moving), map.on('moveend', changed),
       map.on('resize', changed), map.on('idle', schedule), map.on('sourcedata', (event) => {
         if (['planner-route-review', 'planner-route', 'planner-risks'].includes(event.sourceId)) changed()
       })]
     schedule()
-    return () => { cancelAnimationFrame(frame); subscriptions.forEach((s) => s.unsubscribe()) }
+    return () => {
+      surface?.removeEventListener(controlsMoved, changed)
+      cancelAnimationFrame(frame)
+      subscriptions.forEach((s) => s.unsubscribe())
+    }
   }, [badges, map, interactive, styleEpoch])
   if (!map || !interactive) return null
   return <>{badges.map((badge) => {

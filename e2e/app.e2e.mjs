@@ -99,6 +99,18 @@ async function checkBadgeFootprints(win) {
   return layout.ids
 }
 
+async function moveHandle(win, handle, dx, dy) {
+  const start = await handle.boundingBox()
+  const x = start.x + start.width / 2, y = start.y + start.height / 2
+  await win.mouse.move(x, y)
+  await win.mouse.down()
+  await win.mouse.move(x + dx, y + dy, { steps: 4 })
+  await win.mouse.up()
+  const end = await handle.boundingBox()
+  assert(end && Math.hypot(end.x - start.x - dx, end.y - start.y - dy) < 2,
+    'Expected ' + handle + ' to move by ' + [dx, dy] + ', got ' + JSON.stringify({ start, end }))
+}
+
 async function main() {
   let app
   let mockBrouterServer
@@ -377,8 +389,15 @@ async function main() {
         await win.locator('[data-waypoint-index="' + index + '"]').waitFor()
       }
     }
+    const openDetails = async (details) => {
+      if (!await details.evaluate((el) => el.open)) await details.locator('summary').click()
+    }
+    const showFerry = async (testId) => {
+      await win.getByTestId(testId).waitFor({ state: 'attached' })
+      await openDetails(win.getByTestId('leg-routing-details-0').locator('details'))
+    }
     const verifyAmapReviewLink = async (reviewCard) => {
-      await reviewCard.locator('summary').click()
+      await openDetails(reviewCard)
       const reviewLink = reviewCard.getByRole('link', { name: '高德自行车' })
       const reviewUrl = new URL(await reviewLink.getAttribute('href'))
       assert.strictEqual(reviewUrl.origin + reviewUrl.pathname, 'https://www.amap.com/ssr/embed/dir')
@@ -391,6 +410,7 @@ async function main() {
     const verifyLocalStatusModal = async () => {
       await win.getByRole('button', { name: '算路与缓存', exact: true }).click()
       await win.getByText('本地 BRouter 算路与缓存', { exact: true }).waitFor({ timeout: 5000 })
+      await moveHandle(win, win.locator('#studio-dialog-title'), 42, 0)
       const localStatus = await win.evaluate(() => window.roadplan.getLocalRoutingStatus())
       const statusText = {
         ready: localStatus.running ? '本地引擎正在运行' : '本地引擎就绪', missing: '尚无本地瓦片',
@@ -521,6 +541,21 @@ async function main() {
     }
     await win.evaluate((view) => window.__roadplanMap.jumpTo(view), initialCamera)
     console.log('E2E: camera buttons and shortcuts passed')
+    const beforeMoving = await readCamera()
+    const layerTool = win.getByRole('button', { name: '图层叠加控制', exact: true })
+    const searchGrip = win.getByTitle('拖动搜索栏')
+    const zoomIn = win.locator('.maplibregl-ctrl-zoom-in')
+    const tools = [layerTool, searchGrip, zoomIn]
+    const defaults = await Promise.all(tools.map(tool => tool.boundingBox()))
+    await moveHandle(win, layerTool, 40, 85)
+    await moveHandle(win, searchGrip, 60, 22)
+    await moveHandle(win, zoomIn, -70, 64)
+    assert.equal(await layerTool.getAttribute('aria-expanded'), 'false')
+    assert.deepEqual(await readCamera(), beforeMoving, 'Moving controls must not pan, zoom or rotate the map')
+    await layerTool.click()
+    await win.getByRole('button', { name: '恢复地图控件位置' }).click()
+    assert.deepEqual(await Promise.all(tools.map(tool => tool.boundingBox())), defaults)
+    console.log('E2E: moving and restoring map tools without clicks passed')
     const traceWaypoints = async (stage) => {
       if (process.env.ROADPLAN_TRACE_FIXTURE_WAYPOINTS !== '1') return
       const points = await win.evaluate(() => [...document.querySelectorAll('[title="点击定位到该途经点"] .tabular-nums')].map((el) => {
@@ -556,7 +591,13 @@ async function main() {
     assert.equal(await scope('all').getAttribute('aria-pressed'), 'true')
     assert.equal(await scope('next').getAttribute('aria-pressed'), 'false')
     assert.equal(await strategyGroup.locator('button svg').count(), 3)
-    assert.equal(new Set(await strategyGroup.locator('button').evaluateAll((els) => els.map((el) => getComputedStyle(el).color))).size, 3)
+    const [active, lowClimb, shortest] = await strategyGroup.locator('button').evaluateAll((els) => els.map((el) => {
+      const { color, backgroundColor } = getComputedStyle(el)
+      return { color, backgroundColor }
+    }))
+    assert.deepEqual(lowClimb, shortest, 'Unselected strategies use the same neutral style')
+    assert.notEqual(active.backgroundColor, shortest.backgroundColor, 'A filled segment identifies the active strategy')
+    assert.notEqual(active.color, shortest.color, 'Selected text must stand out')
     assert.equal(await strategy('cycle-main').getAttribute('aria-pressed'), 'true')
     assert.equal(await win.getByRole('combobox', { name: '骑行坡度偏好' }).count(), 0)
     assert.equal(await win.locator('[data-waypoint-mode]').count(), 0)
@@ -574,6 +615,36 @@ async function main() {
       await win.mouse.click(box.x + box.width * fx, box.y + box.height * fy)
     }
     await waitForMode('cycle-main', 2)
+    const layout = await win.evaluate(() => {
+      const buttons = [...document.querySelectorAll('[data-cycling-strategy], [data-map-toolbar] > button, aside .ui-key')]
+      const metrics = ['distance', 'ascent', 'descent'].map(name =>
+        getComputedStyle(document.querySelector('[data-testid="plan-' + name + '"]')).color)
+      const measure = document.createElement('canvas').getContext('2d')
+      const modesFit = [...document.querySelectorAll('select[data-leg-mode]')].every(el => {
+        const css = getComputedStyle(el)
+        measure.font = css.font
+        const available = el.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight)
+        return [...el.options].every(option => measure.measureText(option.text).width <= available + 1)
+      })
+      return {
+        metrics, modesFit,
+        clipped: buttons.filter(el => el.clientWidth && (el.scrollHeight > el.clientHeight + 1 ||
+          el.scrollWidth > el.clientWidth + 1)).map(el => el.innerText)
+      }
+    })
+    assert.equal(new Set(layout.metrics).size, 1, 'All three totals use the same neutral ink')
+    assert.deepEqual(layout.clipped, [], 'Visible desktop controls should not clip text')
+    assert(layout.modesFit, 'Each leg strategy label must fit before the dropdown arrow')
+    const editTools = win.getByRole('group', { name: '路线编辑' })
+    assert.equal(await editTools.getByRole('button').count(), 5)
+    assert.equal(await editTools.getByTitle('清空路线').locator('svg.lucide-trash-2').count(), 1)
+    assert(await editTools.getByRole('button').evaluateAll(buttons => buttons.every(button => {
+      const css = getComputedStyle(button)
+      return css.backgroundImage === 'none' && css.boxShadow === 'none' && css.backgroundColor === 'rgba(0, 0, 0, 0)'
+    })), 'Editing actions should appear as bare icons')
+    assert.equal(await layerTool.innerText(), '')
+    assert.equal(await layerTool.getAttribute('title'), '图层叠加控制')
+    assert.equal(await win.getByRole('button', { name: /^算路提示/ }).count(), 0)
     await legSelector(0).selectOption('cycle-frontage')
     await waitForLegModes(['cycle-frontage', 'cycle-main'])
     await legSelector(0).selectOption('cycle-main')
@@ -819,6 +890,7 @@ async function main() {
     await win.mouse.click(midPt1.x, midPt1.y, { button: 'right' })
     const routeMenu = win.locator('[data-testid="route-context-menu"]')
     await routeMenu.waitFor({ state: 'visible', timeout: 5000 })
+    await moveHandle(win, routeMenu.locator('[data-move-handle]'), 0, 30)
     assert.equal(await routeMenu.locator('[data-action="reshape-leg"]').count(), 0)
     await routeMenu.locator('[data-action="insert-waypoint"]').click()
     await win.waitForSelector('text=途经点 (6)', { timeout: 5000 })
@@ -900,6 +972,7 @@ async function main() {
     // 4. Right-click waypoint 1 -> inspect cue options (no 危险/左转/右转/直行), save empty remark -> verify clean single badge
     await wp1.click({ button: 'right' })
     await win.waitForSelector('text=新增路点提示', { timeout: 5000 })
+    await moveHandle(win, win.getByText('新增路点提示', { exact: true }), 0, 10)
     const cueOptions = await win.locator('form select option').allTextContents()
     assert.deepStrictEqual(cueOptions, ['住宿', '补水', '补给', '垭口', '提示'], `Unexpected cue options: ${cueOptions}`)
     await win.locator('form select').selectOption('lodging')
@@ -1052,6 +1125,7 @@ async function main() {
     const source = async (id) => win.evaluate(async (id) => (await window.__roadplanMap.getSource(id).getData()).features, id)
     const baseline = (await source('planner-route'))[0].geometry.coordinates
     const candidates = await source('planner-route-review')
+    await showFerry('choose-ferry-0')
     await win.getByTestId('choose-ferry-0').click()
     await win.getByTestId('ferry-status-0').getByRole('button', { name: '轮渡 · 可携车' }).waitFor()
     const mixedRoute = await source('planner-route')
@@ -1080,6 +1154,26 @@ async function main() {
       assert(Math.abs(length(feature, { units: 'meters' }) - feature.properties.distanceM) < 35)
     }
     const firstChoiceId = await badges.first().getAttribute('data-choice-id')
+    // On the shared approach, move the question without choosing a route or moving a stop.
+    const shared = await win.evaluate(coord => {
+      const map = window.__roadplanMap, rect = map.getCanvas().getBoundingClientRect()
+      const point = map.project(coord.slice(0, 2))
+      return { x: rect.left + point.x, y: rect.top + point.y }
+    }, baseline[2])
+    await win.mouse.click(shared.x, shared.y)
+    const prompt = win.getByTestId('route-choice-prompt')
+    await prompt.waitFor()
+    await moveHandle(win, prompt.getByText('选择重叠路线'), 40, 16)
+    await win.keyboard.press('Escape')
+    await prompt.waitFor({ state: 'hidden' })
+    assert.equal(await distance.innerText(), baselineDistance)
+    assert.equal(await win.locator('[data-waypoint-index]').count(), 2)
+    await moveHandle(win, badges.first(), 32, -24)
+    assert.equal(await badges.first().getAttribute('aria-pressed'), 'false', 'Moving a number must not choose the alternative')
+    await moveHandle(win, badges.first(), -32, 24)
+    assert.equal(await distance.innerText(), baselineDistance)
+    await win.mouse.move(box.x + 8, box.y + box.height - 8)
+    console.log('E2E: moving the route choice dialog and a route number preserved the route')
     const chosen = candidates.find((f) => f.properties.choiceId === firstChoiceId)
     const chosenDistance = (chosen.properties.distanceM / 1000).toFixed(2) + ' km'
     assert.notEqual(chosenDistance, baselineDistance, 'Fixture must distinguish complete alternatives by mileage')
@@ -1100,14 +1194,18 @@ async function main() {
     await info.waitFor()
     const selectedTrace = await source('planner-route')
     assert.deepEqual(selectedTrace.flatMap((f, i) => f.geometry.coordinates.slice(i ? 1 : 0)), chosen.geometry.coordinates)
-    assert.equal(await visibilityToggle.innerText(), '隐藏备选')
+    assert.equal(await visibilityToggle.innerText(), '')
+    assert.equal(await visibilityToggle.getAttribute('aria-label'), '隐藏备选')
+    await moveHandle(win, visibilityToggle, 52, 40)
+    assert.equal(await visibilityToggle.getAttribute('aria-label'), '隐藏备选')
     await visibilityToggle.click()
     await badges.first().waitFor({ state: 'detached' })
     await info.waitFor({ state: 'detached' })
     assert.equal((await source('planner-route-review')).length, 0)
     assert.deepEqual(await source('planner-route'), selectedTrace, 'Hiding alternatives must preserve the entire selected path')
     assert.equal(await distance.innerText(), chosenDistance)
-    assert.equal(await visibilityToggle.innerText(), '显示备选')
+    assert.equal(await visibilityToggle.innerText(), '')
+    assert.equal(await visibilityToggle.getAttribute('aria-label'), '显示备选')
     await visibilityToggle.click()
     await badges.first().waitFor()
     assert.equal(await badges.first().getAttribute('aria-pressed'), 'true')
@@ -1227,6 +1325,7 @@ async function main() {
     for (const [policy, text] of [['yes', '轮渡 · 可携车'], ['unknown', '轮渡 · 携车待核']]) {
       mainFerry = policy
       await win.getByTestId('retry-leg-0').click()
+      await showFerry('ferry-status-0')
       await win.getByTestId('ferry-status-0').getByRole('button', { name: text }).waitFor()
       if (policy === 'unknown') {
         await win.getByText('草案里程', { exact: true }).waitFor()
@@ -1314,7 +1413,7 @@ async function main() {
     await win.waitForSelector('text=待核草线队列', { timeout: 5000 })
     await win.locator('button:has-text("隐私裁切区")').click()
     await win.waitForSelector('text=隐私区配置与整段几何裁切', { timeout: 5000 })
-    await win.locator('div.fixed button:has(svg.lucide-x)').first().click()
+    await win.getByRole('dialog').getByRole('button', { name: '关闭弹窗', exact: true }).click()
 
     await verifyLocalStatusModal()
 

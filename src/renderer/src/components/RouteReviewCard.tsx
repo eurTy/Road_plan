@@ -1,7 +1,9 @@
-import { ChevronRight, ExternalLink } from 'lucide-react'
+import { ExternalLink } from 'lucide-react'
+import { canReconstructCorridor } from '@shared/route-choices'
+import { ferryStatus } from '@shared/route-ferry'
 import type { RouteReview, RouteReviewSection } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
-import { CorridorChoice } from './CorridorChoice'
+import { CorridorChoice, ReviewDot } from './CorridorChoice'
 
 export const CHECK_LABELS = {
   corroborated: '同向匹配',
@@ -21,89 +23,95 @@ export function checkStatus(section: RouteReviewSection): keyof typeof CHECK_LAB
   return status && Object.hasOwn(CHECK_LABELS, status) ? status as keyof typeof CHECK_LABELS : 'uncertain'
 }
 
+export function hasProviderReview(review: RouteReview) {
+  return review.reason !== 'strategy' || review.otherSections?.some(s => s.reason !== 'strategy') ||
+    !!review.alternatives?.some(a => a.source === 'amap' && a.path.coordinates.length >= 2)
+}
+
 export function RouteReviewCard({ legId, review }: { legId: string; review: RouteReview }) {
   const busy = useAppStore((s) => s.isLegRouting(legId))
   const retry = useAppStore((s) => s.retryLeg)
   const showAlternatives = useAppStore((s) => s.showRouteAlternatives)
   const select = useAppStore((s) => s.selectRouteAlternative)
-  const selected = useAppStore((s) => s.legs?.find((leg) => leg.id === legId)?.selectedAlternativeId)
+  const leg = useAppStore((s) => s.legs?.find(l => l.id === legId))
+  const selected = leg?.selectedAlternativeId
   const sections = [review, ...(review.otherSections ?? [])]
-  const alternatives = (review.alternatives ?? []).filter((choice) => choice.source === 'amap' && choice.path.coordinates.length >= 2)
-  if (!alternatives.length && sections.every((section) => section.reason === 'strategy')) return (
-    <div data-testid="local-route-review" className="text-[11px] text-neutral-400">
-      {showAlternatives ? '本地备选已在地图上显示' : '本地备选图层已隐藏'}
-    </div>
-  )
-  const counts = new Map<keyof typeof CHECK_LABELS, number>()
-  const failureDetails = new Map<keyof typeof CHECK_LABELS, Set<string>>()
+  const provider = hasProviderReview(review)
+  const choices = (review.alternatives ?? []).filter(a => a.path.coordinates.length >= 2)
+  const alternatives = choices.filter(a => a.source === 'amap')
+  const checks = new Map<keyof typeof CHECK_LABELS, Set<string>>()
   for (const section of sections) {
     if (section.reason === 'strategy') continue
     const status = checkStatus(section)
-    counts.set(status, (counts.get(status) ?? 0) + 1)
+    const details = checks.get(status) ?? new Set<string>()
     const detail = section.amapCheck?.detail.trim()
-    if (detail && (status === 'unavailable' || status === 'rate-limited' || status === 'missing-key')) {
-      const details = failureDetails.get(status) ?? new Set<string>()
-      details.add(detail)
-      failureDetails.set(status, details)
-    }
+    if (detail && (status === 'unavailable' || status === 'rate-limited' || status === 'missing-key')) details.add(detail)
+    checks.set(status, details)
   }
-  const pending = alternatives.filter((choice) => choice.reviewOnly).length
-  const available = alternatives.length - pending
   const trip = alternatives.find(choice => choice.providerTrip)?.providerTrip
   const link = trip?.amapUrl ?? sections.find((section) => section.amapUrl)?.amapUrl
+  // CorridorChoice and LegFerry each supply their own restore action.
+  const restoreElsewhere = choices.some(a => a.id === selected && a.reconstructedFrom) ||
+    (leg?.originalPath && ferryStatus(leg) && !ferryStatus(leg.originalPath))
   return (
-    <details data-testid="route-review" className="group text-[11px] text-neutral-300">
-      <summary className="inline-flex cursor-pointer list-none items-center gap-0.5 rounded text-sky-300 focus-visible:outline">
-        <ChevronRight className="h-3 w-3 group-open:rotate-90" aria-hidden="true" />路线详情
-      </summary>
-      <div className="mt-1 space-y-1 border-l border-neutral-600 pl-2">
-        <div data-testid="amap-review-summary" className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-          <span className="text-neutral-400">本段及候选核查 {sections.filter((section) => section.reason !== 'strategy').length} 项</span>
-          {(Object.keys(CHECK_LABELS) as (keyof typeof CHECK_LABELS)[]).filter((status) => counts.has(status)).map((status) => {
-            const details = failureDetails.get(status)
-            const tooltipId = `amap-detail-${legId}-${status}`
-            return <span key={status} data-amap-status={status} tabIndex={details ? 0 : undefined}
-              aria-describedby={details ? tooltipId : undefined} className="group/check relative whitespace-nowrap rounded focus-visible:outline">
-              {CHECK_LABELS[status]} {counts.get(status)}
-              {details && <span id={tooltipId} role="tooltip"
-                className="pointer-events-none absolute bottom-full left-0 z-20 mb-1 hidden w-max max-w-44 whitespace-normal rounded border border-neutral-600 bg-neutral-900 px-2 py-1 text-neutral-200 shadow group-hover/check:block group-focus/check:block">
-                {[...details].join(' · ')}
-              </span>}
-            </span>
-          })}
-        </div>
-        {alternatives.length > 0 && <p data-testid="amap-map-status" className="flex flex-wrap gap-x-2">
-          <span>{showAlternatives ? '高德方案已上图' : '高德备选图层已隐藏'}</span>
-          {available > 0 && <span>{available} 条可选</span>}
-          {pending > 0 && <span className="text-amber-300">{pending} 条待核</span>}
-        </p>}
-        {review.providerWarning && <p className="text-amber-300">{review.providerWarning}</p>}
-        {alternatives.map((choice) => <div key={choice.id}>
-          <button type="button" data-testid="sidebar-amap-choice"
-            data-review-only={choice.reviewOnly || undefined} aria-pressed={selected === choice.id}
-            onClick={() => select(legId, choice.id)}
-            className={`flex w-full items-center justify-between rounded border px-2 py-1 text-left ${choice.reviewOnly
-              ? 'border-amber-700/60 text-amber-300' : 'border-sky-700/60 text-sky-300'}`}>
-            <span>{choice.providerTrip ? <>高德原报 {(choice.providerTrip.reportedDistanceM / 1000).toFixed(2)} km
-              <span className="block">{choice.providerTrip.connectedDistanceM == null ? '接驳后里程待核'
-                : '接驳后 ' + (choice.providerTrip.connectedDistanceM / 1000).toFixed(2) + ' km'}</span></>
-              : <>高德骑行 · {(choice.path.distanceM / 1000).toFixed(2)} km</>}</span>
-            <span>{choice.reviewOnly ? '待核 · 查看原因' : selected === choice.id ? '已选中' : '切换路线'}</span>
-          </button>
-          <CorridorChoice legId={legId} choice={choice} />
-        </div>)}
-        {selected && !review.alternatives?.some(a => a.id === selected && a.reconstructedFrom) &&
-          <button type="button" className="text-sky-300" onClick={() => select(legId)}>恢复原路线</button>}
-        <div className="flex items-center gap-3">
-          {link && <a href={link} target="_blank" rel="noopener noreferrer" title={trip ? '在高德打开本段起终点' : '在高德打开局部核查位置'} className="inline-flex items-center gap-1 text-sky-300">
-            高德自行车{trip ? ' · 整段' : ''} <ExternalLink className="h-3 w-3" aria-hidden="true" />
-          </a>}
-          <button type="button" data-testid="retry-amap-review" disabled={busy} aria-busy={busy}
-            onClick={() => void retry(legId)} className="text-sky-300 disabled:opacity-50">
-            {busy ? '核对中…' : '重新核对'}
-          </button>
-        </div>
-      </div>
-    </details>
+    <div data-testid={provider ? undefined : 'local-route-review'} className="space-y-1 text-xs leading-5 text-muted">
+      {choices.length > 0 && <div data-testid={alternatives.length ? 'amap-map-status' : undefined} className="space-y-1">
+        {!showAlternatives && <p>{alternatives.length ? '高德备选图层已隐藏' : '本地备选图层已隐藏'}</p>}
+        {choices.map(choice => {
+          if (choice.reconstructedFrom && alternatives.some(a => a.id === choice.reconstructedFrom && canReconstructCorridor(a))) return null
+          const amap = choice.source === 'amap'
+          const name = amap ? '高德骑行' : choice.roadRef || (choice.bypass ? '路网绕行' : '路网备选')
+          const trip = choice.providerTrip
+          const km = (distance: number) => (distance / 1000).toFixed(2) + ' km'
+          const distance = trip ? (trip.connectedDistanceM == null ? '原报 ' + km(trip.reportedDistanceM)
+            : '接驳后 ' + km(trip.connectedDistanceM)) : km(choice.path.distanceM)
+          const details = trip ? '高德原报 ' + km(trip.reportedDistanceM) + ' · ' +
+            (trip.connectedDistanceM == null ? '接驳后里程待核' : distance) : distance
+          const action = choice.reviewOnly ? '待核 · 查看原因' : selected === choice.id ? '已选中' : '切换路线'
+          return <div key={choice.id} className="py-0.5">
+            <button type="button" data-testid={amap ? 'sidebar-amap-choice' : 'sidebar-network-choice'}
+              data-review-only={choice.reviewOnly || undefined} aria-pressed={selected === choice.id}
+              title={[details, choice.reviewOnly && choice.path.warning, action].filter(Boolean).join(' · ')}
+              aria-label={name + ' · ' + details + ' · ' + action}
+              onClick={() => select(legId, choice.id)}
+              className="group/choice flex min-h-7 w-full items-center justify-between gap-1.5 text-left text-ink">
+              <span className="min-w-0 text-[11px] tabular-nums [overflow-wrap:anywhere]">{name} · {distance}</span>
+              <span className="ui-key inline-flex shrink-0 items-center gap-1.5 rounded-md bg-hover px-2 py-0.5 text-[11px] group-hover/choice:bg-white/10">
+                {choice.reviewOnly && <ReviewDot choice={choice} />}
+                {choice.reviewOnly ? '待核' : selected === choice.id ? '已选中' : '切换'}
+              </span>
+            </button>
+            {amap && <CorridorChoice legId={legId} choice={choice} />}
+          </div>
+        })}
+      </div>}
+      {checks.size > 0 && <div data-testid="amap-review-summary" className="flex flex-wrap gap-x-2.5 text-[11px]">
+        {[...checks].map(([status, details]) => {
+          const tooltipId = `amap-detail-${legId}-${status}`
+          return <span key={status} data-amap-status={status} tabIndex={details.size ? 0 : undefined}
+            aria-describedby={details.size ? tooltipId : undefined} className="group/check relative rounded focus-visible:outline">
+            {CHECK_LABELS[status]}
+            {details.size > 0 && <span id={tooltipId} role="tooltip"
+              className="pointer-events-none absolute bottom-full left-0 z-20 mb-1 hidden w-max max-w-44 whitespace-normal rounded-md border border-white/[0.07] bg-hover px-2 py-1 text-ink shadow-lg group-hover/check:block group-focus/check:block">
+              {[...details].join(' · ')}
+            </span>}
+          </span>
+        })}
+      </div>}
+      {review.providerWarning && <p><span aria-hidden="true" className="ui-dot is-warning mr-1.5" />{review.providerWarning}</p>}
+      {(provider || (selected && !restoreElsewhere)) && <div className="flex flex-wrap items-center gap-x-3 text-[11px]">
+        {selected && !restoreElsewhere &&
+          <button type="button" className="min-h-6 hover:text-ink" onClick={() => select(legId)}>恢复原路线</button>}
+        {provider && <button type="button" data-testid="retry-amap-review" disabled={busy} aria-busy={busy}
+          onClick={() => void retry(legId)} className="min-h-6 hover:text-ink disabled:opacity-50">
+          {busy ? '核对中…' : '重新核对'}
+        </button>}
+        {provider && link && <a href={link} target="_blank" rel="noopener noreferrer"
+          aria-label={trip ? '高德自行车 · 整段' : '高德自行车'} title={trip ? '在高德打开本段起终点' : '在高德打开局部核查位置'}
+          className="inline-flex min-h-6 items-center gap-1 hover:text-ink">
+          在高德打开 <ExternalLink className="h-3 w-3" aria-hidden="true" />
+        </a>}
+      </div>}
+    </div>
   )
 }

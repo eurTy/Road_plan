@@ -1017,6 +1017,8 @@ async function testFerryCrossing(app, win, { name, points, origin }) {
   }))
   save(name+'-ui-results.json',report)
   await overview()
+  const details = win.getByTestId('leg-routing-details-' + crossingIndex).locator('details')
+  if (await details.count() && !await details.evaluate((el) => el.open)) await details.locator('summary').click()
   if (offer.length && !status.length) await win.getByTestId(offerId).click()
   if (!await win.getByTestId(statusId).count()) throw Error(name+': no ferry/default alternative offered')
   const piers = win.getByTestId(statusId).getByRole('button')

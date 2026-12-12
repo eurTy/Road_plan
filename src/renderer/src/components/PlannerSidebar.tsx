@@ -6,7 +6,6 @@
  */
 import React, { useEffect, useState } from 'react'
 import {
-  AlertTriangle,
   ArrowUpRight,
   ArrowUpDown,
   Ban,
@@ -15,7 +14,7 @@ import {
   ChevronUp,
   Download,
   Edit3,
-  Flag,
+  FileClock,
   GitMerge,
   GripVertical,
   Milestone,
@@ -24,8 +23,6 @@ import {
   Plus,
   Redo2,
   RotateCcw,
-  Route,
-  Sparkles,
   Trash2,
   Undo2,
   X
@@ -34,9 +31,9 @@ import { wgs84ToGcj02Coord } from '@shared/coords'
 import { crossingRequiresExportReview, navigationExportIssue, navigationExportReviewCrossings, resolveRiskDistanceSpan, routeAccessHold, ROUTE_LEG_LIMIT_M, ROUTE_LEG_LIMIT_MESSAGE } from '@shared/geo'
 import { footprintDraftRuns, measureCompletedRoutes, measuredRiskSpan } from '@shared/route-measurements'
 import { ferryStatus } from '@shared/route-ferry'
-import { AMAP_BICYCLING_PROFILE, canPrepareRoutingCoverage, isCyclingMode, lacksRoutingCoverage } from '@shared/route-choices'
+import { canPrepareRoutingCoverage, isCyclingMode, lacksRoutingCoverage } from '@shared/route-choices'
 import { LegFerry } from './LegFerry'
-import { CUE_TYPE_META, CYCLING_ROUTE_PALETTE, inferCueTypeFromText } from '@shared/opacity'
+import { CUE_TYPE_META, inferCueTypeFromText } from '@shared/opacity'
 import type { CuePoint, CyclingMode, RouteLeg, RouteRiskSegment, RoutingIssue, RoutingMode } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
 import { LegRouteSource } from './RoutingDetails'
@@ -98,34 +95,25 @@ function LegStrategy({ leg, index }: { leg: RouteLeg; index: number }) {
   const changeMode = useAppStore((s) => s.setLegMode)
   const busy = useAppStore((s) => s.isLegRouting(leg.id))
   if (!isCyclingMode(leg.mode)) {
-    return <span data-leg-mode={leg.mode} className="truncate text-[11px] text-neutral-300">{LEG_LABELS[leg.mode]}</span>
+    return <span data-leg-mode={leg.mode} className="truncate text-[11px] text-ink">{LEG_LABELS[leg.mode]}</span>
   }
   const intended = leg.requestedMode ?? leg.mode
   const awaiting = leg.requestedMode !== undefined && leg.requestedMode !== leg.mode
-  const color = CYCLING_ROUTE_PALETTE[intended]
   const changeStatus = (awaiting || leg.strategyIssue) ? [LEG_LABELS[leg.mode], leg.strategyIssue].filter(Boolean).join('。') : undefined
-  const amapFallback = leg.parts?.some((part) => part.source === 'amap-cycling' && part.profile === AMAP_BICYCLING_PROFILE)
   return <>
-    <div className="relative min-w-0">
+    <div className="relative -ml-1 w-[116px] shrink-0">
       <select aria-label={`第 ${index + 1} 段骑行策略`} data-leg-mode={leg.mode} value={intended}
         title={changeStatus} aria-description={changeStatus}
         onChange={(event) => void changeMode(index, event.target.value as CyclingMode)}
-        style={{ color: color.pale, borderColor: color.outline + '80' }}
-        className="max-w-full appearance-none cursor-pointer rounded border bg-neutral-900 py-0.5 pl-1.5 pr-5 text-[11px] focus-visible:outline">
+        className="h-6 w-full cursor-pointer appearance-none rounded bg-transparent pl-1 pr-4 text-xs font-medium text-ink hover:bg-hover focus-visible:bg-hover [&>option]:bg-panel">
         <option value="cycle-frontage">{LEG_LABELS['cycle-frontage']}</option>
         {STRATEGIES.map(({ mode }) => <option key={mode} value={mode}>{LEG_LABELS[mode]}</option>)}
       </select>
-      <ChevronDown aria-hidden="true" style={{ color: color.pale }} className="pointer-events-none absolute right-1 top-1/2 h-3 w-3 -translate-y-1/2" />
+      <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-0 text-muted top-1/2 h-3 w-3 -translate-y-1/2" />
     </div>
     {!exceedsSegmentLimit(leg) && !busy && changeStatus && <span
       data-testid={`leg-strategy-status-${index}`} title={changeStatus}
-      className="shrink-0 text-[10px] text-amber-300">待重算</span>}
-    {!leg.isDirectFallback && leg.parts?.some((part) => part.source === 'amap-cycling') &&
-      <span className="shrink-0 text-[10px] text-neutral-400"
-        data-testid={amapFallback ? `leg-amap-fallback-${index}` : undefined}
-        title={amapFallback ? '高德普通自行车算路，采用高德的骑行策略' : undefined}>{amapFallback ? '高德兜底' : '高德'}</span>}
-    {!leg.isDirectFallback && leg.parts?.some((part) => part.source === 'local-go') &&
-      <span className="shrink-0 text-[10px] text-neutral-400" data-testid={`leg-local-go-${index}`}>本地 Go</span>}
+      className="inline-flex shrink-0 items-center gap-1 text-[10px] text-muted"><span aria-hidden="true" className="ui-dot is-warning" />待重算</span>}
   </>
 }
 
@@ -145,15 +133,15 @@ function LegRetry({ legId, index }: { legId: string; index: number }) {
   const downloading = busy && stage === 'preparing-coverage'
   const text = downloading ? '下载路网' : stage === 'routing-online' ? '在线 BRouter 算路' : stage === 'routing' ? '本地 BRouter 算路' : '算路中'
   return <>{busy && <span role="status" data-testid={`leg-progress-${index}`}
-    data-stage={stage} className="text-[11px] text-emerald-400 tabular-nums">
+    data-stage={stage} className="text-[11px] text-muted tabular-nums">
     {text}{seconds >= 3 ? <span aria-hidden="true"> {seconds} 秒</span> : '…'}
   </span>}{downloading ? <button type="button" data-testid={`cancel-leg-download-${index}`} title="取消瓦片下载"
     aria-label={`取消第 ${index + 1} 段瓦片下载`} onClick={() => cancel(legId)}
-    className="grid h-6 w-6 shrink-0 place-items-center rounded text-neutral-400 hover:bg-neutral-700 hover:text-white focus-visible:outline">
+    className="ui-icon-btn size-6 shrink-0">
     <X aria-hidden="true" className="h-3.5 w-3.5" />
   </button> : <button type="button" data-testid={`retry-leg-${index}`} title="重算本段"
     aria-label={`重算第 ${index + 1} 段`} aria-busy={busy} disabled={busy} onClick={() => void retry(legId)}
-    className="grid h-6 w-6 shrink-0 place-items-center rounded text-neutral-400 hover:bg-neutral-700 hover:text-white focus-visible:outline disabled:opacity-50">
+    className="ui-icon-btn size-6 shrink-0">
     <RotateCcw aria-hidden="true" className={'h-3.5 w-3.5' + (busy ? ' motion-safe:animate-spin' : '')} />
   </button>}</>
 }
@@ -164,7 +152,7 @@ function LegTileProgress({ legId, index }: { legId: string; index: number }) {
   const downloaded = (progress.downloadedBytes / (1024 * 1024)).toFixed(1)
   const total = progress.totalBytes === undefined ? null : (progress.totalBytes / (1024 * 1024)).toFixed(1)
   return <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
-    <span data-testid={`leg-tile-progress-${index}`} className="tabular-nums text-neutral-300">
+    <span data-testid={`leg-tile-progress-${index}`} className="tabular-nums text-muted">
       {progress.tile} · {total === null ? downloaded : `${downloaded} / ${total}`} MiB
     </span>
   </div>
@@ -176,13 +164,76 @@ export function LegNavigationHold({ leg, index }: { leg: RouteLeg; index: number
   const hold = routeAccessHold(leg)
   if (!hold && !leg.risks?.some(crossingRequiresExportReview)) return null
   return <p data-testid={`leg-bridge-tunnel-hold-${index}`} role="status"
-    className="flex items-start gap-1 rounded border border-orange-600/60 bg-orange-950/55 px-1.5 py-1 text-[11px] text-orange-200">
-    <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
-    {hold === 'prohibited' ? '桥隧禁骑，请绕行。当前路径仅可保存草稿。' : hold === 'unverified'
-      ? '桥隧骑行通行待核实，当前路径仅可保存草稿。'
-      : '桥隧缺少骑行通行标签，导出导航时需逐项核验。'}
+    className="flex items-start gap-1.5 py-1 text-[11px] leading-relaxed text-muted">
+    <span aria-hidden="true" className={'ui-dot mt-1.5 ' + (hold === 'prohibited' ? 'is-danger' : 'is-warning')} />
+    {hold === 'prohibited' ? '桥隧禁骑，请绕行。仅可保存草稿。' : hold === 'unverified'
+      ? '桥隧通行待核实，仅可保存草稿。'
+      : '导出导航时需逐项核验桥隧。'}
   </p>
 }
+
+const RISK_LABELS = { contraflow: '逆行', tunnel: '隧道', bridge: '桥梁', steep: '陡坡' } as const
+type SidebarRisk = keyof typeof RISK_LABELS
+
+function RiskRows({ risks, index, showLeg }: { risks: RouteRiskSegment[]; index: number; showLeg?: boolean }) {
+  const focusedRisk = useAppStore((s) => s.focusedRisk)
+  const focusRiskSegment = useAppStore((s) => s.focusRiskSegment)
+  const dismissLegRisk = useAppStore((s) => s.dismissLegRisk)
+  const addNogoPoint = useAppStore((s) => s.addNogoPoint)
+
+  const avoidRiskSegment = (e: React.MouseEvent, risk: RouteRiskSegment) => {
+    e.stopPropagation()
+    const coords = risk.coordinates
+    const mid = coords[Math.floor(coords.length / 2)]
+    if (!mid) return
+    const shortLabel = risk.label.replace(/\s*\(.*$/, '').slice(0, 14) || '绕开风险段'
+    void addNogoPoint(mid[0], mid[1], `绕开·${shortLabel}`, 150)
+  }
+
+  return risks.map((risk, i) => {
+    const { kind, label } = risk
+    if (kind === 'road-access') return null
+    const crossing = kind === 'bridge' || kind === 'tunnel'
+    const focused = focusedRisk?.legIndex === index && focusedRisk.kind === kind && focusedRisk.label === label
+    return <div key={i} className={'flex items-center gap-0.5 rounded text-[11px] hover:bg-hover ' + (focused ? 'bg-hover text-ink' : 'text-muted')}>
+      <button type="button" data-sidebar-risk={kind}
+        title="点击跳转到地图位置并在海拔剖面图上标记"
+        onClick={() => focusRiskSegment(index, risk)}
+        className="flex min-w-0 flex-1 items-center gap-1.5 px-1 py-1.5 text-left hover:text-ink">
+        <span aria-hidden="true" className={'ui-dot ' + (risk.access === 'prohibited' || kind === 'contraflow' ? 'is-danger' : 'is-warning')} />
+        {showLeg && <span className="shrink-0 tabular-nums">第 {index + 1} 段</span>}
+        <span className="min-w-0 text-ink [overflow-wrap:anywhere]" title={label}>{label}</span>
+      </button>
+      {kind !== 'steep' && <button type="button" data-avoid-risk={kind}
+        onClick={(e) => avoidRiskSegment(e, risk)}
+        title={`一键在该${crossing ? RISK_LABELS[kind] : '路段'}设避让点并自动绕行`}
+        className="shrink-0 px-1.5 py-1 hover:text-ink">绕开</button>}
+      {(!crossing || !risk.access) && <button type="button" data-dismiss-risk={kind}
+        onClick={(e) => { e.stopPropagation(); dismissLegRisk(index, risk) }}
+        title={kind === 'contraflow' ? '核实已知悉，打勾消除此警示' : '确认已知悉，打勾消除此警示'}
+        aria-label={`消除此${RISK_LABELS[kind]}警示`} className="ui-icon-btn size-6 shrink-0">
+        <Check aria-hidden="true" className="size-3.5" />
+      </button>}
+      {crossing && risk.sourceUrl && <a href={risk.sourceUrl} target="_blank" rel="noreferrer"
+        className="shrink-0 px-1.5 py-1 underline underline-offset-2 hover:text-ink">通告</a>}
+    </div>
+  })
+}
+
+function LegRisks({ risks, index }: { risks: RouteRiskSegment[]; index: number }) {
+  const [open, setOpen] = useState(false)
+  if (!risks.some((r) => r.kind !== 'road-access')) return null
+  const maxSteepPct = risks.reduce((max, r) => r.kind === 'steep' ? Math.max(max, r.maxGradePct ?? 0) : max, 0)
+  return <div>
+    <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
+      className="flex w-full items-center gap-1 py-1 text-[11px] text-muted hover:text-ink">
+      风险明细{maxSteepPct > 0 && ` · 最大坡度 ${maxSteepPct.toFixed(1)}%`}
+      <ChevronDown aria-hidden="true" className={'size-3 ' + (open ? 'rotate-180' : '')} />
+    </button>
+    {open && <div className="max-h-40 overflow-y-auto"><RiskRows risks={risks} index={index} /></div>}
+  </div>
+}
+
 
 export const PlannerSidebar: React.FC = () => {
   const routeName = useAppStore((s) => s.routeName)
@@ -192,7 +243,6 @@ export const PlannerSidebar: React.FC = () => {
   const setCyclingStrategy = useAppStore((s) => s.setCyclingStrategy)
   const [strategyScope, setStrategyScope] = useState<'all' | 'next'>('all')
   const nogoPoints = useAppStore((s) => s.nogoPoints)
-  const addNogoPoint = useAppStore((s) => s.addNogoPoint)
   const removeNogoPoint = useAppStore((s) => s.removeNogoPoint)
   const clearNogoPoints = useAppStore((s) => s.clearNogoPoints)
   const dismissedRiskKeys = useAppStore((s) => s.dismissedRiskKeys)
@@ -237,9 +287,6 @@ export const PlannerSidebar: React.FC = () => {
   const setProject = useAppStore((s) => s.setProject)
   const setActiveModal = useAppStore((s) => s.setActiveModal)
   const pushToast = useAppStore((s) => s.pushToast)
-  const focusRiskSegment = useAppStore((s) => s.focusRiskSegment)
-  const focusedRisk = useAppStore((s) => s.focusedRisk)
-  const dismissLegRisk = useAppStore((s) => s.dismissLegRisk)
 
   const [cueName, setCueName] = useState('')
   const [cueType, setCueType] = useState<CuePoint['type']>('water')
@@ -252,10 +299,8 @@ export const PlannerSidebar: React.FC = () => {
   const [insertModeOpen, setInsertModeOpen] = useState(false)
   const [mergeModeOpen, setMergeModeOpen] = useState(false)
   const [selectedLegIndices, setSelectedLegIndices] = useState<number[]>([])
-  const [expandedSteepLegs, setExpandedSteepLegs] = useState<Record<string, boolean>>({})
-  const [expandedBridgeLegs, setExpandedBridgeLegs] = useState<Record<string, boolean>>({})
-  const [expandedTunnelLegs, setExpandedTunnelLegs] = useState<Record<string, boolean>>({})
-  const [expandedContraflowLegs, setExpandedContraflowLegs] = useState<Record<string, boolean>>({})
+  const [addingCue, setAddingCue] = useState(false)
+  const [expandedRisk, setExpandedRisk] = useState<SidebarRisk | null>(null)
 
   const measurements = measureCompletedRoutes(legs)
   const hasCompleted = measurements.legs.some((l) => l.hasPath)
@@ -364,26 +409,12 @@ export const PlannerSidebar: React.FC = () => {
     map.flyTo({ center: [disp[0], disp[1]], zoom: Math.max(13, map.getZoom()), duration: 450 })
   }
 
-  const flyToRiskSegment = (legIndex: number, risk: RouteRiskSegment) => {
-    focusRiskSegment(legIndex, risk)
-  }
-
-  const avoidRiskSegment = (e: React.MouseEvent, risk: RouteRiskSegment) => {
-    e.stopPropagation()
-    const coords = risk.coordinates
-    const mid = coords[Math.floor(coords.length / 2)]
-    if (!mid) return
-    const shortLabel = risk.label.replace(/\s*\(.*$/, '').slice(0, 14) || '绕开风险段'
-    void addNogoPoint(mid[0], mid[1], `绕开·${shortLabel}`, 150)
-  }
-
   const qualitySummary = React.useMemo(() => {
     let missingCoverageCount = 0
     let unconnectedCount = 0
     let directFallbackCount = 0
     let pendingCount = 0
     let incompleteAuditCount = 0
-    let routingWarningCount = 0
     let contraflowCount = 0
     let tunnelCount = 0
     let bridgeCount = 0
@@ -396,7 +427,6 @@ export const PlannerSidebar: React.FC = () => {
       }
       if (l.isPending) pendingCount++
       if (l.auditIncomplete && !l.isDirectFallback) incompleteAuditCount++
-      if (l.warning && !l.isDirectFallback && !l.isPending) routingWarningCount++
       for (const r of displayedRisks[i]) {
         if (r.kind === 'contraflow') contraflowCount++
         else if (r.kind === 'tunnel') tunnelCount++
@@ -405,7 +435,7 @@ export const PlannerSidebar: React.FC = () => {
       }
     }
     return { missingCoverageCount, unconnectedCount, directFallbackCount, pendingCount, incompleteAuditCount,
-      routingWarningCount, contraflowCount, tunnelCount, bridgeCount, steepCount }
+      contraflowCount, tunnelCount, bridgeCount, steepCount }
   }, [legs, displayedRisks])
 
   const toggleLegForMerge = (idx: number) => {
@@ -431,192 +461,137 @@ export const PlannerSidebar: React.FC = () => {
     pushToast(`已将第 ${min + 1}~${max + 1} 段合并为 1 段`, 'success')
   }
 
+  const notices = [
+    { count: qualitySummary.pendingCount, label: '待算' },
+    { count: qualitySummary.unconnectedCount, label: '未接通', danger: true },
+    { count: qualitySummary.directFallbackCount, label: '直连', danger: true },
+    { count: qualitySummary.missingCoverageCount, label: '缺少路网' },
+    { count: qualitySummary.incompleteAuditCount, label: '资料不全', title: '道路标签或高程资料不全' }
+  ].filter((item) => item.count > 0)
+  const riskKinds = (Object.keys(RISK_LABELS) as SidebarRisk[]).filter((kind) => qualitySummary[`${kind}Count`] > 0)
+  const freehandLabel = isDrawingFreehand ? '正在手绘折线（双击结束）' : '地图手绘无路网折线 (Survey)'
+  const exportHint = hasAccessHold ? '桥隧通行受限，请先处理或导出 GeoJSON 草稿。' : '导出时需核验待确认的桥隧。'
+
   return (
-    <div className="flex flex-col h-full text-xs">
-      {/* Route Name & Summary */}
-      <div className="p-3 border-b border-neutral-700/80 space-y-2.5">
+    <div className="flex h-full min-h-0 flex-col bg-workspace text-xs text-ink">
+      {/* Route name and measured totals */}
+      <div className="shrink-0 space-y-2 border-b border-white/[0.07] px-3.5 pb-2 pt-3">
         <div className="flex items-center gap-2">
-          <Route className="w-4 h-4 text-emerald-400 shrink-0" />
           <input
             value={routeName}
             onChange={(e) => setRouteName(e.target.value)}
-            className="w-full bg-neutral-900/80 border border-neutral-700 rounded px-2 py-1 text-xs font-medium focus:outline-none focus:border-emerald-500"
+            aria-label="路书名称"
+            className="-ml-1 min-w-0 flex-1 rounded bg-transparent px-1 py-1 text-[15px] font-semibold tracking-tight placeholder:text-muted hover:bg-panel focus:bg-panel"
             placeholder="输入路书名称..."
           />
+          <button type="button" onClick={() => void handleConvertToFootprintDraft()} disabled={!hasCompleted}
+            aria-label="转为历史足迹“待核草线”" title="转为历史足迹“待核草线”" className="ui-icon-btn size-7">
+            <FileClock aria-hidden="true" className="size-4" />
+          </button>
         </div>
-
-        <div className="grid grid-cols-3 gap-1.5 bg-neutral-900/65 rounded-lg p-2 border border-neutral-700/80">
+        <div className="grid grid-cols-[repeat(3,minmax(max-content,1fr))] gap-1 text-[11px] text-muted">
           <div>
-            <div className="text-[10px] text-neutral-400">{incomplete ? '已算里程' : hasUnverifiedWater ? '草案里程' : '总里程'}</div>
-            <div data-testid="plan-distance" className="text-sm font-semibold tabular-nums text-emerald-400">
-              {hasCompleted ? `${(measurements.distanceM / 1000).toFixed(2)} km` : qualitySummary.pendingCount && isRouting ? '算路中…' : '—'}
+            <div>{incomplete ? '已算里程' : hasUnverifiedWater ? '草案里程' : '总里程'}</div>
+            <div data-testid="plan-distance" className="mt-0.5 whitespace-nowrap text-[17px] font-semibold tabular-nums tracking-tight text-ink">
+              {hasCompleted ? <>{(measurements.distanceM / 1000).toFixed(2)} <span className="text-[11px] font-normal text-muted">km</span></>
+                : qualitySummary.pendingCount && isRouting ? <span className="text-xs">算路中…</span> : '—'}
             </div>
           </div>
           <div>
-            <div className="text-[10px] text-neutral-400">{partialElevation ? '已知爬升' : '累计爬升'}</div>
-            <div data-testid="plan-ascent" className="text-sm font-semibold tabular-nums text-amber-400">
-              {measurements.profiles.length ? '+' + measurements.ascentM + ' m' : '—'}
+            <div>{partialElevation ? '已知爬升' : '累计爬升'}</div>
+            <div data-testid="plan-ascent" className="mt-0.5 whitespace-nowrap text-[17px] font-semibold tabular-nums tracking-tight text-ink">
+              {measurements.profiles.length ? <>+{measurements.ascentM} <span className="text-[11px] font-normal text-muted">m</span></> : '—'}
             </div>
           </div>
           <div>
-            <div className="text-[10px] text-neutral-400">{partialElevation ? '已知下降' : '累计下降'}</div>
-            <div data-testid="plan-descent" className="text-sm font-semibold tabular-nums text-sky-400">
-              {measurements.profiles.length ? '−' + measurements.descentM + ' m' : '—'}
+            <div>{partialElevation ? '已知下降' : '累计下降'}</div>
+            <div data-testid="plan-descent" className="mt-0.5 whitespace-nowrap text-[17px] font-semibold tabular-nums tracking-tight text-ink">
+              {measurements.profiles.length ? <>−{measurements.descentM} <span className="text-[11px] font-normal text-muted">m</span></> : '—'}
             </div>
           </div>
         </div>
-
-        {(Object.values(qualitySummary).some((count) => count > 0) || dismissedRiskKeys.length > 0) && (
-          <div
-            data-testid="route-quality-bar"
-            className="flex flex-wrap items-center gap-1 px-2 py-1.5 rounded-lg bg-neutral-900/60 border border-neutral-700/75 text-[10px]"
-          >
-            {qualitySummary.pendingCount > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-sky-950/70 border border-sky-500/50 text-sky-300">
-                待算 {qualitySummary.pendingCount} 段
-              </span>
-            )}
-            {qualitySummary.incompleteAuditCount > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-500/50 text-amber-300">
-                审计资料不全 {qualitySummary.incompleteAuditCount} 段
-              </span>
-            )}
-            {qualitySummary.routingWarningCount > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-500/50 text-amber-300">
-                算路提示 {qualitySummary.routingWarningCount} 段
-              </span>
-            )}
-            {qualitySummary.missingCoverageCount > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-500/50 text-amber-300">
-                缺少路网 {qualitySummary.missingCoverageCount} 段
-              </span>
-            )}
-            {qualitySummary.unconnectedCount > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-rose-950/80 border border-rose-500/60 text-rose-300">
-                未接通 {qualitySummary.unconnectedCount} 段
-              </span>
-            )}
-            {qualitySummary.directFallbackCount > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-rose-950/80 border border-rose-500/60 text-rose-300 font-medium">
-                直连 {qualitySummary.directFallbackCount} 段
-              </span>
-            )}
-            {qualitySummary.contraflowCount > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-rose-950/70 border border-rose-500/50 text-rose-300">
-                逆行 {qualitySummary.contraflowCount}
-              </span>
-            )}
-            {qualitySummary.tunnelCount > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-500/50 text-amber-300">
-                隧道 {qualitySummary.tunnelCount}
-              </span>
-            )}
-            {qualitySummary.bridgeCount > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-500/50 text-amber-300">
-                桥梁 {qualitySummary.bridgeCount}
-              </span>
-            )}
-            {qualitySummary.steepCount > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-fuchsia-950/70 border border-fuchsia-500/50 text-fuchsia-300">
-                陡坡 {qualitySummary.steepCount}
-              </span>
-            )}
-            {dismissedRiskKeys.length > 0 && (
-              <button
-                type="button"
-                data-testid="restore-dismissed-risks-btn"
-                onClick={() => void restoreDismissedRisks()}
-                title="清除已消除记忆并恢复全部路段风险提示"
-                className="ml-auto px-1.5 py-0.5 rounded bg-neutral-700/80 hover:bg-neutral-600 text-neutral-200 transition"
-              >
-                恢复已消除 ({dismissedRiskKeys.length})
-              </button>
+        {(notices.length > 0 || riskKinds.length > 0 || dismissedRiskKeys.length > 0) && (
+          <div data-testid="route-quality-bar" className="space-y-1 text-[11px] tabular-nums text-muted">
+            <div className="flex flex-wrap items-center gap-1 whitespace-nowrap">
+              {riskKinds.map((kind) => {
+                const open = expandedRisk === kind
+                const danger = kind === 'contraflow' || displayedRisks.some((items) => items.some((r) => r.kind === kind && r.access === 'prohibited'))
+                return <button key={kind} type="button" data-testid={`sidebar-${kind}-toggle`} aria-expanded={open}
+                  title={`点击展开/收起全程${RISK_LABELS[kind]}明细`}
+                  onClick={() => setExpandedRisk(open ? null : kind)}
+                  className="inline-flex h-6 items-center gap-1 rounded-full bg-panel px-1.5 hover:bg-hover hover:text-ink aria-expanded:bg-hover aria-expanded:text-ink">
+                  <span aria-hidden="true" className={'ui-dot ' + (danger ? 'is-danger' : 'is-warning')} />
+                  {RISK_LABELS[kind]} {qualitySummary[`${kind}Count`]}
+                </button>
+              })}
+              {notices.map(({ label, count, danger, title }) => (
+                <span key={label} title={title} className="inline-flex h-6 items-center gap-1 rounded-full bg-panel px-1.5">
+                  <span aria-hidden="true" className={'ui-dot ' + (danger ? 'is-danger' : label === '待算' ? '' : 'is-warning')} />
+                  {label} {count} 段
+                </span>
+              ))}
+              {dismissedRiskKeys.length > 0 && (
+                <button type="button" data-testid="restore-dismissed-risks-btn"
+                  onClick={() => void restoreDismissedRisks()} title="清除已消除记忆并恢复全部路段风险提示"
+                  className="ml-auto h-6 shrink-0 rounded px-1.5 hover:bg-hover hover:text-ink">
+                  恢复已消除 ({dismissedRiskKeys.length})
+                </button>
+              )}
+            </div>
+            {expandedRisk && riskKinds.includes(expandedRisk) && (
+              <div className="max-h-[min(8rem,16vh)] overflow-y-auto rounded-lg bg-panel px-1.5 py-0.5">
+                {displayedRisks.map((items, index) => {
+                  const risks = items.filter((risk) => risk.kind === expandedRisk)
+                  return risks.length ? <RiskRows key={legs[index].id} risks={risks} index={index} showLeg /> : null
+                })}
+              </div>
             )}
           </div>
         )}
 
         <div className="space-y-1">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] text-neutral-300">{strategyScope === 'all' && intendedModes.size > 1 ? '骑行策略 · 分段设置' : '骑行策略'}</span>
-            <div role="group" aria-label="策略应用范围" className="inline-flex rounded border border-neutral-700/80 bg-neutral-900 p-0.5">
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="text-muted">{strategyScope === 'all' && intendedModes.size > 1 ? '骑行策略 · 分段设置' : '骑行策略'}</span>
+            <div role="group" aria-label="策略应用范围" className="flex items-center gap-1">
               {(['all', 'next'] as const).map((scope) => <button type="button" key={scope} data-strategy-scope={scope}
                 aria-pressed={strategyScope === scope} onClick={() => setStrategyScope(scope)}
-                className={'rounded px-2 py-0.5 text-[10px] font-medium focus-visible:outline ' +
-                  (strategyScope === scope ? 'bg-neutral-600 text-white' : 'text-neutral-400 hover:text-white')}>
+                className="rounded px-1 py-1 text-muted hover:text-ink aria-pressed:font-medium aria-pressed:text-ink">
                 {scope === 'all' ? '全程' : '下一段'}
               </button>)}
             </div>
           </div>
-          <div role="group" aria-label="骑行路线策略" className="grid grid-cols-3 gap-1">
-            {STRATEGIES.map(({ mode, label, icon: Icon }) => {
-              const { active, outline, ink, pale } = CYCLING_ROUTE_PALETTE[mode]
-              const selected = selectedStrategy === mode
-              return <button type="button" key={mode} data-cycling-strategy={mode} aria-pressed={selected}
+          <div role="group" aria-label="骑行路线策略" className="ui-segmented">
+            {STRATEGIES.map(({ mode, label, icon: Icon }) => (
+              <button type="button" key={mode} data-cycling-strategy={mode} aria-pressed={selectedStrategy === mode}
                 disabled={allManual} title={allManual ? '当前路书没有可切换的骑行分段' : undefined}
                 onClick={() => strategyScope === 'all' ? void setCyclingStrategy(mode) : setDefaultRoutingMode(mode)}
-                style={{ color: selected ? ink : pale, borderColor: selected ? active : outline + '70', backgroundColor: selected ? pale : undefined }}
-                className="flex min-h-7 items-center justify-center gap-1 rounded border bg-neutral-900 text-xs font-semibold hover:brightness-110 focus-visible:outline disabled:opacity-45">
-                <Icon aria-hidden="true" className="h-3.5 w-3.5" />{label}
+                className="h-7 flex-1 px-1 disabled:opacity-45">
+                <Icon aria-hidden="true" className="size-3.5" />{label}
               </button>
-            })}
+            ))}
           </div>
         </div>
-
-        <div className="flex items-center gap-1.5">
-          <button
-            onClick={undoPlanner}
-            disabled={undoStack.length === 0}
-            title="撤销 (Ctrl+Z)"
-            className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 disabled:opacity-40"
-          >
-            <Undo2 className="w-3.5 h-3.5" /> 撤销
-          </button>
-          <button
-            onClick={redoPlanner}
-            disabled={redoStack.length === 0}
-            title="重做 (Ctrl+Y)"
-            className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 disabled:opacity-40"
-          >
-            <Redo2 className="w-3.5 h-3.5" /> 重做
-          </button>
-          <button
-            onClick={() => void reverseRoute()}
-            disabled={waypoints.length < 2}
-            title="反转起终点"
-            className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 disabled:opacity-40"
-          >
-            <ArrowUpDown className="w-3.5 h-3.5" /> 返程
-          </button>
-          <button
-            onClick={clearRoute}
-            disabled={waypoints.length === 0}
-            title="清空路线"
-            className="p-1.5 rounded bg-neutral-700/80 hover:bg-rose-900/60 text-rose-400 disabled:opacity-40"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-          </button>
+        <div role="group" aria-label="路线编辑" className="ui-edit-tools grid grid-cols-5 gap-1.5">
+          <button type="button" onClick={undoPlanner} disabled={!undoStack.length}
+            title="撤销 (Ctrl+Z)" aria-label="撤销"><Undo2 className="size-4" /></button>
+          <button type="button" onClick={redoPlanner} disabled={!redoStack.length}
+            title="重做 (Ctrl+Y)" aria-label="重做"><Redo2 className="size-4" /></button>
+          <button type="button" onClick={() => void reverseRoute()} disabled={waypoints.length < 2}
+            title="反转起终点" aria-label="返程"><ArrowUpDown className="size-4" /></button>
+          <button type="button" onClick={clearRoute} disabled={!waypoints.length}
+            title="清空路线" aria-label="清空路线"><Trash2 aria-hidden="true" className="size-4" /></button>
+          <button type="button" onClick={() => setDrawingFreehand(!isDrawingFreehand)}
+            title={freehandLabel} aria-label={freehandLabel} aria-pressed={isDrawingFreehand}><Pencil className="size-4" /></button>
         </div>
-
-        <button
-          onClick={() => setDrawingFreehand(!isDrawingFreehand)}
-          className={`w-full flex items-center justify-center gap-1.5 py-1.5 rounded font-medium border transition ${
-            isDrawingFreehand
-              ? 'bg-pink-600/20 border-pink-500 text-pink-300'
-              : 'bg-neutral-700/70 border-neutral-600 hover:bg-neutral-600/80 text-neutral-100'
-          }`}
-        >
-          <Pencil className="w-3.5 h-3.5" />
-          {isDrawingFreehand ? '正在手绘折线（双击结束）' : '地图手绘无路网折线 (Survey)'}
-        </button>
       </div>
 
       {/* Waypoints & Legs */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-3">
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3.5 py-3">
         <div>
-          <div className="flex items-center justify-between gap-1 mb-1.5">
-            <span className="font-semibold text-neutral-300">途经点 ({waypoints.length})</span>
-            <div className="flex items-center gap-1">
-              {isRouting && <span className="text-[11px] text-emerald-400 animate-pulse mr-1">算路中...</span>}
+          <div className="mb-1.5 flex min-h-6 items-center justify-between gap-1">
+            <span className="shrink-0 font-medium text-ink">途经点 ({waypoints.length})</span>
+            <div className="flex items-center gap-1 text-[11px] text-muted">
+              {isRouting && <span className="motion-safe:animate-pulse">算路中...</span>}
               {waypoints.length >= 2 && (
                 <button
                   onClick={() => {
@@ -626,13 +601,10 @@ export const PlannerSidebar: React.FC = () => {
                     if (next) setMergeModeOpen(false)
                   }}
                   title="唤醒/隐藏分段插入途经点按钮"
-                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium flex items-center gap-0.5 transition ${
-                    insertModeOpen || pendingInsertLegIndex !== null
-                      ? 'bg-sky-600 text-white'
-                      : 'bg-neutral-800 hover:bg-neutral-700 text-neutral-300'
-                  }`}
+                  aria-pressed={insertModeOpen || pendingInsertLegIndex !== null}
+                  className="flex h-6 items-center gap-0.5 rounded px-1 hover:bg-hover hover:text-ink aria-pressed:bg-hover aria-pressed:text-ink"
                 >
-                  <Plus className="w-2.5 h-2.5" /> 插入途经点
+                  <Plus className="size-3" /> 插入途经点
                 </button>
               )}
               {legs.length >= 2 && (
@@ -647,26 +619,23 @@ export const PlannerSidebar: React.FC = () => {
                     }
                   }}
                   title="合并两段及以上连续路线"
-                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium flex items-center gap-0.5 transition ${
-                    mergeModeOpen
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-neutral-800 hover:bg-neutral-700 text-neutral-300'
-                  }`}
+                  aria-pressed={mergeModeOpen}
+                  className="flex h-6 items-center gap-0.5 rounded px-1 hover:bg-hover hover:text-ink aria-pressed:bg-hover aria-pressed:text-ink"
                 >
-                  <GitMerge className="w-2.5 h-2.5" /> 合并分段
+                  <GitMerge className="size-3" /> 合并分段
                 </button>
               )}
             </div>
           </div>
 
           {mergeModeOpen && legs.length >= 2 && (
-            <div className="mb-2 p-2 rounded-lg bg-emerald-950/60 border border-emerald-600/60 text-[11px] text-emerald-200 space-y-1.5">
+            <div className="mb-2 space-y-1.5 rounded-lg bg-panel p-2 text-[11px] text-muted">
               <div>选择至少两个相邻路段</div>
               <div className="flex items-center gap-1.5">
                 <button
                   onClick={handleMergeSelected}
                   disabled={selectedLegIndices.length < 2}
-                  className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium disabled:opacity-40"
+                  className="rounded bg-hover px-2 py-1 font-medium text-ink hover:bg-white/10 disabled:opacity-40"
                 >
                   合并所选 ({selectedLegIndices.length})
                 </button>
@@ -677,7 +646,7 @@ export const PlannerSidebar: React.FC = () => {
                     setMergeModeOpen(false)
                     pushToast(`已将全部 ${legs.length} 段合并为 1 段`, 'success')
                   }}
-                  className="px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-emerald-300 font-medium"
+                  className="rounded px-2 py-1 hover:bg-hover hover:text-ink"
                 >
                   全部合并 ({legs.length}→1)
                 </button>
@@ -686,7 +655,7 @@ export const PlannerSidebar: React.FC = () => {
                     setMergeModeOpen(false)
                     setSelectedLegIndices([])
                   }}
-                  className="px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300 ml-auto"
+                  className="rounded ml-auto px-2 py-1 hover:bg-hover hover:text-ink"
                 >
                   取消
                 </button>
@@ -695,7 +664,7 @@ export const PlannerSidebar: React.FC = () => {
           )}
 
           {pendingInsertLegIndex !== null && (
-            <div className="mb-2 p-2 rounded-lg bg-sky-950/70 border border-sky-500/70 text-[11px] text-sky-200 space-y-1.5">
+            <div className="mb-2 space-y-1.5 rounded-lg bg-panel p-2 text-[11px] text-muted">
               <div>
                 在地图选点，插入第 <span className="font-bold text-white">{pendingInsertLegIndex + 1}</span> 段
               </div>
@@ -713,13 +682,13 @@ export const PlannerSidebar: React.FC = () => {
                     }
                     setInsertModeOpen(false)
                   }}
-                  className="px-2 py-0.5 rounded bg-sky-600 hover:bg-sky-500 text-white font-medium"
+                  className="rounded bg-hover px-2 py-1 font-medium text-ink hover:bg-white/10 disabled:opacity-40"
                 >
                   中点插入
                 </button>
                 <button
                   onClick={() => setPendingInsertLegIndex(null)}
-                  className="px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300"
+                  className="rounded px-2 py-1 hover:bg-hover hover:text-ink"
                 >
                   取消
                 </button>
@@ -728,13 +697,13 @@ export const PlannerSidebar: React.FC = () => {
           )}
 
           {waypoints.length === 0 ? (
-            <div className="p-3 rounded-lg bg-neutral-900/55 border border-dashed border-neutral-600 text-neutral-400 text-[11px] leading-relaxed">
+            <div className="pb-1 pt-0.5 text-[11px] leading-relaxed text-muted">
               双击地图设起点，单击添加途经点
             </div>
           ) : (
-            <div className="space-y-1.5">
+            <div>
               {waypoints.map((wp, idx) => (
-                <div key={wp.id} className="space-y-1">
+                <div key={wp.id}>
                   <div
                     draggable
                     onDragStart={() => setDragIndex(idx)}
@@ -753,467 +722,102 @@ export const PlannerSidebar: React.FC = () => {
                       setDragIndex(null)
                       setDragOverIndex(null)
                     }}
-                    className={`flex items-center justify-between bg-neutral-900/75 border rounded px-2 py-1.5 transition ${
-                      dragOverIndex === idx && dragIndex !== idx
-                        ? 'border-sky-400 bg-sky-950/40'
-                        : 'border-neutral-700/80'
-                    }`}
+                    className={'group relative grid min-h-9 grid-cols-[12px_20px_minmax(0,1fr)_auto] items-center gap-x-1.5 rounded-md py-1 ' +
+                      (dragOverIndex === idx && dragIndex !== idx ? 'bg-hover' : 'hover:bg-panel')}
                   >
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <GripVertical
-                        className="w-3.5 h-3.5 text-neutral-500 hover:text-neutral-300 cursor-grab shrink-0"
-                        aria-label="拖拽排序"
-                      />
-                      <span
-                        className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold text-white shrink-0 ${
-                          idx === 0
-                            ? 'bg-emerald-600'
-                            : idx === waypoints.length - 1
-                              ? 'bg-rose-600'
-                              : 'bg-blue-600'
-                        }`}
-                      >
-                        {idx === 0 ? '起' : idx === waypoints.length - 1 ? '终' : idx}
+                    {waypoints.length > 1 && <span aria-hidden="true" className={'pointer-events-none absolute left-[28px] w-px bg-white/15 ' +
+                      (idx === 0 ? 'bottom-0 top-1/2' : idx === waypoints.length - 1 ? 'bottom-1/2 top-0' : 'inset-y-0')} />}
+                    <GripVertical className="size-3 cursor-grab text-muted/60 group-hover:text-muted" aria-label="拖拽排序" />
+                    <span
+                      className={'relative grid size-5 place-items-center rounded-full text-[10px] font-semibold tabular-nums ' +
+                        (idx === 0 ? 'bg-ink text-workspace' : idx === waypoints.length - 1
+                          ? 'bg-panel text-ink ring-1 ring-inset ring-white/50' : 'bg-hover text-ink')}
+                    >
+                      {idx === 0 ? '起' : idx === waypoints.length - 1 ? '终' : idx}
+                    </span>
+                    <button type="button" onClick={() => flyToWaypoint(wp)} title="点击定位到该途经点"
+                      className="min-w-0 rounded py-1 text-left text-muted hover:text-ink">
+                      {wp.label && <span className="block font-medium text-ink [overflow-wrap:anywhere]">{wp.label}</span>}
+                      <span className="block font-mono text-[11px] leading-4 tabular-nums">
+                        {wp.lat.toFixed(5)}, {wp.lon.toFixed(5)}
                       </span>
-                      <div
-                        onClick={() => flyToWaypoint(wp)}
-                        title="点击定位到该途经点"
-                        className="min-w-0 cursor-pointer hover:text-sky-300"
-                      >
-                        {wp.label && (
-                          <div className="text-[11px] font-medium text-neutral-200 truncate">{wp.label}</div>
-                        )}
-                        <div className="tabular-nums text-[10px] text-neutral-400 truncate">
-                          {wp.lat.toFixed(5)}, {wp.lon.toFixed(5)}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-0.5 shrink-0">
-                      <button
-                        onClick={() => void reorderWaypoints(idx, idx - 1)}
-                        disabled={idx === 0}
-                        title="上移一位"
-                        className="text-neutral-400 hover:text-sky-400 p-0.5 disabled:opacity-25"
-                      >
-                        <ChevronUp className="w-3.5 h-3.5" />
+                    </button>
+                    <div className="flex opacity-65 focus-within:opacity-100 group-hover:opacity-100">
+                      <button type="button" onClick={() => void reorderWaypoints(idx, idx - 1)}
+                        disabled={idx === 0} title="上移一位" className="ui-icon-btn size-6">
+                        <ChevronUp className="size-3.5" />
                       </button>
-                      <button
-                        onClick={() => void reorderWaypoints(idx, idx + 1)}
-                        disabled={idx === waypoints.length - 1}
-                        title="下移一位"
-                        className="text-neutral-400 hover:text-sky-400 p-0.5 disabled:opacity-25"
-                      >
-                        <ChevronDown className="w-3.5 h-3.5" />
+                      <button type="button" onClick={() => void reorderWaypoints(idx, idx + 1)}
+                        disabled={idx === waypoints.length - 1} title="下移一位" className="ui-icon-btn size-6">
+                        <ChevronDown className="size-3.5" />
                       </button>
-                      <button
-                        onClick={() => void removeWaypoint(idx)}
-                        title="删除点位"
-                        className="text-neutral-400 hover:text-rose-400 p-0.5"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
+                      <button type="button" onClick={() => void removeWaypoint(idx)} title="删除点位" className="ui-icon-btn size-6">
+                        <Trash2 className="size-3.5" />
                       </button>
                     </div>
                   </div>
 
                   {legs[idx] && (
-                    <div className="ml-3 pl-2.5 border-l-2 border-neutral-600 space-y-1 py-0.5">
-                      <div className="flex items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          {mergeModeOpen && (
-                            <input
-                              type="checkbox"
-                              checked={selectedLegIndices.includes(idx)}
-                              onChange={() => toggleLegForMerge(idx)}
-                              title={`选择第 ${idx + 1} 段用于合并`}
-                              className="accent-emerald-500 shrink-0 cursor-pointer"
-                            />
-                          )}
-                          <LegStrategy leg={legs[idx]} index={idx} />
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {(insertModeOpen || pendingInsertLegIndex !== null) && (
-                            <button
-                              onClick={() =>
-                                setPendingInsertLegIndex(pendingInsertLegIndex === idx ? null : idx)
-                              }
-                              title="在此两节点之间插入途经点"
-                              className={`px-1.5 py-0.5 rounded text-[10px] font-medium flex items-center gap-0.5 transition ${
-                                pendingInsertLegIndex === idx
-                                  ? 'bg-sky-600 text-white'
-                                  : 'bg-neutral-800 hover:bg-neutral-700 text-sky-400'
-                              }`}
-                            >
-                              <Plus className="w-2.5 h-2.5" /> 插入
-                            </button>
-                          )}
-                          <span title={legs[idx].warning || (legs[idx].auditIncomplete ? '道路标签或高程资料不全' : undefined)}
-                            className={'tabular-nums text-[11px] ' + (legs[idx].isDirectFallback ? 'text-rose-300' : 'text-neutral-400')}>
-                            {legStatus(legs[idx], measurements.legs[idx])}
-                          </span>
-                          <LegRetry legId={legs[idx].id} index={idx} />
-                        </div>
-                      </div>
-                      <LegTileProgress legId={legs[idx].id} index={idx} />
-                      <LegRouteSource leg={legs[idx]} index={idx} />
-                      <LegNavigationHold leg={legs[idx]} index={idx} />
-                      {!routeProgress[legs[idx].id] && canPrepareRoutingCoverage(legs[idx]) && (
-                        <button type="button" onClick={() => setActiveModal('local-routing', legs[idx].id)}
-                          className="self-start rounded text-[11px] text-sky-300 underline underline-offset-2 focus-visible:outline">
-                          查看离线瓦片
-                        </button>
-                      )}
-                      {(exceedsSegmentLimit(legs[idx]) || legs[idx].strategyIssue === ROUTE_LEG_LIMIT_MESSAGE) && <div data-testid={`leg-limit-${idx}`}
-                        data-limit-exceeded-m={legs[idx].limitExceededM}
-                        className="flex flex-wrap items-center gap-1 text-[11px] text-amber-300">
-                        {legs[idx].strategyIssue === ROUTE_LEG_LIMIT_MESSAGE && !exceedsSegmentLimit(legs[idx]) && '所选策略'}
-                        {ROUTE_LEG_LIMIT_MESSAGE}
-                        <button type="button" onClick={() => setPendingInsertLegIndex(idx)} aria-label="就近添加途经点"
-                          className="rounded underline underline-offset-2 focus-visible:outline">就近加点</button>
-                      </div>}
-                      {roadLabels[idx] && <span className="block text-[10px] text-emerald-400">{roadLabels[idx]}</span>}
-                      <LegFerry leg={legs[idx]} index={idx} />
-                      {!legs[idx].isPending && legs[idx].review && (
-                        <RouteReviewCard legId={legs[idx].id} review={legs[idx].review!} />
-                      )}
-                      {displayedRisks[idx].length > 0 && (() => {
-                        const legRisks = displayedRisks[idx]
-                        const contraflowRisks = legRisks.filter((r) => r.kind === 'contraflow')
-                        const tunnelRisks = legRisks.filter((r) => r.kind === 'tunnel')
-                        const bridgeRisks = legRisks.filter((r) => r.kind === 'bridge')
-                        const steepRisks = legRisks.filter((r) => r.kind === 'steep')
-                        const legKey = legs[idx].id
-                        const isContraflowOpen = Boolean(expandedContraflowLegs[legKey])
-                        const isTunnelOpen = Boolean(expandedTunnelLegs[legKey])
-                        const isBridgeOpen = Boolean(expandedBridgeLegs[legKey])
-                        const isSteepOpen = Boolean(expandedSteepLegs[legKey])
-                        const maxSteepPct = steepRisks.reduce(
-                          (m, r) => Math.max(m, typeof r.maxGradePct === 'number' ? r.maxGradePct : 0),
-                          0
-                        )
-                        return (
-                          <div className="space-y-1">
-                            {(contraflowRisks.length > 0 ||
-                              tunnelRisks.length > 0 ||
-                              bridgeRisks.length > 0 ||
-                              steepRisks.length > 0) && (
-                              <div className="flex flex-wrap gap-1">
-                                {contraflowRisks.length > 0 && (
-                                  <button
-                                    type="button"
-                                    data-testid="sidebar-contraflow-toggle"
-                                    onClick={() =>
-                                      setExpandedContraflowLegs((prev) => ({
-                                        ...prev,
-                                        [legKey]: !prev[legKey]
-                                      }))
-                                    }
-                                    title="点击展开/收起本段逆行核实明细"
-                                    className={`px-1.5 py-0.5 rounded border text-[10px] flex items-center gap-1 transition ${
-                                      isContraflowOpen
-                                        ? 'bg-rose-600/80 border-rose-400 text-white'
-                                        : 'bg-rose-950/65 border-rose-500/45 text-rose-300 hover:bg-rose-900/60'
-                                    }`}
-                                  >
-                                    <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
-                                    <span>逆行 {contraflowRisks.length} 处</span>
-                                    {isContraflowOpen ? (
-                                      <ChevronUp className="w-2.5 h-2.5 shrink-0" />
-                                    ) : (
-                                      <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-                                    )}
-                                  </button>
-                                )}
-                                {tunnelRisks.length > 0 && (
-                                  <button
-                                    type="button"
-                                    data-testid="sidebar-tunnel-toggle"
-                                    onClick={() =>
-                                      setExpandedTunnelLegs((prev) => ({
-                                        ...prev,
-                                        [legKey]: !prev[legKey]
-                                      }))
-                                    }
-                                    title="点击展开/收起本段隧道核实明细"
-                                    className={`px-1.5 py-0.5 rounded border text-[10px] flex items-center gap-1 transition ${
-                                      isTunnelOpen
-                                        ? 'bg-amber-600/80 border-amber-400 text-white'
-                                        : 'bg-amber-950/60 border-amber-500/45 text-amber-300 hover:bg-amber-900/60'
-                                    }`}
-                                  >
-                                    <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
-                                    <span>隧道 {tunnelRisks.length} 处</span>
-                                    {isTunnelOpen ? (
-                                      <ChevronUp className="w-2.5 h-2.5 shrink-0" />
-                                    ) : (
-                                      <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-                                    )}
-                                  </button>
-                                )}
-                                {bridgeRisks.length > 0 && (
-                                  <button
-                                    type="button"
-                                    data-testid="sidebar-bridge-toggle"
-                                    onClick={() =>
-                                      setExpandedBridgeLegs((prev) => ({
-                                        ...prev,
-                                        [legKey]: !prev[legKey]
-                                      }))
-                                    }
-                                    title="点击展开/收起本段桥梁核实明细"
-                                    className={`px-1.5 py-0.5 rounded border text-[10px] flex items-center gap-1 transition ${
-                                      isBridgeOpen
-                                        ? 'bg-amber-600/80 border-amber-400 text-white'
-                                        : 'bg-amber-950/60 border-amber-500/45 text-amber-300 hover:bg-amber-900/60'
-                                    }`}
-                                  >
-                                    <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
-                                    <span>桥梁 {bridgeRisks.length} 处</span>
-                                    {isBridgeOpen ? (
-                                      <ChevronUp className="w-2.5 h-2.5 shrink-0" />
-                                    ) : (
-                                      <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-                                    )}
-                                  </button>
-                                )}
-                                {steepRisks.length > 0 && (
-                                  <button
-                                    type="button"
-                                    data-testid="sidebar-steep-toggle"
-                                    onClick={() =>
-                                      setExpandedSteepLegs((prev) => ({
-                                        ...prev,
-                                        [legKey]: !prev[legKey]
-                                      }))
-                                    }
-                                    title="点击展开/收起本段陡坡明细"
-                                    className={`px-1.5 py-0.5 rounded border text-[10px] flex items-center gap-1 transition ${
-                                      isSteepOpen
-                                        ? 'bg-fuchsia-600/80 border-fuchsia-400 text-white'
-                                        : 'bg-fuchsia-950/60 border-fuchsia-500/45 text-fuchsia-300 hover:bg-fuchsia-900/60'
-                                    }`}
-                                  >
-                                    <Mountain className="w-2.5 h-2.5 shrink-0" />
-                                    <span>
-                                      陡坡 {steepRisks.length} 处
-                                      {maxSteepPct > 0 ? ` (最大 ${maxSteepPct.toFixed(1)}%)` : ''}
-                                    </span>
-                                    {isSteepOpen ? (
-                                      <ChevronUp className="w-2.5 h-2.5 shrink-0" />
-                                    ) : (
-                                      <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-                                    )}
-                                  </button>
-                                )}
-                              </div>
+                    <div className="ml-7 border-l border-white/15 py-0.5 pl-2">
+                      <div className="min-w-0 rounded-lg bg-panel px-2 py-1">
+                        <div className="flex flex-wrap items-center justify-between gap-x-1">
+                          <div className="flex min-w-0 items-center gap-1">
+                            {mergeModeOpen && (
+                              <input
+                                type="checkbox"
+                                checked={selectedLegIndices.includes(idx)}
+                                onChange={() => toggleLegForMerge(idx)}
+                                title={`选择第 ${idx + 1} 段用于合并`}
+                                className="accent-white shrink-0 cursor-pointer"
+                              />
                             )}
-                            {isContraflowOpen && contraflowRisks.length > 0 && (
-                              <div className="max-h-36 overflow-y-auto pr-0.5 space-y-1 pt-0.5">
-                                {contraflowRisks.map((risk, rIdx) => {
-                                  const isFocused =
-                                    focusedRisk?.legIndex === idx &&
-                                    focusedRisk.kind === 'contraflow' &&
-                                    focusedRisk.label === risk.label
-                                  return (
-                                    <div
-                                      key={`contraflow_${rIdx}`}
-                                      className={`rounded border flex items-center gap-1 bg-rose-950/65 border-rose-500/45 text-rose-200 overflow-hidden ${
-                                        isFocused ? 'ring-1 ring-white/80' : ''
-                                      }`}
-                                    >
-                                      <button
-                                        type="button"
-                                        data-sidebar-risk="contraflow"
-                                        onClick={() => flyToRiskSegment(idx, risk)}
-                                        title="点击跳转到地图位置并在海拔剖面图上标记"
-                                        className="flex-1 min-w-0 px-1.5 py-0.5 text-[10px] flex items-center gap-1 text-left hover:bg-rose-900/50 transition"
-                                      >
-                                        <AlertTriangle className="w-2.5 h-2.5 shrink-0 text-rose-400" />
-                                        <span className="truncate">{risk.label}</span>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        data-avoid-risk="contraflow"
-                                        onClick={(e) => avoidRiskSegment(e, risk)}
-                                        title="一键在该路段设避让点并自动绕行"
-                                        className="px-1.5 py-0.5 border-l border-rose-500/30 hover:bg-rose-600/80 text-rose-300 hover:text-white transition text-[10px] shrink-0"
-                                      >
-                                        绕开
-                                      </button>
-                                      <button
-                                        type="button"
-                                        data-dismiss-risk="contraflow"
-                                        onClick={(e) => {
-                                          e.stopPropagation()
-                                          dismissLegRisk(idx, risk)
-                                        }}
-                                        title="核实已知悉，打勾消除此警示"
-                                        aria-label="消除此逆行警示"
-                                        className="px-1.5 py-0.5 border-l border-rose-500/30 hover:bg-emerald-600/80 text-rose-300 hover:text-white transition flex items-center gap-0.5 text-[10px] shrink-0"
-                                      >
-                                        <span className="w-3 h-3 rounded-sm border border-current/70 flex items-center justify-center">
-                                          <Check className="w-2 h-2" />
-                                        </span>
-                                      </button>
-                                    </div>
-                                  )
-                                })}
-                              </div>
-                            )}
-                            {isTunnelOpen && tunnelRisks.length > 0 && (
-                              <div className="max-h-36 overflow-y-auto pr-0.5 space-y-1 pt-0.5">
-                                {tunnelRisks.map((risk, rIdx) => {
-                                  const isFocused =
-                                    focusedRisk?.legIndex === idx &&
-                                    focusedRisk.kind === 'tunnel' &&
-                                    focusedRisk.label === risk.label
-                                  return (
-                                    <div
-                                      key={`tunnel_${rIdx}`}
-                                      className={`rounded border flex items-center gap-1 bg-amber-950/60 border-amber-500/45 text-amber-200 overflow-hidden ${
-                                        isFocused ? 'ring-1 ring-white/80' : ''
-                                      }`}
-                                    >
-                                      <button
-                                        type="button"
-                                        data-sidebar-risk="tunnel"
-                                        onClick={() => flyToRiskSegment(idx, risk)}
-                                        title="点击跳转到地图位置并在海拔剖面图上标记"
-                                        className="flex-1 min-w-0 px-1.5 py-0.5 text-[10px] flex items-center gap-1 text-left hover:bg-amber-900/50 transition"
-                                      >
-                                        <AlertTriangle className="w-2.5 h-2.5 shrink-0 text-amber-400" />
-                                        <span className="truncate">{risk.label}</span>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        data-avoid-risk="tunnel"
-                                        onClick={(e) => avoidRiskSegment(e, risk)}
-                                        title="一键在该隧道设避让点并自动绕行"
-                                        className="px-1.5 py-0.5 border-l border-amber-500/30 hover:bg-rose-600/80 text-amber-300 hover:text-white transition text-[10px] shrink-0"
-                                      >
-                                        绕开
-                                      </button>
-                                      {!risk.access && <button
-                                        type="button"
-                                        data-dismiss-risk="tunnel"
-                                        onClick={(e) => {
-                                          e.stopPropagation()
-                                          dismissLegRisk(idx, risk)
-                                        }}
-                                        title="确认已知悉，打勾消除此警示"
-                                        aria-label="消除此隧道警示"
-                                        className="px-1.5 py-0.5 border-l border-amber-500/30 hover:bg-emerald-600/80 text-amber-300 hover:text-white transition flex items-center gap-0.5 text-[10px] shrink-0"
-                                      >
-                                        <span className="w-3 h-3 rounded-sm border border-current/70 flex items-center justify-center">
-                                          <Check className="w-2 h-2" />
-                                        </span>
-                                      </button>}
-                                      {risk.sourceUrl && <a href={risk.sourceUrl} target="_blank" rel="noreferrer" className="shrink-0 px-1.5 text-[10px] underline">通告</a>}
-                                    </div>
-                                  )
-                                })}
-                              </div>
-                            )}
-                            {isBridgeOpen && bridgeRisks.length > 0 && (
-                              <div className="max-h-36 overflow-y-auto pr-0.5 space-y-1 pt-0.5">
-                                {bridgeRisks.map((risk, rIdx) => {
-                                  const isFocused =
-                                    focusedRisk?.legIndex === idx &&
-                                    focusedRisk.kind === 'bridge' &&
-                                    focusedRisk.label === risk.label
-                                  return (
-                                    <div
-                                      key={`bridge_${rIdx}`}
-                                      className={`rounded border flex items-center gap-1 bg-amber-950/60 border-amber-500/45 text-amber-200 overflow-hidden ${
-                                        isFocused ? 'ring-1 ring-white/80' : ''
-                                      }`}
-                                    >
-                                      <button
-                                        type="button"
-                                        data-sidebar-risk="bridge"
-                                        onClick={() => flyToRiskSegment(idx, risk)}
-                                        title="点击跳转到地图位置并在海拔剖面图上标记"
-                                        className="flex-1 min-w-0 px-1.5 py-0.5 text-[10px] flex items-center gap-1 text-left hover:bg-amber-900/50 transition"
-                                      >
-                                        <AlertTriangle className="w-2.5 h-2.5 shrink-0 text-amber-400" />
-                                        <span className="truncate">{risk.label}</span>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        data-avoid-risk="bridge"
-                                        onClick={(e) => avoidRiskSegment(e, risk)}
-                                        title="一键在该桥梁设避让点并自动绕行"
-                                        className="px-1.5 py-0.5 border-l border-amber-500/30 hover:bg-rose-600/80 text-amber-300 hover:text-white transition text-[10px] shrink-0"
-                                      >
-                                        绕开
-                                      </button>
-                                      {!risk.access && <button
-                                        type="button"
-                                        data-dismiss-risk="bridge"
-                                        onClick={(e) => {
-                                          e.stopPropagation()
-                                          dismissLegRisk(idx, risk)
-                                        }}
-                                        title="确认已知悉，打勾消除此警示"
-                                        aria-label="消除此桥梁警示"
-                                        className="px-1.5 py-0.5 border-l border-amber-500/30 hover:bg-emerald-600/80 text-amber-300 hover:text-white transition flex items-center gap-0.5 text-[10px] shrink-0"
-                                      >
-                                        <span className="w-3 h-3 rounded-sm border border-current/70 flex items-center justify-center">
-                                          <Check className="w-2 h-2" />
-                                        </span>
-                                      </button>}
-                                      {risk.sourceUrl && <a href={risk.sourceUrl} target="_blank" rel="noreferrer" className="shrink-0 px-1.5 text-[10px] underline">通告</a>}
-                                    </div>
-                                  )
-                                })}
-                              </div>
-                            )}
-                            {isSteepOpen && steepRisks.length > 0 && (
-                              <div className="max-h-36 overflow-y-auto pr-0.5 space-y-1 pt-0.5">
-                                {steepRisks.map((risk, rIdx) => {
-                                  const isFocused =
-                                    focusedRisk?.legIndex === idx &&
-                                    focusedRisk.kind === 'steep' &&
-                                    focusedRisk.label === risk.label
-                                  return (
-                                    <div
-                                      key={`steep_${rIdx}`}
-                                      className={`rounded border flex items-center gap-1 bg-fuchsia-950/60 border-fuchsia-500/45 text-fuchsia-200 overflow-hidden ${
-                                        isFocused ? 'ring-1 ring-white/80' : ''
-                                      }`}
-                                    >
-                                      <button
-                                        type="button"
-                                        data-sidebar-risk="steep"
-                                        onClick={() => flyToRiskSegment(idx, risk)}
-                                        title="点击跳转到地图位置并在海拔剖面图上标记"
-                                        className="flex-1 min-w-0 px-1.5 py-0.5 text-[10px] flex items-center gap-1 text-left hover:bg-fuchsia-900/50 transition"
-                                      >
-                                        <Mountain className="w-2.5 h-2.5 shrink-0 text-fuchsia-400" />
-                                        <span className="truncate">{risk.label}</span>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        data-dismiss-risk="steep"
-                                        onClick={(e) => {
-                                          e.stopPropagation()
-                                          dismissLegRisk(idx, risk)
-                                        }}
-                                        title="确认已知悉，打勾消除此警示"
-                                        aria-label="消除此陡坡警示"
-                                        className="px-1.5 py-0.5 border-l border-fuchsia-500/30 hover:bg-emerald-600/80 text-fuchsia-300 hover:text-white transition flex items-center gap-0.5 text-[10px] shrink-0"
-                                      >
-                                        <span className="w-3 h-3 rounded-sm border border-current/70 flex items-center justify-center">
-                                          <Check className="w-2 h-2" />
-                                        </span>
-                                      </button>
-                                    </div>
-                                  )
-                                })}
-                              </div>
-                            )}
+                            <LegStrategy leg={legs[idx]} index={idx} />
                           </div>
-                        )
-                      })()}
+                          <div className="ml-auto flex min-w-0 items-center justify-end gap-1">
+                            {(insertModeOpen || pendingInsertLegIndex !== null) && (
+                              <button
+                                type="button" onClick={() => setPendingInsertLegIndex(pendingInsertLegIndex === idx ? null : idx)}
+                                title="在此两节点之间插入途经点" aria-label="插入" aria-pressed={pendingInsertLegIndex === idx}
+                                className="ui-icon-btn size-6"
+                              >
+                                <Plus className="size-3.5" />
+                              </button>
+                            )}
+                            <span title={legs[idx].warning || (legs[idx].auditIncomplete ? '道路标签或高程资料不全' : undefined)}
+                              className="flex min-w-0 items-center gap-1 text-right text-[11px] tabular-nums">
+                              {legs[idx].isDirectFallback && !legs[idx].isPending && !exceedsSegmentLimit(legs[idx]) &&
+                                <span aria-hidden="true" className="ui-dot is-danger" />}
+                              {legStatus(legs[idx], measurements.legs[idx])}
+                            </span>
+                            <LegRetry legId={legs[idx].id} index={idx} />
+                          </div>
+                        </div>
+                        <LegTileProgress legId={legs[idx].id} index={idx} />
+                        {!routeProgress[legs[idx].id] && canPrepareRoutingCoverage(legs[idx]) && (
+                          <button type="button" onClick={() => setActiveModal('local-routing', legs[idx].id)}
+                            className="py-1 text-[11px] text-muted underline underline-offset-2 hover:text-ink">
+                            查看离线瓦片
+                          </button>
+                        )}
+                        {(exceedsSegmentLimit(legs[idx]) || legs[idx].strategyIssue === ROUTE_LEG_LIMIT_MESSAGE) && <div data-testid={`leg-limit-${idx}`}
+                          data-limit-exceeded-m={legs[idx].limitExceededM}
+                          className="flex flex-wrap items-center gap-1 py-1 text-[11px]">
+                          <span aria-hidden="true" className="ui-dot is-danger" />
+                          {legs[idx].strategyIssue === ROUTE_LEG_LIMIT_MESSAGE && !exceedsSegmentLimit(legs[idx]) && '所选策略'}
+                          {ROUTE_LEG_LIMIT_MESSAGE}
+                          <button type="button" onClick={() => setPendingInsertLegIndex(idx)} aria-label="就近添加途经点"
+                            className="rounded underline underline-offset-2 focus-visible:outline">就近加点</button>
+                        </div>}
+                        <LegRouteSource leg={legs[idx]} index={idx} risks={displayedRisks[idx]}>
+                          {!legs[idx].isPending && legs[idx].review && (
+                            <RouteReviewCard legId={legs[idx].id} review={legs[idx].review!} />
+                          )}
+                          <LegFerry leg={legs[idx]} index={idx} />
+                          <LegNavigationHold leg={legs[idx]} index={idx} />
+                          {roadLabels[idx] && <p className="py-1 text-[11px] text-muted">{roadLabels[idx]}</p>}
+                          <LegRisks key={legs[idx].id} index={idx} risks={displayedRisks[idx]} />
+                        </LegRouteSource>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1224,57 +828,42 @@ export const PlannerSidebar: React.FC = () => {
 
         {/* Nogo Blacklist Points */}
         {nogoPoints.length > 0 && (
-          <div className="pt-2 border-t border-neutral-700/80">
-            <div className="font-semibold text-neutral-300 mb-1.5 flex items-center justify-between">
-              <span className="flex items-center gap-1">
-                <Ban className="w-3.5 h-3.5 text-rose-400" /> 禁行绕开点 ({nogoPoints.length})
+          <div className="border-t border-white/[0.07] pt-2">
+            <div className="mb-1.5 flex items-center justify-between font-medium">
+              <span className="flex items-center gap-1.5">
+                <Ban className="size-3.5 text-muted" /> 禁行绕开点 ({nogoPoints.length})
               </span>
-              <button
-                type="button"
-                data-testid="clear-nogos-btn"
-                onClick={() => void clearNogoPoints()}
-                className="text-[10px] text-rose-400 hover:text-rose-300"
-              >
+              <button type="button" data-testid="clear-nogos-btn" onClick={() => void clearNogoPoints()}
+                className="rounded px-1.5 py-1 text-[11px] text-muted hover:bg-hover hover:text-ink">
                 清空全部
               </button>
             </div>
-            <div className="space-y-1">
-              {nogoPoints.map((np) => (
-                <div
-                  key={np.id}
-                  onClick={() => flyToWaypoint(np)}
-                  title="点击定位至禁行绕开区"
-                  className="flex items-center justify-between bg-rose-950/30 hover:bg-rose-950/50 border border-rose-800/40 rounded px-2 py-1 text-[11px] cursor-pointer transition"
-                >
-                  <div className="truncate text-rose-200">
-                    {np.label || '禁行绕开'} · {np.lat.toFixed(4)}, {np.lon.toFixed(4)}
-                  </div>
-                  <button
-                    type="button"
-                    data-remove-nogo={np.id}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      void removeNogoPoint(np.id)
-                    }}
-                    title="移除禁行点"
-                    className="text-neutral-400 hover:text-rose-400 p-0.5 shrink-0"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
-                </div>
-              ))}
-            </div>
+            {nogoPoints.map((np) => (
+              <div key={np.id} className="flex items-center gap-1 rounded text-[11px] hover:bg-panel">
+                <button type="button" onClick={() => flyToWaypoint(np)} title="点击定位至禁行绕开区"
+                  className="min-w-0 flex-1 truncate px-1 py-1.5 text-left tabular-nums text-muted hover:text-ink">
+                  {np.label || '禁行绕开'} · {np.lat.toFixed(4)}, {np.lon.toFixed(4)}
+                </button>
+                <button type="button" data-remove-nogo={np.id} onClick={() => void removeNogoPoint(np.id)}
+                  title="移除禁行点" className="ui-icon-btn size-6">
+                  <Trash2 className="size-3" />
+                </button>
+              </div>
+            ))}
           </div>
         )}
 
         {/* Cue Points */}
-        <div className="pt-2 border-t border-neutral-700/80">
-          <div className="font-semibold text-neutral-300 mb-1.5 flex items-center justify-between">
-            <span className="flex items-center gap-1">
-              <Flag className="w-3.5 h-3.5 text-amber-400" /> 码表路点提示 ({cuePoints.length})
-            </span>
+        <div className="space-y-1.5 border-t border-white/[0.07] pt-2">
+          <div className="flex items-center justify-between">
+            {cuePoints.length > 0 && <span className="font-medium">码表路点提示 ({cuePoints.length})</span>}
+            <button type="button" aria-expanded={addingCue} onClick={() => setAddingCue(!addingCue)}
+              className="-ml-1 flex h-7 items-center gap-1 rounded px-1 text-muted hover:bg-hover hover:text-ink">
+              {addingCue ? <X className="size-3.5" /> : <Plus className="size-3.5" />}
+              {addingCue ? '取消添加' : '添加路点提示'}
+            </button>
           </div>
-          <div className="flex gap-1 mb-2">
+          {addingCue && <div className="flex gap-1.5">
             <input
               value={cueName}
               onChange={(e) => {
@@ -1286,7 +875,8 @@ export const PlannerSidebar: React.FC = () => {
                 }
               }}
               placeholder="备注（选填）"
-              className="flex-1 min-w-0 bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-[11px]"
+              aria-label="路点提示备注"
+              className="min-w-0 flex-1 rounded-md border border-white/[0.07] bg-panel px-2 py-1.5 text-[11px]"
             />
             <select
               value={cueType}
@@ -1294,7 +884,8 @@ export const PlannerSidebar: React.FC = () => {
                 setCueType(e.target.value as CuePoint['type'])
                 setManualCueType(true)
               }}
-              className="bg-neutral-900 border border-neutral-700 rounded px-1 py-1 text-[11px]"
+              aria-label="路点提示类型"
+              className="rounded-md border border-white/[0.07] bg-panel px-1.5 py-1 text-[11px]"
             >
               {(Object.keys(CUE_TYPE_META) as CuePoint['type'][]).map((t) => (
                 <option key={t} value={t}>
@@ -1302,30 +893,29 @@ export const PlannerSidebar: React.FC = () => {
                 </option>
               ))}
             </select>
-            <button
-              onClick={handleAddCueAtLastWaypoint}
-              className="px-2 py-1 rounded bg-amber-600 hover:bg-amber-500 text-neutral-950 font-medium"
-            >
-              <Plus className="w-3.5 h-3.5" />
-            </button>
-          </div>
+            <button type="button" onClick={handleAddCueAtLastWaypoint}
+              title="在最后一个途经点添加路点提示"
+              className="rounded-md bg-hover px-2.5 font-medium text-ink hover:bg-white/10">添加</button>
+          </div>}
           {cuePoints.map((cp) => {
             const meta = CUE_TYPE_META[cp.type] ?? CUE_TYPE_META.generic
             if (editingCueId === cp.id) {
               return (
                 <div
                   key={cp.id}
-                  className="flex items-center gap-1 bg-neutral-900 border border-sky-500/60 rounded px-1.5 py-1 mb-1 text-[11px]"
+                  className="flex items-center gap-1 rounded-md bg-panel p-1 text-[11px]"
                 >
                   <input
                     value={editCueName}
                     onChange={(e) => setEditCueName(e.target.value)}
-                    className="flex-1 min-w-0 bg-neutral-950 border border-neutral-700 rounded px-1.5 py-0.5 text-[11px]"
+                    aria-label="编辑路点提示备注"
+                    className="min-w-0 flex-1 rounded border border-white/[0.07] bg-workspace px-1.5 py-1"
                   />
                   <select
                     value={editCueType}
                     onChange={(e) => setEditCueType(e.target.value as CuePoint['type'])}
-                    className="bg-neutral-950 border border-neutral-700 rounded px-1 py-0.5 text-[10px]"
+                    aria-label="编辑路点提示类型"
+                    className="rounded border border-white/[0.07] bg-workspace px-1 py-1"
                   >
                     {(Object.keys(CUE_TYPE_META) as CuePoint['type'][]).map((t) => (
                       <option key={t} value={t}>
@@ -1341,14 +931,14 @@ export const PlannerSidebar: React.FC = () => {
                       })
                       setEditingCueId(null)
                     }}
-                    className="p-0.5 text-emerald-400 hover:text-emerald-300"
+                    className="ui-icon-btn size-6"
                     title="保存"
                   >
                     <Check className="w-3.5 h-3.5" />
                   </button>
                   <button
                     onClick={() => setEditingCueId(null)}
-                    className="p-0.5 text-neutral-400 hover:text-white"
+                    className="ui-icon-btn size-6"
                     title="取消"
                   >
                     <X className="w-3.5 h-3.5" />
@@ -1357,47 +947,26 @@ export const PlannerSidebar: React.FC = () => {
               )
             }
             return (
-              <div
-                key={cp.id}
-                onClick={() => flyToCuePoint(cp)}
-                title="点击定位到地图位置"
-                className="flex items-center justify-between bg-neutral-900/65 hover:bg-neutral-800/80 border border-transparent hover:border-neutral-700 rounded px-2 py-1 mb-1 text-[11px] cursor-pointer transition"
-              >
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span
-                    className="px-1.5 py-0.2 rounded text-[9px] font-semibold text-white shrink-0"
-                    style={{ backgroundColor: meta.color }}
-                  >
-                    {meta.label}
-                  </span>
-                  {cp.name.trim() && cp.name.trim() !== meta.label && (
-                    <span className="truncate text-neutral-200">{cp.name}</span>
-                  )}
-                  <span className="text-neutral-400 tabular-nums shrink-0">
-                    ({(cp.distanceM / 1000).toFixed(1)} km)
-                  </span>
-                </div>
-                <div className="flex items-center gap-0.5 shrink-0">
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation()
+              <div key={cp.id} className="flex items-center gap-1 rounded text-[11px] hover:bg-panel">
+                <button type="button" onClick={() => flyToCuePoint(cp)} title="点击定位到地图位置"
+                  className="flex min-w-0 flex-1 items-center gap-1.5 py-1 text-left">
+                  <span className="shrink-0 rounded bg-hover px-1.5 py-0.5">{meta.label}</span>
+                  {cp.name.trim() && cp.name.trim() !== meta.label && <span className="text-left [overflow-wrap:anywhere]">{cp.name}</span>}
+                  <span className="shrink-0 tabular-nums text-muted">({(cp.distanceM / 1000).toFixed(1)} km)</span>
+                </button>
+                <div className="flex">
+                  <button type="button"
+                    onClick={() => {
                       setEditingCueId(cp.id)
                       setEditCueName(cp.name)
                       setEditCueType(cp.type)
                     }}
                     title="编辑提示"
-                    className="text-neutral-400 hover:text-sky-400 p-0.5"
+                    className="ui-icon-btn size-6"
                   >
                     <Edit3 className="w-3 h-3" />
                   </button>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      removeCuePoint(cp.id)
-                    }}
-                    title="删除提示"
-                    className="text-neutral-400 hover:text-rose-400 p-0.5"
-                  >
+                  <button type="button" onClick={() => removeCuePoint(cp.id)} title="删除提示" className="ui-icon-btn size-6">
                     <Trash2 className="w-3 h-3" />
                   </button>
                 </div>
@@ -1408,41 +977,19 @@ export const PlannerSidebar: React.FC = () => {
       </div>
 
       {/* Export Footer */}
-      <div className="p-3 border-t border-neutral-700/80 space-y-2 bg-neutral-900/55">
-        {exportRiskNote && <p id={exportRiskNote} data-testid="navigation-export-access-hold"
-          className="text-[11px] text-orange-200">{hasAccessHold ? '请处理桥隧通行风险后再导出 FIT 或 GPX。可用 GeoJSON 保存草稿。'
-            : '导出 FIT 或 GPX 时会列出待核桥隧，确认实际可骑后才继续本次导出。'}</p>}
-        <div className="grid grid-cols-3 gap-1.5">
-          <button
-            onClick={() => void handleExport('fit')}
-            disabled={hasAccessHold}
-            aria-describedby={exportRiskNote}
-            className="flex items-center justify-center gap-1 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <Download className="w-3.5 h-3.5" /> FIT 路书
+      {exportRiskNote && <span id={exportRiskNote} data-testid="navigation-export-access-hold" className="sr-only">{exportHint}</span>}
+      <div className="grid shrink-0 grid-cols-3 gap-1.5 border-t border-white/[0.07] px-3.5 py-3">
+        {(['fit', 'gpx', 'geojson'] as const).map((format) => (
+          <button key={format} type="button" onClick={() => void handleExport(format)}
+            disabled={format !== 'geojson' && hasAccessHold}
+            aria-describedby={format !== 'geojson' ? exportRiskNote : undefined}
+            title={format !== 'geojson' && exportRiskNote ? exportHint : undefined}
+            className={'ui-key flex h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-md font-medium disabled:opacity-50 ' +
+              (format === 'fit' ? 'bg-accent text-white enabled:hover:bg-[#058764]' : 'bg-panel text-ink enabled:hover:bg-hover')}>
+            <Download aria-hidden="true" className="size-3.5" />
+            {format === 'fit' ? 'FIT 路书' : format === 'gpx' ? 'GPX' : 'GeoJSON'}
           </button>
-          <button
-            onClick={() => void handleExport('gpx')}
-            disabled={hasAccessHold}
-            aria-describedby={exportRiskNote}
-            className="flex items-center justify-center gap-1 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200 font-medium disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <Download className="w-3.5 h-3.5" /> GPX
-          </button>
-          <button
-            onClick={() => void handleExport('geojson')}
-            className="flex items-center justify-center gap-1 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200 font-medium"
-          >
-            <Download className="w-3.5 h-3.5" /> GeoJSON
-          </button>
-        </div>
-        <button
-          onClick={() => void handleConvertToFootprintDraft()}
-          disabled={!hasCompleted}
-          className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded bg-purple-600/20 hover:bg-purple-600/30 border border-purple-500/50 text-purple-300 font-medium disabled:opacity-40"
-        >
-          <Sparkles className="w-3.5 h-3.5" /> 转为历史足迹“待核草线”
-        </button>
+        ))}
       </div>
     </div>
   )

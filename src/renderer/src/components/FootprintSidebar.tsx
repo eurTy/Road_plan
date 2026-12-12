@@ -134,29 +134,29 @@ export const FootprintSidebar: React.FC = () => {
   return (
     <div className="flex flex-col h-full text-xs">
       {/* Ledger Stats */}
-      <div className="p-3 border-b border-neutral-700/80 space-y-2.5">
-        <div className="grid grid-cols-2 gap-1.5 bg-neutral-900/65 rounded-lg p-2 border border-neutral-700/80">
+      <div className="p-3 border-b border-white/[0.07] space-y-2.5">
+        <div className="grid grid-cols-2 gap-1.5 pb-1">
           <div>
-            <div className="text-[10px] text-slate-400">已核验里程</div>
-            <div className="text-sm font-semibold tabular-nums text-orange-400">
+            <div className="text-[11px] text-muted">已核验里程</div>
+            <div className="text-sm font-semibold tabular-nums text-ink">
               {verifiedKm.toFixed(2)} km
             </div>
           </div>
           <div>
-            <div className="text-[10px] text-slate-400">正式段 / 独立通过</div>
-            <div className="text-sm font-semibold tabular-nums text-slate-200">
+            <div className="text-[11px] text-muted">正式段 / 独立通过</div>
+            <div className="text-sm font-semibold tabular-nums text-ink">
               {accepted.length} 段 / {project?.visits.length ?? 0} 次
             </div>
           </div>
           <div>
-            <div className="text-[10px] text-slate-400">草线 / 待核 / 撤回</div>
-            <div className="text-[11px] font-medium tabular-nums text-purple-300">
+            <div className="text-[11px] text-muted">草线 / 待核 / 撤回</div>
+            <div className="text-[11px] font-medium tabular-nums text-ink">
               {drafts.length} / {holds.length} / {withdrawn.length}
             </div>
           </div>
           <div>
-            <div className="text-[10px] text-slate-400">原轨记录数</div>
-            <div className="text-[11px] font-medium tabular-nums text-cyan-300">
+            <div className="text-[11px] text-muted">原轨记录数</div>
+            <div className="text-[11px] font-medium tabular-nums text-ink">
               {project?.records.length ?? 0} 条
             </div>
           </div>
@@ -166,7 +166,7 @@ export const FootprintSidebar: React.FC = () => {
           <button
             onClick={() => void handleImportTracks()}
             disabled={busy}
-            className="flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-medium disabled:opacity-50"
+            className="ui-key flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/15 text-white font-medium disabled:opacity-50"
           >
             <FileUp className="w-3.5 h-3.5" /> 导入 FIT/GPX/ZIP
           </button>
@@ -174,16 +174,16 @@ export const FootprintSidebar: React.FC = () => {
             onClick={() => void handleInspectRoadCandidates()}
             disabled={busy}
             title="拉取当前视野 OSM 主路/并行辅路候选"
-            className="px-2.5 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200 flex items-center gap-1"
+            className="ui-key px-2.5 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/15 text-ink flex items-center gap-1"
           >
             <Search className="w-3.5 h-3.5" /> 查辅路
           </button>
         </div>
 
         {roadCandidates.length > 0 && (
-          <div className="flex items-center justify-between bg-emerald-950/50 border border-emerald-800/60 rounded px-2 py-1 text-[11px] text-emerald-300">
+          <div className="flex items-center justify-between bg-panel border border-white/[0.07] rounded-md px-2 py-1 text-[11px] text-ink">
             <span>已显示 {roadCandidates.length} 条 OSM 道路候选</span>
-            <button onClick={() => setRoadCandidates([])} className="underline text-slate-300">
+            <button onClick={() => setRoadCandidates([])} className="underline text-ink">
               清除
             </button>
           </div>
@@ -191,16 +191,17 @@ export const FootprintSidebar: React.FC = () => {
       </div>
 
       {/* Scrollable Queue */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-3">
+      <div className="flex-1 overscroll-contain overflow-y-auto p-3 space-y-3">
         {/* Raw Imported Tracks ready for Draft Generation */}
         {importedRawTracks.length > 0 && (
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <span className="font-semibold text-cyan-300">本次导入原轨 ({importedRawTracks.length})</span>
+              <span className="font-semibold text-ink">本次导入原轨 ({importedRawTracks.length})</span>
               <select
+                aria-label="轨迹拟合方式"
                 value={preferMode}
                 onChange={(e) => setPreferMode(e.target.value as typeof preferMode)}
-                className="bg-neutral-900 border border-neutral-700 rounded px-1.5 py-0.5 text-[11px]"
+                className="bg-panel border border-white/[0.07] rounded-md px-1.5 py-0.5 text-[11px]"
               >
                 <option value="cycle-frontage">辅路优先拟合</option>
                 <option value="cycle-main">主路拟合</option>
@@ -209,20 +210,20 @@ export const FootprintSidebar: React.FC = () => {
             {importedRawTracks.map((tr) => (
               <div
                 key={tr.fileSha256}
-                className="p-2 rounded bg-neutral-900/75 border border-neutral-700/80 space-y-1.5"
+                className="p-2 rounded-md bg-panel border border-white/[0.07] space-y-1.5"
               >
                 <div className="flex items-center justify-between">
-                  <span className="font-medium text-slate-200 truncate">{tr.fileName}</span>
-                  <span className="tabular-nums text-[11px] text-slate-400">
+                  <span className="min-w-0 font-medium text-ink [overflow-wrap:anywhere]">{tr.fileName}</span>
+                  <span className="tabular-nums text-[11px] text-muted">
                     {(tr.rawDistanceM / 1000).toFixed(2)} km
                   </span>
                 </div>
-                <div className="flex items-center justify-between text-[11px] text-slate-400">
+                <div className="flex items-center justify-between text-[11px] text-muted">
                   <span>{tr.subTracks.length} 个连续段 · {tr.anomalies.length} 处异常</span>
                   <button
                     onClick={() => void handleGenerateDrafts(tr)}
                     disabled={busy}
-                    className="px-2 py-0.5 rounded bg-purple-600 hover:bg-purple-500 text-white font-medium flex items-center gap-1"
+                    className="ui-key px-2 py-0.5 rounded-md bg-white/[0.07] hover:bg-white/15 text-white font-medium flex items-center gap-1"
                   >
                     <Sparkles className="w-3 h-3" /> 生成草线
                   </button>
@@ -230,7 +231,7 @@ export const FootprintSidebar: React.FC = () => {
                 {tr.anomalies.length > 0 && (
                   <div className="space-y-0.5 pt-1 border-t border-slate-800/80">
                     {tr.anomalies.slice(0, 3).map((a: TrackAnomaly, idx: number) => (
-                      <div key={idx} className="flex items-start gap-1 text-[10px] text-amber-300">
+                      <div key={idx} className="flex items-start gap-1 text-[11px] text-ink">
                         <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
                         <span>{a.message}</span>
                       </div>
@@ -244,24 +245,25 @@ export const FootprintSidebar: React.FC = () => {
 
         {/* Selected Segment Inspector */}
         {selectedSeg && (
-          <div className="p-2.5 rounded-lg bg-neutral-900 border border-purple-500/60 space-y-2">
+          <div className="p-2.5 rounded-lg bg-panel border border-white/[0.07] space-y-2">
             <div className="flex items-center justify-between">
-              <span className="font-semibold text-purple-300">
+              <span className="font-semibold text-ink">
                 当前选中线段 ({selectedSeg.status.toUpperCase()})
               </span>
-              <span className="tabular-nums text-neutral-300">
+              <span className="tabular-nums text-ink">
                 {(selectedSeg.lengthM / 1000).toFixed(2)} km · {selectedSeg.passes} 次
               </span>
             </div>
-            <div className="text-[11px] text-neutral-400">
+            <div className="text-[11px] text-muted">
               类型：{selectedSeg.kind} / 路幅：{selectedSeg.roadRole}
-              {selectedSeg.notes && <div className="mt-0.5 text-neutral-300">{selectedSeg.notes}</div>}
+              {selectedSeg.notes && <div className="mt-0.5 text-ink">{selectedSeg.notes}</div>}
             </div>
             <input
+              aria-label="待核或撤回理由"
               value={holdReason}
               onChange={(e) => setHoldReason(e.target.value)}
               placeholder="待核(Hold)或撤回理由..."
-              className="w-full bg-neutral-800 border border-neutral-700 rounded px-2 py-1 text-[11px]"
+              className="w-full bg-workspace border border-white/[0.07] rounded-md px-2 py-1 text-[11px]"
             />
             <div className="grid grid-cols-3 gap-1">
               {selectedSeg.status !== 'accepted' && (
@@ -270,7 +272,7 @@ export const FootprintSidebar: React.FC = () => {
                     setProject(await window.roadplan.acceptSegments([selectedSeg.segmentId]))
                     pushToast('已采纳该段入正式库', 'success')
                   }}
-                  className="flex items-center justify-center gap-1 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white"
+                  className="ui-key flex items-center justify-center gap-1 py-1 rounded-md bg-white/[0.07] hover:bg-white/15 text-white"
                 >
                   <CheckCircle2 className="w-3 h-3" /> 采纳
                 </button>
@@ -281,7 +283,7 @@ export const FootprintSidebar: React.FC = () => {
                   setHoldReason('')
                   pushToast('已标为待核 (Hold)', 'warning')
                 }}
-                className="flex items-center justify-center gap-1 py-1 rounded bg-amber-600 hover:bg-amber-500 text-slate-950 font-medium"
+                className="ui-key flex items-center justify-center gap-1 py-1 rounded-md bg-white/[0.07] hover:bg-white/15 text-ink font-medium"
               >
                 <PauseCircle className="w-3 h-3" /> 待核
               </button>
@@ -292,7 +294,7 @@ export const FootprintSidebar: React.FC = () => {
                   setSelectedSegmentId(null)
                   pushToast('已撤回并写入防复活锁', 'info')
                 }}
-                className="flex items-center justify-center gap-1 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white"
+                className="ui-key flex items-center justify-center gap-1 py-1 rounded-md bg-white/[0.07] hover:bg-white/15 text-white"
               >
                 <XCircle className="w-3 h-3" /> 撤回
               </button>
@@ -303,44 +305,45 @@ export const FootprintSidebar: React.FC = () => {
         {/* Draft Queue */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
-            <span className="font-semibold text-slate-300 flex items-center gap-1">
-              <Layers className="w-3.5 h-3.5 text-purple-400" /> 待核草线队列 ({drafts.length})
+            <span className="font-semibold text-ink flex items-center gap-1">
+              <Layers className="w-3.5 h-3.5 text-ink" /> 待核草线队列 ({drafts.length})
             </span>
             {drafts.length > 0 && (
               <button
                 onClick={() => void handleBatchAcceptClearDrafts()}
-                className="text-[11px] text-emerald-400 hover:underline font-medium"
+                className="text-[11px] text-ink hover:underline font-medium"
               >
                 全部采纳
               </button>
             )}
           </div>
           {drafts.length === 0 ? (
-            <div className="text-[11px] text-slate-500">暂无待核草线，可导入轨迹生成或从路书转入。</div>
+            <div className="text-[11px] text-muted">暂无待核草线，可导入轨迹生成或从路书转入。</div>
           ) : (
             drafts.map((d) => (
               <div
                 key={d.segmentId}
-                onClick={() => setSelectedSegmentId(d.segmentId)}
-                className={`p-2 rounded border cursor-pointer flex items-center justify-between ${
+                className={`rounded-md border flex items-center justify-between ${
                   d.segmentId === selectedSegmentId
-                    ? 'bg-purple-950/40 border-purple-500'
-                    : 'bg-neutral-900/65 border-neutral-700/80 hover:border-neutral-600'
+                    ? 'bg-hover border-white/15'
+                    : 'bg-panel border-white/[0.07] hover:bg-hover'
                 }`}
               >
-                <div className="min-w-0">
-                  <div className="font-medium text-slate-200 truncate">
+                <button type="button" onClick={() => setSelectedSegmentId(d.segmentId)}
+                  aria-pressed={d.segmentId === selectedSegmentId} className="min-w-0 flex-1 p-2 text-left">
+                  <span className="block font-medium text-ink truncate">
                     {d.roadRole === 'frontage' ? '并行辅路' : '道路'} ·{' '}
                     <span className="tabular-nums">{(d.lengthM / 1000).toFixed(2)} km</span>
-                  </div>
-                  <div className="text-[10px] text-slate-400 truncate">{d.notes}</div>
-                </div>
+                  </span>
+                  <span className="block text-[11px] text-muted [overflow-wrap:anywhere]">{d.notes}</span>
+                </button>
                 <button
+                  aria-label="删除待核草线"
                   onClick={async (e) => {
                     e.stopPropagation()
                     setProject(await window.roadplan.deleteDraftSegment(d.segmentId))
                   }}
-                  className="text-slate-500 hover:text-rose-400 p-1"
+                  className="ui-icon-btn"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
@@ -351,25 +354,25 @@ export const FootprintSidebar: React.FC = () => {
       </div>
 
       {/* Footer Actions */}
-      <div className="p-3 border-t border-neutral-700/80 space-y-1.5 bg-neutral-900/55">
+      <div className="p-3 border-t border-white/[0.07] space-y-1.5 bg-panel">
         <div className="grid grid-cols-2 gap-1.5">
           <button
             onClick={() => setActiveModal('privacy')}
-            className="flex items-center justify-center gap-1 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200"
+            className="ui-key flex items-center justify-center gap-1 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/15 text-ink"
           >
-            <Shield className="w-3.5 h-3.5 text-rose-400" /> 隐私裁切区 ({project?.privacyZones.length ?? 0})
+            <Shield className="w-3.5 h-3.5 text-ink" /> 隐私裁切区 ({project?.privacyZones.length ?? 0})
           </button>
           <button
             onClick={() => setActiveModal('snapshots')}
-            className="flex items-center justify-center gap-1 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200"
+            className="ui-key flex items-center justify-center gap-1 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/15 text-ink"
           >
-            <History className="w-3.5 h-3.5 text-sky-400" /> 快照与回滚 ({project?.releases.length ?? 0})
+            <History className="w-3.5 h-3.5 text-ink" /> 快照与回滚 ({project?.releases.length ?? 0})
           </button>
         </div>
         <button
           onClick={() => void handleExportSanitized()}
           disabled={busy}
-          className="w-full py-1.5 rounded bg-orange-600 hover:bg-orange-500 text-white font-medium"
+          className="ui-key h-8 w-full rounded-md bg-accent font-medium text-white hover:brightness-110"
         >
           导出脱敏足迹 (geojson + gpkg + 校验报告)
         </button>

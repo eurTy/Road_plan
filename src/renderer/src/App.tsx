@@ -27,6 +27,7 @@ import { ElevationChart, ElevationHeaderBadges } from './components/ElevationCha
 import { MapCanvas } from './components/MapCanvas'
 import { PlannerSidebar } from './components/PlannerSidebar'
 import { SearchBox } from './components/SearchBox'
+import { movablePanel, resetMapTools } from './components/movable-panel'
 import { useAppStore } from './store/useAppStore'
 import { isValidXyzUrl } from '@shared/map-style'
 
@@ -55,6 +56,7 @@ export const App: React.FC = () => {
   const showElevationDrawer = useAppStore((s) => s.showElevationDrawer)
   const showHeatmapOverlay = useAppStore((s) => s.showHeatmapOverlay)
   const showAlternatives = useAppStore((s) => s.showRouteAlternatives)
+  const alternativesAction = showAlternatives ? '隐藏备选' : '显示备选'
   const hasAlternatives = useAppStore((s) => s.legs.some((leg) =>
     !leg.isPending && !leg.isDirectFallback && Boolean(leg.review?.alternatives?.length)))
   const toggleLayer = useAppStore((s) => s.toggleLayer)
@@ -109,51 +111,37 @@ export const App: React.FC = () => {
   const isDark = theme === 'dark'
 
   return (
-    <div
-      className={`w-screen h-screen flex flex-col overflow-hidden ${
-        isDark ? 'bg-[#1e1f22] text-neutral-100' : 'bg-[#2c2e33] text-neutral-100'
-      }`}
-    >
+    <div data-theme={theme} className="flex h-screen w-screen flex-col overflow-hidden bg-workspace text-ink">
       {/* Top Studio Header */}
-      <header
-        className={`h-12 px-3 flex items-center justify-between border-b shrink-0 ${
-          isDark ? 'bg-[#262729] border-neutral-700/80' : 'bg-[#323438] border-neutral-600'
-        }`}
-      >
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2 font-semibold text-sm tracking-tight">
-            <Compass className="w-5 h-5 text-emerald-400" />
-            <span>RoadPlan Studio</span>
-            <span className="text-[11px] font-normal text-neutral-400 hidden sm:inline">迹路工作台</span>
+      <header className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-white/[0.07] px-3 py-1.5">
+        <div className="flex shrink-0 items-center gap-3 xl:gap-5">
+          <div className="flex items-center gap-2 text-sm font-semibold tracking-tight">
+            <Compass size={18} />
+            <span className="hidden lg:inline">RoadPlan Studio</span>
+            <span className="hidden text-[11px] font-normal text-muted xl:inline">迹路工作台</span>
           </div>
 
           {/* Dual-Mode Switcher */}
-          <div className="flex items-center bg-neutral-900/80 p-0.5 rounded-lg border border-neutral-700 text-xs">
+          <nav className="ui-segmented" aria-label="工作区">
             <button
               onClick={() => setMode('planner')}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded-md font-medium transition ${
-                mode === 'planner'
-                  ? 'bg-emerald-600 text-white shadow'
-                  : 'text-neutral-400 hover:text-neutral-200'
-              }`}
+              aria-pressed={mode === 'planner'}
+              className="px-3 aria-pressed:[&>svg]:text-[#50cb9d]"
             >
               <Route className="w-3.5 h-3.5" /> 路书规划
             </button>
             <button
               onClick={() => setMode('footprint')}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded-md font-medium transition ${
-                mode === 'footprint'
-                  ? 'bg-orange-600 text-white shadow'
-                  : 'text-neutral-400 hover:text-neutral-200'
-              }`}
+              aria-pressed={mode === 'footprint'}
+              className="px-3 aria-pressed:[&>svg]:text-[#50cb9d]"
             >
               <Layers className="w-3.5 h-3.5" /> 历史足迹台账
             </button>
-          </div>
+          </nav>
         </div>
 
         {/* Center/Right Controls */}
-        <div className="flex items-center gap-2 text-xs">
+        <div className="flex min-w-0 items-center gap-1 text-xs max-lg:flex-1 max-lg:justify-end">
           {/* GPKG Project Actions */}
           <button
             onClick={async () => {
@@ -164,11 +152,12 @@ export const App: React.FC = () => {
               }
             }}
             title={project?.filePath ?? '打开 GeoPackage'}
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200"
+            className="ui-tool"
           >
-            <FolderOpen className="w-3.5 h-3.5 text-sky-400" /> 打开 .gpkg
+            <FolderOpen size={15} /><span className="max-lg:sr-only">打开 .gpkg</span>
           </button>
           <button
+            title="新建主档"
             onClick={async () => {
               const res = await window.roadplan.createProjectDialog()
               if (res) {
@@ -176,26 +165,28 @@ export const App: React.FC = () => {
                 pushToast(`已新建主档 ${res.filePath}`, 'success')
               }
             }}
-            className="flex items-center gap-1 px-2 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200"
+            className="ui-tool"
           >
-            <PlusSquare className="w-3.5 h-3.5 text-emerald-400" /> 新建
+            <PlusSquare size={15} /><span className="max-lg:sr-only">新建</span>
           </button>
 
           {/* Basemap Switcher */}
-          <div className="flex items-center gap-1 bg-neutral-800 border border-neutral-700 rounded px-2 py-1">
-            <MapIcon className="w-3.5 h-3.5 text-neutral-400" />
+          <div className="relative mx-1 flex h-7 min-w-28 items-center rounded-md border border-white/[0.07] bg-panel hover:bg-hover">
+            <MapIcon size={14} className="pointer-events-none absolute left-2 text-muted" />
             <select
               aria-label="底图"
               value={basemapId}
               onChange={(e) => setBasemapId(e.target.value as BasemapId)}
-              className="bg-transparent text-xs text-neutral-200 focus-visible:outline focus-visible:outline-sky-400"
+              title={BASEMAPS[basemapId].name}
+              className="h-full min-w-0 appearance-none rounded-md bg-transparent px-7 text-xs [field-sizing:content]"
             >
               {(Object.keys(BASEMAPS) as BasemapId[]).map((id) => (
-                <option key={id} value={id} className="bg-neutral-800 text-neutral-100">
+                <option key={id} value={id} className="bg-panel text-ink">
                   {BASEMAPS[id].name}
                 </option>
               ))}
             </select>
+            <ChevronDown size={13} className="pointer-events-none absolute right-2 text-muted" />
           </div>
 
           {basemapId === 'custom' && (
@@ -206,21 +197,22 @@ export const App: React.FC = () => {
               value={customTileUrl}
               onChange={(e) => setCustomTileUrl(e.target.value)}
               placeholder="输入 XYZ 瓦片 URL..."
-              className="w-44 bg-neutral-800 border border-neutral-700 rounded px-2 py-1 text-xs"
+              className="h-7 w-32 min-w-24 rounded-md border border-white/[0.07] bg-panel px-2 text-xs xl:w-44"
             />
           )}
 
           <button
             onClick={() => setActiveModal('local-routing')}
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-200"
+            title="算路与缓存"
+            className="ui-tool"
           >
-            <Cpu className="w-3.5 h-3.5 text-emerald-400" /> 算路与缓存
+            <Cpu size={15} /><span className="max-lg:sr-only">算路与缓存</span>
           </button>
 
           <button
             onClick={toggleTheme}
             title="切换深/浅灰界面亮度"
-            className="p-1.5 rounded bg-neutral-700/80 hover:bg-neutral-600/80 text-neutral-300"
+            className="ui-icon-btn"
           >
             {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
           </button>
@@ -230,15 +222,11 @@ export const App: React.FC = () => {
       {/* Main Split Body */}
       <div className="flex-1 flex min-h-0">
         {/* Left Workbench Sidebar */}
-        <aside
-          className={`w-80 shrink-0 border-r text-neutral-100 flex flex-col min-h-0 ${
-            isDark ? 'bg-[#262729] border-neutral-700/80' : 'bg-[#323438] border-neutral-600'
-          }`}
-        >
+        <aside className="flex min-h-0 w-[312px] shrink-0 flex-col border-r border-white/[0.07] xl:w-[336px]">
           {mode === 'planner' ? (
             <PlannerSidebar />
           ) : (
-            <Suspense fallback={<div className="p-3 text-xs text-neutral-400">加载足迹台账...</div>}>
+            <Suspense fallback={<div className="p-3 text-xs text-muted">加载足迹台账…</div>}>
               <FootprintSidebar />
             </Suspense>
           )}
@@ -246,29 +234,23 @@ export const App: React.FC = () => {
 
         {/* Right Map + Elevation Area */}
         <main className="flex-1 flex flex-col min-w-0 relative">
-          <div className="flex-1 relative min-h-0">
+          <div data-map-surface="" className="flex-1 relative min-h-0">
             <MapCanvas />
             <SearchBox />
 
             {/* Floating Layer Controls (Top-Left of Map) */}
-            <div data-map-toolbar="" className="absolute top-3 left-3 z-10 flex flex-col items-start gap-1.5">
+            <div ref={movablePanel} data-map-widget="layers" data-map-toolbar="" className="pointer-events-none absolute top-3 left-3 z-[25] flex max-h-[calc(100%-24px)] flex-col items-start gap-2 max-md:top-14 max-md:z-10 max-md:max-h-[calc(100%-68px)] [&>*]:pointer-events-auto">
               <button
+                data-move-handle=""
                 onClick={() => setShowLayerMenu(!showLayerMenu)}
-                className="px-2.5 py-1.5 rounded-lg bg-[#262729]/95 backdrop-blur border border-neutral-700 text-xs font-medium text-neutral-200 shadow-lg flex items-center gap-1.5"
+                aria-expanded={showLayerMenu}
+                aria-label="图层叠加控制" title="图层叠加控制"
+                className="ui-glass ui-map-tool"
               >
-                <Layers className="w-3.5 h-3.5 text-orange-400" /> 图层叠加控制
+                <Layers size={17} aria-hidden="true" />
               </button>
-              {mode === 'planner' && hasAlternatives && (
-                <button type="button" data-testid="toggle-route-alternatives"
-                  onClick={() => toggleLayer('showRouteAlternatives')}
-                  className="flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-[#262729]/95 px-2.5 py-1.5 text-xs font-medium text-neutral-200 shadow-lg hover:bg-neutral-700 focus-visible:outline-2">
-                  {showAlternatives ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
-                  {showAlternatives ? '隐藏备选' : '显示备选'}
-                </button>
-              )}
-
               {showLayerMenu && (
-                <div className="p-2.5 rounded-lg bg-[#262729]/95 backdrop-blur border border-neutral-700 text-xs space-y-2 shadow-xl w-64">
+                <div className={`ui-glass min-h-0 w-64 space-y-1.5 overflow-y-auto overscroll-contain p-3 text-xs [&>label]:min-h-6 ${mode === 'planner' && hasAlternatives ? 'mt-11' : ''}`}>
                   <label className="flex items-center justify-between cursor-pointer">
                     <span>正式足迹底图</span>
                     <input
@@ -309,7 +291,7 @@ export const App: React.FC = () => {
                       onChange={() => toggleLayer('showLegend')}
                     />
                   </label>
-                  <div className="pt-1.5 border-t border-neutral-700/80 space-y-1.5">
+                  <div className="space-y-1.5 border-t border-white/[0.07] pt-2">
                     <button
                       onClick={() => {
                         const mapObj = (
@@ -335,7 +317,7 @@ export const App: React.FC = () => {
                         })
                         pushToast('已同步当前视野打开 Strava 官方全球热图窗口（登录后可看街道级骑友热力）', 'info')
                       }}
-                      className="w-full py-1.5 px-2 rounded bg-blue-600 hover:bg-blue-500 text-white font-medium text-[11px] transition"
+                      className="ui-tool w-full bg-white/[0.07] hover:bg-white/15"
                     >
                       联动打开 Strava 官方全球热图
                     </button>
@@ -346,17 +328,34 @@ export const App: React.FC = () => {
                         value={heatmapTileUrl}
                         onChange={(e) => setHeatmapTileUrl(e.target.value)}
                         placeholder="自定义热图 XYZ URL (选填)"
-                        className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-[10px] text-neutral-200 focus:outline-none focus:border-blue-500"
+                        className="w-full rounded-md border border-white/15 bg-black/20 px-2 py-1 text-xs"
                       />
                     )}
+                    <button type="button" className="ui-tool w-full"
+                      onClick={(e) => {
+                        resetMapTools(e.currentTarget)
+                        setShowLayerMenu(false)
+                      }}>
+                      恢复地图控件位置
+                    </button>
                   </div>
                 </div>
               )}
             </div>
+            {mode === 'planner' && hasAlternatives && (
+              <div ref={movablePanel} data-map-widget="alternatives" data-map-toolbar="" className="absolute top-14 left-3 z-20 max-md:top-[100px] max-md:z-10">
+                <button type="button" data-testid="toggle-route-alternatives" data-move-handle=""
+                  aria-label={alternativesAction} title={alternativesAction}
+                  onClick={() => toggleLayer('showRouteAlternatives')}
+                  className="ui-glass ui-map-tool">
+                  {showAlternatives ? <EyeOff size={17} aria-hidden="true" /> : <Eye size={17} aria-hidden="true" />}
+                </button>
+              </div>
+            )}
 
             {/* Section 9 Legend (Bottom-Left of Map) */}
             {showLegend && (hasFootprints || hasDrafts) && (
-              <div className="absolute bottom-3 left-3 z-10 p-2.5 rounded-lg bg-[#262729]/92 backdrop-blur border border-neutral-700 text-[11px] text-neutral-200 shadow-lg space-y-1 pointer-events-none">
+              <div ref={movablePanel} data-map-widget="legend" data-move-handle="" className="ui-glass absolute bottom-3 left-3 z-10 space-y-1 p-2.5 text-[11px]">
                 {hasFootprints && <div className="flex items-center gap-1.5">
                   <span>足迹</span>
                   <span className="w-3 h-1 rounded bg-orange-600 opacity-[0.625]" /> 1 次
@@ -371,23 +370,18 @@ export const App: React.FC = () => {
             )}
 
             {/* Toast Notifications */}
-            <div className="absolute top-3 right-14 z-20 flex flex-col gap-1.5 max-w-sm">
+            <div ref={movablePanel} data-map-widget="notifications" aria-live="polite" className="absolute top-14 right-16 z-20 flex max-w-[min(24rem,calc(100%-76px))] flex-col gap-1.5 xl:top-3 xl:max-w-[min(24rem,calc(100%-650px))]">
               {toasts.map((t) => (
-                <div
+                <button
                   key={t.id}
+                  data-move-handle=""
+                  title="关闭提示"
                   onClick={() => dismissToast(t.id)}
-                  className={`px-3 py-2 rounded-lg text-xs shadow-lg border cursor-pointer backdrop-blur ${
-                    t.type === 'error'
-                      ? 'bg-rose-950/90 border-rose-700 text-rose-200'
-                      : t.type === 'warning'
-                        ? 'bg-amber-950/90 border-amber-700 text-amber-200'
-                        : t.type === 'success'
-                          ? 'bg-emerald-950/90 border-emerald-700 text-emerald-200'
-                          : 'bg-[#262729]/95 border-neutral-700 text-neutral-200'
-                  }`}
+                  className="ui-glass flex items-start gap-2 px-3 py-2 text-left text-xs leading-5 [overflow-wrap:anywhere]"
                 >
+                  <span aria-hidden="true" className={`ui-dot mt-[7px] ${t.type === 'error' ? 'is-danger' : t.type === 'warning' ? 'is-warning' : ''}`} />
                   {t.message}
-                </div>
+                </button>
               ))}
             </div>
           </div>
@@ -395,20 +389,19 @@ export const App: React.FC = () => {
           {/* Collapsible Elevation Drawer (Planner Mode) */}
           {mode === 'planner' && (
             <div
-              className={`border-t transition-all shrink-0 ${
-                isDark ? 'bg-[#262729] border-neutral-700/80' : 'bg-[#323438] border-neutral-600'
-              } ${showElevationDrawer ? 'h-40' : 'h-8'}`}
+              className={`shrink-0 border-t border-white/[0.07] bg-workspace ${showElevationDrawer ? 'h-40' : 'h-8'}`}
             >
-              <div className="h-8 px-3 flex items-center justify-between gap-2 border-b border-neutral-700/70 text-xs relative">
+              <div className="relative flex h-8 items-center justify-between gap-2 px-3 text-xs">
                 <div className="flex items-center gap-2 min-w-0 flex-1">
-                  <span className="font-medium text-neutral-300 shrink-0">
+                  <span className="shrink-0 font-medium text-ink">
                     海拔与坡度
                   </span>
                   <ElevationHeaderBadges />
                 </div>
                 <button
                   onClick={() => toggleLayer('showElevationDrawer')}
-                  className="text-neutral-400 hover:text-white flex items-center gap-1 shrink-0"
+                  aria-expanded={showElevationDrawer}
+                  className="ui-tool text-muted"
                 >
                   {showElevationDrawer ? (
                     <>

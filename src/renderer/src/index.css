@@ -1,7 +1,22 @@
 @import "tailwindcss";
 @import "maplibre-gl/dist/maplibre-gl.css";
 
+@theme {
+  --color-workspace: #141518;
+  --color-panel: #1d1f23;
+  --color-hover: #272a30;
+  --color-ink: #f3f4f6;
+  --color-muted: #959ba6;
+  --color-accent: #05815d;
+}
+
 @layer base {
+  :root {
+    --map-glass: rgb(10 14 20 / 0.64);
+    --map-glass-hover: rgb(10 14 20 / 0.74);
+    --map-blur: blur(8px) saturate(125%);
+  }
+
   html,
   body,
   #root {
@@ -10,11 +25,196 @@
     margin: 0;
     padding: 0;
     font-family: "Inter", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+    color-scheme: dark;
+    font-variant-numeric: tabular-nums;
+    accent-color: #c6cbd3;
+  }
+
+  [data-theme="light"] {
+    --color-workspace: #26292e;
+    --color-panel: #30343a;
+    --color-hover: #41464e;
+    --color-muted: #bac0ca;
+  }
+
+  :where(button:enabled, select:enabled, summary, input[type=checkbox]:enabled) {
+    cursor: pointer;
+  }
+
+  :where(button:disabled, select:disabled) {
+    cursor: not-allowed;
+  }
+
+  :where(button, input, select, textarea, summary, a):focus-visible {
+    outline: 2px solid #e2e5ea;
+    outline-offset: -2px;
+  }
+
+  :where(input, textarea)::placeholder {
+    color: var(--color-muted);
+  }
+
+  :where(.lucide) {
+    flex-shrink: 0;
+    stroke-width: 1.75;
   }
 }
 
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
+@layer components {
+  .ui-icon-btn, .ui-tool {
+    @apply inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md text-muted;
+    transition: color 120ms ease-out, background-color 120ms ease-out, box-shadow 120ms ease-out;
+  }
+
+  .ui-icon-btn {
+    @apply size-7;
+  }
+
+  .ui-tool {
+    @apply h-7 px-2 text-xs text-ink/85 whitespace-nowrap;
+  }
+
+  .ui-icon-btn:enabled:hover, .ui-icon-btn[aria-pressed=true], .ui-tool:enabled:hover {
+    @apply bg-hover text-ink;
+    box-shadow: inset 0 1px rgb(255 255 255 / 0.08), 0 1px 2px rgb(0 0 0 / 0.18);
+  }
+
+  .ui-icon-btn:disabled, .ui-tool:disabled {
+    opacity: 0.35;
+  }
+
+  .ui-segmented {
+    @apply flex items-stretch gap-0.5 rounded-lg border border-white/[0.07] bg-black/20 p-0.5 text-xs;
+    box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.18);
+  }
+
+  .ui-segmented > button {
+    @apply inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2 text-muted;
+    min-height: 24px;
+  }
+
+  .ui-segmented > button:enabled:not([aria-pressed=true]):hover {
+    @apply text-ink bg-white/[0.04];
+  }
+
+  .ui-segmented > button[aria-pressed=true] {
+    @apply bg-hover text-ink font-medium;
+  }
+
+  .ui-edit-tools > button {
+    @apply relative grid h-7 place-items-center rounded text-ink/75 transition-colors hover:enabled:text-ink disabled:opacity-35;
+  }
+
+  .ui-edit-tools > button[aria-pressed=true] {
+    @apply text-ink;
+  }
+
+  .ui-edit-tools > button[aria-pressed=true]::after {
+    content: "";
+    @apply absolute bottom-0 h-px w-4 bg-current;
+  }
+
+  /* Keep the raised edge inside the hit area so pressing never displaces text. */
+  .ui-key, .ui-segmented > button[aria-pressed=true] {
+    background-image: linear-gradient(rgb(255 255 255 / 0.055), transparent 90%);
+    box-shadow: inset 0 1px rgb(255 255 255 / 0.1), inset 0 0 0 1px rgb(255 255 255 / 0.055),
+      0 1px 2px rgb(0 0 0 / 0.28);
+    transition: background-color 120ms ease-out, box-shadow 100ms ease-out;
+  }
+
+  .ui-segmented > button:enabled:active, .ui-icon-btn:enabled:active, .ui-tool:enabled:active,
+  .ui-key:enabled:active, .ui-map-tool:enabled:active {
+    background-image: linear-gradient(rgb(0 0 0 / 0.12), transparent);
+    box-shadow: inset 0 1px 3px rgb(0 0 0 / 0.4), 0 1px rgb(255 255 255 / 0.05);
+    transition-duration: 50ms;
+  }
+
+  .ui-dot {
+    @apply inline-block shrink-0 size-1.5 rounded-full bg-muted;
+  }
+
+  .ui-dot.is-warning { background: #e2ad5d; }
+  .ui-dot.is-danger { background: #ed8383; }
+
+  .ui-glass {
+    --color-muted: #e3e7ed;
+    --color-hover: rgb(0 0 0 / 0.18);
+    @apply rounded-lg border border-white/20 text-white;
+    background-color: var(--map-glass);
+    backdrop-filter: var(--map-blur);
+    box-shadow: 0 2px 7px rgb(0 0 0 / 0.12);
+  }
+
+  .ui-map-tool {
+    @apply grid size-9 shrink-0 place-items-center transition-colors;
+    background-color: rgb(10 14 20 / 0.55);
+  }
+
+  .ui-map-tool:hover, .ui-map-tool[aria-expanded=true] {
+    background-color: var(--map-glass-hover);
+  }
+}
+
+/* Only the handle captures dragging. Inputs, links and the compass keep their gestures. */
+[data-move-handle]:not(:disabled) {
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+[data-moving], .maplibregl-ctrl-container > div:has([data-moving]) {
+  z-index: 40;
+}
+[data-moving] [data-move-handle], [data-moving][data-move-handle] {
+  cursor: grabbing;
+}
+
+/* Keep native map controls on the same surface as the search and layers tools. */
+.maplibregl-map .maplibregl-ctrl-group,
+.maplibregl-map .maplibregl-ctrl-attrib,
+.maplibregl-map .maplibregl-ctrl-scale {
+  color: white;
+  background-color: var(--map-glass);
+  backdrop-filter: var(--map-blur);
+}
+.maplibregl-map .maplibregl-ctrl-group {
+  @apply rounded-lg border border-white/20;
+  box-shadow: 0 2px 7px rgb(0 0 0 / 0.12);
+}
+.maplibregl-map .maplibregl-ctrl-group button {
+  width: 34px;
+  height: 34px;
+  color: inherit;
+  border-color: rgb(255 255 255 / 0.07);
+}
+.maplibregl-map .maplibregl-ctrl-group button:hover {
+  background-color: rgb(0 0 0 / 0.18);
+}
+.maplibregl-map .maplibregl-ctrl-group button:active {
+  box-shadow: inset 0 2px 4px rgb(0 0 0 / 0.35);
+}
+.maplibregl-ctrl-group .maplibregl-ctrl-icon,
+.maplibregl-ctrl-attrib-button {
+  filter: invert(1);
+}
+.maplibregl-map .maplibregl-ctrl-attrib a {
+  color: inherit;
+}
+.maplibregl-map .maplibregl-ctrl-top-right .maplibregl-ctrl {
+  margin: 12px 12px 0 0;
+}
+.maplibregl-map .maplibregl-ctrl-scale {
+  font-family: inherit;
+  border-width: 1px;
+  border-color: rgb(255 255 255 / 0.7);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 /* Custom thin scrollbars for sidebars */

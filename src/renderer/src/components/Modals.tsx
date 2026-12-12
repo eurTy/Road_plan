@@ -8,6 +8,7 @@ import { CheckCircle2, Cpu, Download, History, Shield, Trash2, X } from 'lucide-
 import { canPrepareRoutingCoverage } from '@shared/route-choices'
 import type { LocalRoutingStatus, PrivacyZone, RoutingCacheLimitMiB } from '@shared/types'
 import { OnlineProbe } from './RoutingDetails'
+import { movablePanel } from './movable-panel'
 import { useAppStore } from '../store/useAppStore'
 
 export const Modals: React.FC = () => {
@@ -34,6 +35,15 @@ export const Modals: React.FC = () => {
   const [tileStatusError, setTileStatusError] = useState(false)
   const [routingBusy, setRoutingBusy] = useState(false)
   const [backupDraft, setBackupDraft] = useState<string>()
+  const dialog = React.useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const element = dialog.current
+    if (!element) return
+    element.showModal()
+    const release = movablePanel(element)
+    return () => { release?.(); element.close() }
+  }, [activeModal])
+
   useEffect(() => {
     if (activeModal !== 'local-routing') {
       setBackupDraft(undefined)
@@ -95,286 +105,286 @@ export const Modals: React.FC = () => {
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-xl bg-[#262729] border border-neutral-700 rounded-xl shadow-2xl overflow-hidden text-xs">
-        <div className="flex items-center justify-between px-4 py-3 border-b border-neutral-700/80">
-          <div className="font-semibold text-sm flex items-center gap-2">
-            {activeModal === 'privacy' && (
-              <>
-                <Shield className="w-4 h-4 text-rose-400" /> 隐私区配置与整段几何裁切
-              </>
-            )}
-            {activeModal === 'snapshots' && (
-              <>
-                <History className="w-4 h-4 text-sky-400" /> GeoPackage 版本快照与 SHA-256 回滚
-              </>
-            )}
-            {activeModal === 'local-routing' && (
-              <>
-                <Cpu className="w-4 h-4 text-emerald-400" /> 本地 BRouter 算路与缓存
-              </>
-            )}
-            {activeModal === 'audit' && (
-              <>
-                <CheckCircle2 className="w-4 h-4 text-emerald-400" /> 脱敏交付与校验报告
-              </>
-            )}
-          </div>
-          <button type="button" aria-label="关闭弹窗" onClick={() => setActiveModal('none')} className="text-slate-400 hover:text-white">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        <div className="p-4 max-h-[70vh] overflow-y-auto space-y-3">
+    <dialog ref={dialog} aria-labelledby="studio-dialog-title" onCancel={() => setActiveModal('none')}
+      className="m-auto w-full max-w-xl overflow-hidden rounded-xl border border-white/[0.07] bg-workspace text-xs text-ink shadow-2xl backdrop:bg-black/55 backdrop:backdrop-blur-sm">
+      <div data-move-handle="" className="flex items-center justify-between px-4 py-2 border-b border-white/[0.07]">
+        <h2 id="studio-dialog-title" className="font-semibold text-sm flex items-center gap-2">
           {activeModal === 'privacy' && (
             <>
-              <div className="p-2.5 rounded bg-neutral-900/70 border border-neutral-700/80 space-y-2">
-                <div className="font-medium text-neutral-300">新增圆形隐私区（导出时整段裁切并留白）</div>
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    value={zoneName}
-                    onChange={(e) => setZoneName(e.target.value)}
-                    placeholder="区域名称"
-                    className="bg-neutral-800 border border-neutral-700 rounded px-2 py-1"
-                  />
-                  <input
-                    value={zoneRadius}
-                    onChange={(e) => setZoneRadius(e.target.value)}
-                    placeholder="半径 (m)"
-                    className="bg-neutral-800 border border-neutral-700 rounded px-2 py-1 tabular-nums"
-                  />
-                  <input
-                    value={zoneLon}
-                    onChange={(e) => setZoneLon(e.target.value)}
-                    placeholder="经度 WGS-84"
-                    className="bg-neutral-800 border border-neutral-700 rounded px-2 py-1 tabular-nums"
-                  />
-                  <input
-                    value={zoneLat}
-                    onChange={(e) => setZoneLat(e.target.value)}
-                    placeholder="纬度 WGS-84"
-                    className="bg-neutral-800 border border-neutral-700 rounded px-2 py-1 tabular-nums"
-                  />
-                </div>
-                <div className="flex gap-2">
-                  <button
-                    onClick={() => void handleSaveCircleZone()}
-                    className="flex-1 py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-medium"
-                  >
-                    添加圆形隐私区
-                  </button>
-                  <button
-                    onClick={() => {
-                      setDrawingPrivacyPolygon(true)
-                      setActiveModal('none')
-                      pushToast('请在地图上点击绘制多边形隐私区（双击闭合）', 'info')
-                    }}
-                    className="flex-1 py-1.5 rounded bg-neutral-700 hover:bg-neutral-600 text-neutral-200 font-medium"
-                  >
-                    在地图上手绘多边形隐私区
-                  </button>
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                {(project?.privacyZones ?? []).map((z) => (
-                  <div
-                    key={z.zoneId}
-                    className="flex items-center justify-between p-2 rounded bg-neutral-800/70 border border-neutral-700"
-                  >
-                    <div>
-                      <div className="font-medium text-neutral-200">{z.name}</div>
-                      <div className="text-[11px] text-neutral-400">
-                        {z.shapeType === 'circle' ? `圆形 · 半径 ${z.radiusM} m` : `多边形 · ${z.coordinates.length} 顶点`}
-                      </div>
-                    </div>
-                    <button
-                      onClick={async () => {
-                        setProject(await window.roadplan.deletePrivacyZone(z.zoneId))
-                      }}
-                      className="text-neutral-400 hover:text-rose-400 p-1"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                ))}
-              </div>
+              <Shield className="w-4 h-4 text-ink" /> 隐私区配置与整段几何裁切
             </>
           )}
-
           {activeModal === 'snapshots' && (
             <>
-              <div className="flex gap-2">
-                <input
-                  value={snapNote}
-                  onChange={(e) => setSnapNote(e.target.value)}
-                  placeholder="快照备注（如：完成朝阳段辅路核验）"
-                  className="flex-1 bg-neutral-900 border border-neutral-700 rounded px-2.5 py-1.5"
-                />
-                <button
-                  onClick={async () => {
-                    setBusy(true)
-                    try {
-                      setProject(await window.roadplan.createSnapshot(snapNote))
-                      setSnapNote('')
-                      pushToast('已创建 SHA-256 校验快照', 'success')
-                    } finally {
-                      setBusy(false)
-                    }
-                  }}
-                  disabled={busy}
-                  className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white font-medium"
-                >
-                  创建快照
-                </button>
-              </div>
-              <div className="space-y-1.5">
-                {(project?.releases ?? []).map((r) => (
-                  <div
-                    key={r.releaseId}
-                    className="p-2.5 rounded bg-neutral-900/70 border border-neutral-700/80 flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-medium text-neutral-200 truncate">{r.note}</div>
-                      <div className="text-[10px] text-neutral-400 tabular-nums">
-                        {r.acceptedSegmentsCount} 段 · {(r.acceptedLengthM / 1000).toFixed(2)} km · SHA:{' '}
-                        {r.fileSha256.slice(0, 12)}...
-                      </div>
-                    </div>
-                    <button
-                      onClick={async () => {
-                        setBusy(true)
-                        try {
-                          setProject(await window.roadplan.rollbackSnapshot(r.releaseId))
-                          pushToast('已校验 SHA-256 并回滚到该版本（已保留撤回锁）', 'success')
-                        } catch (err) {
-                          pushToast((err as Error).message, 'error')
-                        } finally {
-                          setBusy(false)
-                        }
-                      }}
-                      disabled={busy}
-                      className="px-2.5 py-1 rounded bg-neutral-700 hover:bg-amber-600 hover:text-neutral-950 font-medium shrink-0"
-                    >
-                      回滚此版
-                    </button>
-                  </div>
-                ))}
-              </div>
+              <History className="w-4 h-4 text-ink" /> GeoPackage 版本快照与 SHA-256 回滚
             </>
           )}
-
           {activeModal === 'local-routing' && (
-            <div className="space-y-3">
-              <div className="space-y-1.5 rounded border border-neutral-700/80 bg-neutral-900/70 p-3">
-                <div data-testid="local-road-map-status" role="status"
-                  className={localRouting?.state === 'ready' ? 'text-emerald-400' : 'text-amber-300'}>
-                  {localRouting ? {
-                    ready: localRouting.running ? '本地引擎正在运行' : '本地引擎就绪',
-                    missing: '尚无本地瓦片',
-                    invalid: '本地 BRouter 资源不完整',
-                    unavailable: '内置 Java 运行时不可用'
-                  }[localRouting.state] : tileStatusError ? '无法读取本地状态' : '正在读取路网…'}
-                </div>
-                {localRouting?.segments && <div className="space-y-0.5">
-                  <p className="text-neutral-200">内置 {localRouting.segments.bundled.length} 块</p>
-                  {localRouting.segments.bundled.length > 0 && <p className="break-words text-neutral-400">
-                    {localRouting.segments.bundled.join('、')}
-                  </p>}
-                  {!cache && <p className="text-neutral-200">已缓存 {localRouting.segments.cached.length} 块</p>}
-                </div>}
-                <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer"
-                  className="text-sky-300 hover:underline">© OpenStreetMap contributors</a>
+            <>
+              <Cpu className="w-4 h-4 text-ink" /> 本地 BRouter 算路与缓存
+            </>
+          )}
+          {activeModal === 'audit' && (
+            <>
+              <CheckCircle2 className="w-4 h-4 text-ink" /> 脱敏交付与校验报告
+            </>
+          )}
+        </h2>
+        <button type="button" aria-label="关闭弹窗" onClick={() => setActiveModal('none')} className="ui-icon-btn">
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      <div className="p-4 max-h-[74vh] overflow-y-auto overscroll-contain space-y-3">
+        {activeModal === 'privacy' && (
+          <>
+            <div className="p-2.5 rounded-md bg-panel border border-white/[0.07] space-y-2">
+              <div className="font-medium text-ink">新增圆形隐私区（导出时整段裁切并留白）</div>
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  aria-label="区域名称" value={zoneName}
+                  onChange={(e) => setZoneName(e.target.value)}
+                  placeholder="区域名称"
+                  className="bg-workspace border border-white/[0.07] rounded-md px-2 py-1"
+                />
+                <input
+                  aria-label="半径 (m)" value={zoneRadius}
+                  onChange={(e) => setZoneRadius(e.target.value)}
+                  placeholder="半径 (m)"
+                  className="bg-workspace border border-white/[0.07] rounded-md px-2 py-1 tabular-nums"
+                />
+                <input
+                  aria-label="经度 WGS-84" value={zoneLon}
+                  onChange={(e) => setZoneLon(e.target.value)}
+                  placeholder="经度 WGS-84"
+                  className="bg-workspace border border-white/[0.07] rounded-md px-2 py-1 tabular-nums"
+                />
+                <input
+                  aria-label="纬度 WGS-84" value={zoneLat}
+                  onChange={(e) => setZoneLat(e.target.value)}
+                  placeholder="纬度 WGS-84"
+                  className="bg-workspace border border-white/[0.07] rounded-md px-2 py-1 tabular-nums"
+                />
               </div>
-              <form className="space-y-1.5 rounded border border-neutral-700/80 bg-neutral-900/70 p-3" onSubmit={(event) => {
-                event.preventDefault()
-                void runRoutingAction(() => window.roadplan.setOnlineRoutingBackup(backupUrl.trim())).then((saved) => {
-                  if (saved) setBackupDraft(undefined)
-                })
-              }}>
-                <label htmlFor="online-routing-backup" className="font-medium text-neutral-200">备用 BRouter 地址</label>
-                <div className="flex gap-2">
-                  <input id="online-routing-backup" type="url" value={backupUrl} disabled={routingBusy}
-                    onChange={(event) => setBackupDraft(event.target.value)}
-                    placeholder="https://routing.example.org/brouter" aria-describedby="online-routing-backup-help"
-                    className="min-w-0 flex-1 rounded border border-neutral-700 bg-neutral-800 px-2 py-1.5" />
-                  <button type="submit" disabled={routingBusy || backupUrl.trim() === (localRouting?.onlineBackupUrl ?? '')}
-                    className="shrink-0 rounded bg-neutral-700 px-2.5 py-1.5 text-neutral-200 hover:bg-neutral-600 disabled:opacity-50">
-                    保存地址
+              <div className="flex gap-2">
+                <button
+                  onClick={() => void handleSaveCircleZone()}
+                  className="ui-key flex-1 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/15 text-white font-medium"
+                >
+                  添加圆形隐私区
+                </button>
+                <button
+                  onClick={() => {
+                    setDrawingPrivacyPolygon(true)
+                    setActiveModal('none')
+                    pushToast('请在地图上点击绘制多边形隐私区（双击闭合）', 'info')
+                  }}
+                  className="ui-key flex-1 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/15 text-ink font-medium"
+                >
+                  在地图上手绘多边形隐私区
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              {(project?.privacyZones ?? []).map((z) => (
+                <div
+                  key={z.zoneId}
+                  className="flex items-center justify-between p-2 rounded-md bg-workspace border border-white/[0.07]"
+                >
+                  <div>
+                    <div className="font-medium text-ink">{z.name}</div>
+                    <div className="text-[11px] text-muted">
+                      {z.shapeType === 'circle' ? `圆形 · 半径 ${z.radiusM} m` : `多边形 · ${z.coordinates.length} 顶点`}
+                    </div>
+                  </div>
+                  <button
+                    onClick={async () => {
+                      setProject(await window.roadplan.deletePrivacyZone(z.zoneId))
+                    }}
+                    aria-label={`删除隐私区 ${z.name}`} className="ui-icon-btn"
+                  >
+                    <Trash2 className="w-4 h-4" />
                   </button>
                 </div>
-                <p id="online-routing-backup-help" className="text-neutral-400">支持社区 BRouter 服务，留空关闭备用服务。</p>
-              </form>
-              {localRouting?.online && <OnlineProbe key={localRouting.online.backupUrl ?? ''}
-                online={localRouting.online} disabled={routingBusy} />}
-              {cache && <div className="space-y-2 rounded border border-neutral-700/80 bg-neutral-900/70 p-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="font-medium tabular-nums text-neutral-200">非内置缓存 {formatCacheSize(cache.usageBytes)}</p>
-                  <label className="flex items-center gap-1.5 text-neutral-300">
-                    容量上限
-                    <select value={cache.limitMiB} disabled={routingBusy}
-                      onChange={(event) => {
-                        const limit = Number(event.target.value) as RoutingCacheLimitMiB
-                        void runRoutingAction(() => window.roadplan.setTileCacheLimit(limit))
-                      }} className="rounded border border-neutral-700 bg-neutral-800 px-1.5 py-1">
-                      <option value={512}>512 MiB</option>
-                      <option value={1024}>1 GiB</option>
-                      <option value={2048}>2 GiB</option>
-                    </select>
-                  </label>
-                </div>
-                {cache.entries.length ? <ul className="max-h-36 divide-y divide-neutral-700/60 overflow-y-auto">
-                  {cache.entries.map((entry) => <li key={entry.name} className="flex items-center justify-between gap-2 py-1.5">
-                    <span className="min-w-0 break-words text-neutral-200">{entry.name}</span>
-                    <div className="flex shrink-0 items-center gap-2 text-neutral-400">
-                      <span className="tabular-nums">{formatCacheSize(entry.sizeBytes)}</span>
-                      {entry.active ? <span>使用中</span> : <button type="button" disabled={routingBusy}
-                        aria-label={`删除 ${entry.name}`} onClick={() => void runRoutingAction(() => window.roadplan.deleteCachedTile(entry.name))}
-                        className="rounded p-1 hover:bg-neutral-800 hover:text-rose-300 disabled:opacity-50">
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>}
-                    </div>
-                  </li>)}
-                </ul> : <p className="text-neutral-400">暂无已下载瓦片。</p>}
-                <button type="button" disabled={routingBusy || !cache.entries.some((entry) => !entry.active)}
-                  onClick={() => void runRoutingAction(() => window.roadplan.clearCachedTiles())}
-                  className="rounded bg-neutral-700 px-2.5 py-1.5 text-neutral-200 hover:bg-neutral-600 disabled:opacity-50">
-                  一键清理非内置缓存
-                </button>
-              </div>}
-              <p className="text-neutral-400">切换到本地算路时，缺少的 5° × 5° 路网瓦片会按需下载。</p>
-              {downloading && <p role="status" className="text-sky-300">正在下载瓦片。可在规划侧栏查看进度或取消。</p>}
-              {tileStatusError && localRouting && <p role="alert" className="text-rose-300">未能刷新瓦片状态，请重新打开算路与缓存。</p>}
-              {retryLegs.length > 0 && (
-                <button type="button" disabled={localRouting?.state === 'unavailable' || localRouting?.state === 'invalid'}
-                  data-testid="retry-local-coverage"
-                  className="flex items-center gap-1.5 rounded bg-emerald-700 px-3 py-1.5 text-white hover:bg-emerald-600 disabled:opacity-50"
-                  onClick={retryCoverage}>
-                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  {coverageLegId ? '重试本段算路' : '重试未接通的分段'}
-                </button>
-              )}
+              ))}
             </div>
-          )}
+          </>
+        )}
 
-          {activeModal === 'audit' && lastAuditReport && (
-            <div className="space-y-2 text-[11px]">
-              <div className="p-2.5 rounded bg-emerald-950/40 border border-emerald-800 text-emerald-200">
-                已严格按白名单导出脱敏足迹（仅含 2D 坐标与 kind / passes 属性）及完整校验报告。
-              </div>
-              <div className="space-y-1 bg-neutral-900/75 p-2.5 rounded border border-neutral-700/80 tabular-nums">
-                <div>正式线段：{lastAuditReport.acceptedSegmentsCount} 段</div>
-                <div>核验里程：{(lastAuditReport.verifiedLengthM / 1000).toFixed(2)} km</div>
-                <div>隐私裁切影响：{lastAuditReport.clippedSegmentsCount} 段</div>
-                <div className="truncate text-slate-400">GeoJSON: {lastAuditReport.geojsonPath}</div>
-                <div className="truncate text-slate-400">SHA-256: {lastAuditReport.geojsonSha256}</div>
-                <div className="truncate text-slate-400">校验报告: {lastAuditReport.reportPath}</div>
-              </div>
+        {activeModal === 'snapshots' && (
+          <>
+            <div className="flex gap-2">
+              <input
+                aria-label="快照备注" value={snapNote}
+                onChange={(e) => setSnapNote(e.target.value)}
+                placeholder="快照备注（如：完成朝阳段辅路核验）"
+                className="flex-1 bg-panel border border-white/[0.07] rounded-md px-2.5 py-1.5"
+              />
+              <button
+                onClick={async () => {
+                  setBusy(true)
+                  try {
+                    setProject(await window.roadplan.createSnapshot(snapNote))
+                    setSnapNote('')
+                    pushToast('已创建 SHA-256 校验快照', 'success')
+                  } finally {
+                    setBusy(false)
+                  }
+                }}
+                disabled={busy}
+                className="ui-key px-3 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/15 text-white font-medium"
+              >
+                创建快照
+              </button>
             </div>
-          )}
-        </div>
+            <div className="space-y-1.5">
+              {(project?.releases ?? []).map((r) => (
+                <div
+                  key={r.releaseId}
+                  className="p-2.5 rounded-md bg-panel border border-white/[0.07] flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="font-medium text-ink [overflow-wrap:anywhere]">{r.note}</div>
+                    <div className="text-[11px] text-muted tabular-nums">
+                      {r.acceptedSegmentsCount} 段 · {(r.acceptedLengthM / 1000).toFixed(2)} km · SHA:{' '}
+                      {r.fileSha256.slice(0, 12)}...
+                    </div>
+                  </div>
+                  <button
+                    onClick={async () => {
+                      setBusy(true)
+                      try {
+                        setProject(await window.roadplan.rollbackSnapshot(r.releaseId))
+                        pushToast('已校验 SHA-256 并回滚到该版本（已保留撤回锁）', 'success')
+                      } catch (err) {
+                        pushToast((err as Error).message, 'error')
+                      } finally {
+                        setBusy(false)
+                      }
+                    }}
+                    disabled={busy}
+                    className="ui-key px-2.5 py-1 rounded-md bg-white/[0.07] hover:bg-white/15 hover:text-white font-medium shrink-0"
+                  >
+                    回滚此版
+                  </button>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+
+        {activeModal === 'local-routing' && (
+          <div className="space-y-3">
+            <div className="space-y-1.5 rounded-md border border-white/[0.07] bg-panel p-3">
+              <div data-testid="local-road-map-status" role="status"
+                className="flex items-center gap-2 font-medium">
+                <span aria-hidden="true" className={localRouting && localRouting.state !== 'ready' ? 'ui-dot is-warning' : 'ui-dot'} />
+                {localRouting ? {
+                  ready: localRouting.running ? '本地引擎正在运行' : '本地引擎就绪',
+                  missing: '尚无本地瓦片',
+                  invalid: '本地 BRouter 资源不完整',
+                  unavailable: '内置 Java 运行时不可用'
+                }[localRouting.state] : tileStatusError ? '无法读取本地状态' : '正在读取路网…'}
+              </div>
+              {localRouting?.segments && <div className="space-y-0.5">
+                <p className="text-ink">内置 {localRouting.segments.bundled.length} 块</p>
+                {localRouting.segments.bundled.length > 0 && <p className="break-words text-muted">
+                  {localRouting.segments.bundled.join('、')}
+                </p>}
+                {!cache && <p className="text-ink">已缓存 {localRouting.segments.cached.length} 块</p>}
+              </div>}
+              <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer"
+                className="text-muted underline-offset-2 hover:underline">© OpenStreetMap contributors</a>
+            </div>
+            <form className="space-y-1.5 rounded-md border border-white/[0.07] bg-panel p-3" onSubmit={(event) => {
+              event.preventDefault()
+              void runRoutingAction(() => window.roadplan.setOnlineRoutingBackup(backupUrl.trim())).then((saved) => {
+                if (saved) setBackupDraft(undefined)
+              })
+            }}>
+              <label htmlFor="online-routing-backup" className="font-medium text-ink">备用 BRouter 地址</label>
+              <div className="flex gap-2">
+                <input id="online-routing-backup" type="url" value={backupUrl} disabled={routingBusy}
+                  onChange={(event) => setBackupDraft(event.target.value)}
+                  placeholder="https://routing.example.org/brouter" aria-describedby="online-routing-backup-help"
+                  className="min-w-0 flex-1 rounded-md border border-white/[0.07] bg-workspace px-2 py-1.5" />
+                <button type="submit" disabled={routingBusy || backupUrl.trim() === (localRouting?.onlineBackupUrl ?? '')}
+                  className="ui-key shrink-0 rounded-md bg-white/[0.07] px-2.5 py-1.5 text-ink hover:bg-white/15 disabled:opacity-50">
+                  保存地址
+                </button>
+              </div>
+              <p id="online-routing-backup-help" className="text-muted">支持社区 BRouter 服务，留空关闭备用服务。</p>
+            </form>
+            {localRouting?.online && <OnlineProbe key={localRouting.online.backupUrl ?? ''}
+              online={localRouting.online} disabled={routingBusy} />}
+            {cache && <div className="space-y-2 rounded-md border border-white/[0.07] bg-panel p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-medium tabular-nums text-ink">非内置缓存 {formatCacheSize(cache.usageBytes)}</p>
+                <label className="flex items-center gap-1.5 text-ink">
+                  容量上限
+                  <select value={cache.limitMiB} disabled={routingBusy}
+                    onChange={(event) => {
+                      const limit = Number(event.target.value) as RoutingCacheLimitMiB
+                      void runRoutingAction(() => window.roadplan.setTileCacheLimit(limit))
+                    }} className="rounded border border-white/[0.07] bg-workspace px-1.5 py-1">
+                    <option value={512}>512 MiB</option>
+                    <option value={1024}>1 GiB</option>
+                    <option value={2048}>2 GiB</option>
+                  </select>
+                </label>
+              </div>
+              {cache.entries.length ? <ul className="max-h-36 divide-y divide-white/[0.07] overflow-y-auto">
+                {cache.entries.map((entry) => <li key={entry.name} className="flex items-center justify-between gap-2 py-1.5">
+                  <span className="min-w-0 break-words text-ink">{entry.name}</span>
+                  <div className="flex shrink-0 items-center gap-2 text-muted">
+                    <span className="tabular-nums">{formatCacheSize(entry.sizeBytes)}</span>
+                    {entry.active ? <span>使用中</span> : <button type="button" disabled={routingBusy}
+                      aria-label={`删除 ${entry.name}`} onClick={() => void runRoutingAction(() => window.roadplan.deleteCachedTile(entry.name))}
+                      className="ui-icon-btn">
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>}
+                  </div>
+                </li>)}
+              </ul> : <p className="text-muted">暂无已下载瓦片。</p>}
+              <button type="button" disabled={routingBusy || !cache.entries.some((entry) => !entry.active)}
+                onClick={() => void runRoutingAction(() => window.roadplan.clearCachedTiles())}
+                className="ui-key rounded bg-white/[0.07] px-2.5 py-1.5 text-ink hover:bg-white/15 disabled:opacity-50">
+                一键清理非内置缓存
+              </button>
+            </div>}
+            <p className="text-muted">切换到本地算路时，缺少的 5° × 5° 路网瓦片会按需下载。</p>
+            {downloading && <p role="status" className="text-ink">正在下载瓦片。可在规划侧栏查看进度或取消。</p>}
+            {tileStatusError && localRouting && <p role="alert" className="text-ink"><span className="ui-dot is-danger mr-2" />未能刷新瓦片状态，请重新打开算路与缓存。</p>}
+            {retryLegs.length > 0 && (
+              <button type="button" disabled={localRouting?.state === 'unavailable' || localRouting?.state === 'invalid'}
+                data-testid="retry-local-coverage"
+                className="ui-key flex items-center gap-1.5 rounded-md bg-white/[0.07] px-3 py-1.5 text-white hover:bg-white/15 disabled:opacity-50"
+                onClick={retryCoverage}>
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                {coverageLegId ? '重试本段算路' : '重试未接通的分段'}
+              </button>
+            )}
+          </div>
+        )}
+
+        {activeModal === 'audit' && lastAuditReport && (
+          <div className="space-y-2 text-[11px]">
+            <div className="p-2.5 rounded-md bg-panel border border-white/[0.07] text-ink">
+              已严格按白名单导出脱敏足迹（仅含 2D 坐标与 kind / passes 属性）及完整校验报告。
+            </div>
+            <div className="space-y-1 bg-panel p-2.5 rounded-md border border-white/[0.07] tabular-nums">
+              <div>正式线段：{lastAuditReport.acceptedSegmentsCount} 段</div>
+              <div>核验里程：{(lastAuditReport.verifiedLengthM / 1000).toFixed(2)} km</div>
+              <div>隐私裁切影响：{lastAuditReport.clippedSegmentsCount} 段</div>
+              <div className="break-all text-muted">GeoJSON: {lastAuditReport.geojsonPath}</div>
+              <div className="break-all text-muted">SHA-256: {lastAuditReport.geojsonSha256}</div>
+              <div className="break-all text-muted">校验报告: {lastAuditReport.reportPath}</div>
+            </div>
+          </div>
+        )}
       </div>
-    </div>
+    </dialog>
   )
 }
 

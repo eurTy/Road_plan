@@ -1,7 +1,7 @@
-import { Children, isValidElement, type ReactElement, type ReactNode } from 'react'
+import { Children, createElement, isValidElement, type ReactElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeAll, beforeEach, expect, it, vi } from 'vitest'
-import type { RouteAlternative, RouteReview, RouteReviewSection } from '../shared/types'
+import type { RouteAlternative, RouteLeg, RouteReview, RouteReviewSection } from '../shared/types'
 
 const state = vi.hoisted(() => ({ busyLeg: '', showRouteAlternatives: true, retryLeg: vi.fn() }))
 vi.mock('../renderer/src/store/useAppStore', () => ({
@@ -32,16 +32,19 @@ function retryButton(node: ReactNode): ButtonProps | undefined {
   return Children.toArray(node.props.children).map(retryButton).find(Boolean)
 }
 
-it('counts each local finding, including legacy limit codes, without presenting candidate evidence as route-wide access', () => {
+it('keeps distinct review statuses and legacy limit details without process counters or route-wide claims', () => {
   const review = { ...section('corroborated', '整句匹配说明'), otherSections: [
     section('detour', '整句绕行说明'), section('uncertain'), section('uncertain'),
     section('unavailable', '高德未完成算路（10021）'), section('rate-limited'), section('unavailable', 'HTTP 503'),
     section('missing-key'), section('national-road')
   ] }
   const html = renderToStaticMarkup(card({ legId: 'middle', review }))
-  for (const text of ['本段及候选核查 9 项', '同向匹配 1', '高德绕行 1', '待核 2', '限流 2',
-    '服务未完成 1', '未配置 Key 1', '国道匹配 1', '高德自行车']) expect(html).toContain(text)
-  expect(html).not.toMatch(/整句匹配说明|整句绕行说明|高德方案已上图/)
+  for (const text of ['同向匹配', '高德绕行', '待核', '限流', '服务未完成', '未配置 Key', '国道匹配', '在高德打开']) {
+    expect(html).toContain(text)
+  }
+  expect(html.match(/data-amap-status="uncertain"/g)).toHaveLength(1)
+  expect(html.match(/data-amap-status="rate-limited"/g)).toHaveLength(1)
+  expect(html).not.toMatch(/整句匹配说明|整句绕行说明|高德方案已上图|本段及候选核查|待核 2|限流 2/)
   expect(html).toContain('aria-describedby="amap-detail-middle-unavailable"')
   expect(html).toMatch(/id="amap-detail-middle-unavailable" role="tooltip"[^>]*group-hover\/check:block group-focus\/check:block[^>]*>HTTP 503</)
   expect(html).toMatch(/id="amap-detail-middle-rate-limited" role="tooltip"[^>]*>高德未完成算路（10021）</)
@@ -52,16 +55,41 @@ it('announces only actual mapped AMap choices and distinguishes them from review
     { id: 'amap-1', mode: 'cycle-main', coordinates: [[118, 24], [118.01, 24.01]], distanceM: 1500 }
   ], alternatives: [alternative('brouter')] }
   const render = () => renderToStaticMarkup(card({ legId: 'middle', review }))
-  expect(render()).not.toContain('高德方案已上图')
+  expect(render()).not.toContain('amap-map-status')
+  expect(render()).toContain('sidebar-network-choice')
   review.alternatives!.push(alternative('amap'), alternative('amap', true))
-  expect(render()).toContain('高德方案已上图')
-  expect(render()).toContain('1 条可选')
-  expect(render()).toContain('1 条待核')
-  expect(render()).toContain('待核 · 查看原因')
-  expect(render()).toContain('切换路线')
+  const html = render()
+  expect(html).toContain('amap-map-status')
+  expect(html).not.toMatch(/高德方案已上图|1 条可选|1 条待核/)
+  expect(html.match(/data-testid="sidebar-amap-choice"/g)).toHaveLength(2)
+  expect(html).toMatch(/data-testid="sidebar-amap-choice" data-review-only="true"[^>]+待核 · 查看原因/)
+  for (const label of ['切换路线', '>切换<', '待核</span>', '高德骑行 · 1.50 km']) expect(html).toContain(label)
   state.showRouteAlternatives = false
   expect(render()).toContain('高德备选图层已隐藏')
   expect(render()).not.toContain('高德方案已上图')
+})
+
+it('keeps a single disclosure with a short source summary and separate local or AMap hooks', async () => {
+  const module = '../renderer/src/components/RoutingDetails.tsx'
+  const { LegRouteSource } = await import(module)
+  const leg: RouteLeg = { ...alternative('brouter').path, id: 'middle', mode: 'cycle-main', fromIndex: 0, toIndex: 1,
+    parts: [{ source: 'online-brouter', startIndex: 0, endIndex: 1 }],
+    risks: [{ kind: 'bridge', label: '桥梁', coordinates: [], distanceM: 200, access: 'unverified' }] }
+  const render = (review: RouteReview) => renderToStaticMarkup(createElement(LegRouteSource,
+    { leg: { ...leg, review }, index: 2 }, card({ legId: leg.id, review })))
+  const review = { ...section('uncertain'), alternatives: [alternative('amap', true), alternative('brouter')] }
+  const html = render(review)
+  expect(html).toContain('data-testid="leg-routing-details-2"')
+  expect(html).toContain('<details data-testid="route-review"')
+  expect(html.match(/<summary/g)).toHaveLength(1)
+  const summary = html.split('</summary>')[0]
+  expect(summary).toContain('在线 BRouter')
+  expect(summary).toContain('2 条备选')
+  expect(summary).toContain('通行待核')
+  expect(summary).not.toMatch(/重新核对|sidebar-amap-choice|在高德打开/)
+  const local = render({ ...section(), reason: 'strategy', alternatives: [alternative('brouter')] })
+  expect(local).toContain('data-testid="local-route-review"')
+  expect(local).not.toMatch(/data-testid="route-review"|retry-amap-review|sidebar-amap-choice/)
 })
 
 it('rechecks the displayed leg directly and disables its button only while that leg is working', () => {

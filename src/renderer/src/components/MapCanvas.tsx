@@ -8,6 +8,7 @@
  * - 足迹正式线（分级透明度）、草线/挂起线、风险段与高程联动高亮渲染
  */
 import React, { useEffect, useRef, useState } from 'react'
+import { X } from 'lucide-react'
 import * as maplibregl from 'maplibre-gl'
 import maplibreWorkerCode from 'maplibre-gl/dist/maplibre-gl-worker.mjs?raw'
 import mlcontour from 'maplibre-contour'
@@ -41,6 +42,7 @@ import { prepareLegBend, projectOnCompletedRoute } from '@shared/route-measureme
 import { MapRouteChoices } from './MapRouteChoices'
 import { routeChoiceAt, draggedPastThreshold, DRAG_THRESHOLD_PX } from './route-hit'
 import { RouteChoicePrompt } from './RouteChoicePrompt'
+import { movablePanel } from './movable-panel'
 
 interface CueEditorState {
   x: number
@@ -278,7 +280,6 @@ export const MapCanvas: React.FC = () => {
       topDown.setAttribute('aria-label', topDown.title)
       topDown.setAttribute('aria-keyshortcuts', 'U')
       topDown.textContent = '俯'
-      topDown.style.color = '#334155'
       topDown.style.fontWeight = '600'
       topDown.addEventListener('click', () => map.setPitch(0))
       compass.after(topDown)
@@ -295,6 +296,19 @@ export const MapCanvas: React.FC = () => {
     }
     const mapContainer = map.getContainer()
     mapContainer.addEventListener('keydown', viewKey)
+    // The compass already has its own drag-to-rotate gesture.
+    const controls = [
+      ['camera', '.maplibregl-ctrl-group'],
+      ['scale', '.maplibregl-ctrl-scale'],
+      ['attribution', '.maplibregl-ctrl-attrib']
+    ].map(([name, selector]) => {
+      const control = mapContainer.querySelector<HTMLElement>(selector)
+      if (!control) return
+      control.dataset.mapWidget = name
+      if (name !== 'camera') control.dataset.moveHandle = ''
+      control.querySelectorAll('button:not(.maplibregl-ctrl-compass)').forEach(button => button.setAttribute('data-move-handle', ''))
+      return movablePanel(control)
+    })
 
     map.on('style.load', () => {
       styleLoadedRef.current = true
@@ -540,6 +554,7 @@ export const MapCanvas: React.FC = () => {
       appliedBasemapRef.current = null
       removeDragWatcher()
       mapContainer.removeEventListener('keydown', viewKey)
+      controls.forEach(release => release?.())
       window.removeEventListener('mousemove', moveLine, true)
       window.removeEventListener('mouseup', releaseLine, true)
       window.removeEventListener('keydown', escapeLine)
@@ -1053,7 +1068,7 @@ export const MapCanvas: React.FC = () => {
       wrapper.setAttribute('data-nogo-id', n.id)
       const badge = document.createElement('div')
       badge.className =
-        'w-5 h-5 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center shadow-md border border-white cursor-pointer hover:bg-rose-500'
+        'size-5 rounded-full bg-[#b34f56]/90 text-white text-[10px] font-bold flex items-center justify-center shadow-md border border-white cursor-pointer hover:brightness-110'
       badge.textContent = '禁'
       badge.title = `${n.label || '禁行绕开'} (${n.radiusM}m) · 点击移除`
       wrapper.appendChild(badge)
@@ -1237,7 +1252,7 @@ export const MapCanvas: React.FC = () => {
 
       entry.wrapper.setAttribute('data-waypoint-index', String(idx))
       entry.badge.style.backgroundColor =
-        idx === 0 ? '#10b981' : idx === waypoints.length - 1 ? '#ef4444' : '#3b82f6'
+        idx === 0 ? '#087f60e6' : idx === waypoints.length - 1 ? '#b34f56e6' : '#272a30dc'
       entry.badge.textContent = idx === 0 ? '起' : idx === waypoints.length - 1 ? '终' : String(idx)
 
       if (!entry.isDragging) {
@@ -1258,14 +1273,15 @@ export const MapCanvas: React.FC = () => {
 
     cuePoints.forEach((cp) => {
       const displayCoord = crs === 'GCJ02' ? wgs84ToGcj02Coord([cp.lon, cp.lat]) : [cp.lon, cp.lat]
-      const meta = CUE_TYPE_META[cp.type] ?? CUE_TYPE_META.generic
       const wrapper = document.createElement('div')
       wrapper.setAttribute('data-cue-id', cp.id)
       const badge = document.createElement('div')
       badge.className =
-        'px-1.5 py-0.5 rounded text-white text-[10px] font-semibold shadow-md border border-white cursor-pointer'
-      badge.style.backgroundColor = meta.color
-      badge.textContent = formatCueDisplayText(cp)
+        'ui-glass px-1.5 py-0.5 rounded text-[11px] font-medium cursor-pointer hover:bg-[var(--map-glass-hover)]'
+      // Keep the point legible near the map edge. The full note stays in the timeline and tooltip.
+      const label = formatCueDisplayText(cp)
+      badge.title = label
+      badge.textContent = label.length > 8 ? (CUE_TYPE_META[cp.type] ?? CUE_TYPE_META.generic).label : label
       wrapper.appendChild(badge)
 
       const openThisCueEditor = (ev: MouseEvent) => {
@@ -1289,7 +1305,7 @@ export const MapCanvas: React.FC = () => {
       wrapper.addEventListener('click', openThisCueEditor)
       wrapper.addEventListener('contextmenu', openThisCueEditor)
 
-      const marker = new maplibregl.Marker({ element: wrapper, anchor: 'bottom' })
+      const marker = new maplibregl.Marker({ element: wrapper, anchor: 'bottom', offset: [0, -15] })
         .setLngLat([displayCoord[0], displayCoord[1]])
         .addTo(map)
       cueMarkersRef.current.push(marker)
@@ -1312,10 +1328,10 @@ export const MapCanvas: React.FC = () => {
       wrapper.style.zIndex = isSelected ? '20' : '10'
 
       const badge = document.createElement('div')
-      badge.className = `rounded-full flex items-center justify-center font-bold shadow-lg border-2 border-white cursor-pointer transition-transform ${
+      badge.className = `rounded-md flex items-center justify-center font-bold shadow-lg border-2 border-white cursor-pointer transition-transform ${
         isSelected
-          ? 'w-7 h-7 text-xs bg-amber-500 text-slate-950 scale-110'
-          : 'w-6 h-6 text-[11px] bg-sky-600 text-white hover:scale-110'
+          ? 'size-7 text-xs bg-ink/90 text-workspace ring-2 ring-panel/80 scale-110'
+          : 'size-6 text-[11px] bg-panel/80 text-ink hover:scale-110'
       }`
       badge.textContent = String(idx + 1)
       badge.title = res.name
@@ -1350,7 +1366,7 @@ export const MapCanvas: React.FC = () => {
     if (!hoverMarkerRef.current) {
       const wrapper = document.createElement('div')
       const dot = document.createElement('div')
-      dot.className = 'w-3.5 h-3.5 rounded-full bg-yellow-400 border-2 border-slate-900 shadow-lg pointer-events-none'
+      dot.className = 'size-3.5 rounded-full bg-ink border-2 border-workspace shadow-lg pointer-events-none'
       wrapper.appendChild(dot)
       hoverMarkerRef.current = new maplibregl.Marker({ element: wrapper, anchor: 'center' })
         .setLngLat([disp[0], disp[1]])
@@ -1378,13 +1394,6 @@ export const MapCanvas: React.FC = () => {
         ? wgs84ToGcj02Coord([focusedRisk.midLon, focusedRisk.midLat])
         : [focusedRisk.midLon, focusedRisk.midLat]
 
-    const color =
-      focusedRisk.kind === 'contraflow'
-        ? '#ef4444'
-        : focusedRisk.kind === 'steep'
-          ? '#d946ef'
-          : '#f59e0b'
-
     if (riskFocusMarkerRef.current) {
       riskFocusMarkerRef.current.remove()
       riskFocusMarkerRef.current = null
@@ -1395,14 +1404,12 @@ export const MapCanvas: React.FC = () => {
     wrapper.className = 'flex flex-col items-center pointer-events-auto cursor-pointer'
     const tag = document.createElement('div')
     tag.className =
-      'mb-1 px-1.5 py-0.5 rounded text-[10px] font-semibold text-white shadow-lg border border-white/80 whitespace-nowrap'
-    tag.style.backgroundColor = color
+      'ui-glass mb-1 max-w-52 px-2 py-1 text-center text-[11px] font-medium text-ink [overflow-wrap:anywhere]'
     tag.textContent = focusedRisk.label
     const ring = document.createElement('div')
-    ring.className = 'w-5 h-5 rounded-full border-2 border-white shadow-lg flex items-center justify-center animate-pulse'
-    ring.style.backgroundColor = color
+    ring.className = 'flex size-5 items-center justify-center rounded-full border-2 border-white bg-panel/80 shadow-lg'
     const core = document.createElement('div')
-    core.className = 'w-2 h-2 rounded-full bg-white'
+    core.className = `ui-dot ${focusedRisk.kind === 'contraflow' ? 'is-danger' : 'is-warning'}`
     ring.appendChild(core)
     wrapper.appendChild(tag)
     wrapper.appendChild(ring)
@@ -1434,13 +1441,16 @@ export const MapCanvas: React.FC = () => {
         enabled={mode === 'planner' && showRouteAlternatives} interactive={!isDrawingFreehand && !isDrawingPrivacyPolygon && !isBending && pendingInsertLegIndex === null} />
 
       {previewHint && <div data-testid="route-preview-hint" role="status"
-        className="pointer-events-none absolute bottom-10 left-1/2 z-20 -translate-x-1/2 rounded-md bg-slate-900/90 px-3 py-1.5 text-xs text-amber-200 shadow">
+        className="ui-glass pointer-events-none absolute bottom-10 left-1/2 z-20 flex w-max max-w-[90%] -translate-x-1/2 items-center gap-2 px-3 py-1.5 text-xs text-ink">
+        <span className="ui-dot is-warning" aria-hidden="true" />
         {previewHint}
       </div>}
       {mode === 'planner' && <RouteChoicePrompt map={mapRef.current} />}
 
       {routeMenu && (
         <div
+          ref={movablePanel}
+          key={routeMenu.x + ',' + routeMenu.y}
           data-testid="route-context-menu"
           style={{
             left: Math.max(12, Math.min(routeMenu.x, (containerRef.current?.clientWidth ?? 600) - 210)),
@@ -1448,16 +1458,17 @@ export const MapCanvas: React.FC = () => {
           }}
           onClick={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.preventDefault()}
-          className="absolute z-30 w-48 py-1 rounded-lg bg-[#262729]/95 backdrop-blur border border-neutral-700 shadow-2xl text-xs text-neutral-200 overflow-hidden"
+          className="ui-glass absolute z-30 max-h-[calc(100%-12px)] w-48 overflow-auto p-1 text-xs text-ink"
         >
-          <div className="px-3 py-1 text-[10px] text-neutral-400 border-b border-neutral-700/80 flex items-center justify-between">
+          <div data-move-handle="" className="mb-1 flex items-center justify-between border-b border-white/[0.07] pb-1 pl-2 text-[11px] tabular-nums text-muted">
             <span>分段 {routeMenu.legIndex + 1} · {(routeMenu.distanceM / 1000).toFixed(1)} km</span>
             <button
               type="button"
               onClick={() => setRouteMenu(null)}
-              className="text-slate-500 hover:text-white"
+              className="ui-icon-btn"
+              aria-label="关闭分段菜单"
             >
-              ✕
+              <X size={14} />
             </button>
           </div>
           <button
@@ -1470,10 +1481,10 @@ export const MapCanvas: React.FC = () => {
                 .getState()
                 .insertWaypointAtLeg(target.legIndex, target.lon, target.lat)
             }}
-            className="w-full text-left px-3 py-2 hover:bg-emerald-600/20 hover:text-emerald-300 flex items-center justify-between transition"
+            className="flex w-full items-center justify-between rounded-md px-2 py-2 hover:bg-hover"
           >
             <span>在此增加途经点</span>
-            <span className="text-[10px] text-slate-500">切分分段</span>
+            <span className="text-[11px] text-muted">切分分段</span>
           </button>
           <button
             type="button"
@@ -1485,10 +1496,10 @@ export const MapCanvas: React.FC = () => {
                 .getState()
                 .addNogoPoint(target.lon, target.lat, '禁行绕开', 120)
             }}
-            className="w-full text-left px-3 py-2 hover:bg-rose-600/20 hover:text-rose-300 border-t border-slate-800 flex items-center justify-between transition"
+            className="flex w-full items-center justify-between rounded-md px-2 py-2 hover:bg-hover"
           >
             <span>标记此处禁行绕开</span>
-            <span className="text-[10px] text-rose-400/80">自动绕行</span>
+            <span className="text-[11px] text-muted">自动绕行</span>
           </button>
           <button
             type="button"
@@ -1507,16 +1518,18 @@ export const MapCanvas: React.FC = () => {
                 manualType: false
               })
             }}
-            className="w-full text-left px-3 py-2 hover:bg-amber-600/20 hover:text-amber-300 border-t border-slate-800 flex items-center justify-between transition"
+            className="flex w-full items-center justify-between rounded-md px-2 py-2 hover:bg-hover"
           >
             <span>添加路点提示</span>
-            <span className="text-[10px] text-slate-500">码表标注</span>
+            <span className="text-[11px] text-muted">码表标注</span>
           </button>
         </div>
       )}
 
       {cueEditor && (
         <form
+          ref={movablePanel}
+          key={cueEditor.x + ',' + cueEditor.y}
           style={{
             left: Math.max(12, Math.min(cueEditor.x, (containerRef.current?.clientWidth ?? 600) - 240)),
             top: Math.max(12, Math.min(cueEditor.y, (containerRef.current?.clientHeight ?? 400) - 180))
@@ -1545,22 +1558,17 @@ export const MapCanvas: React.FC = () => {
             }
             setCueEditor(null)
           }}
-          className="absolute z-30 w-56 p-2.5 rounded-lg bg-[#262729]/95 backdrop-blur border border-neutral-700 shadow-2xl text-xs space-y-2"
+          className="ui-glass absolute z-30 max-h-[calc(100%-12px)] w-56 space-y-2 overflow-auto p-2.5 text-xs text-ink"
         >
-          <div className="flex items-center justify-between font-semibold text-neutral-200">
-            <span className="flex items-center gap-1.5">
-              <span
-                className="w-2.5 h-2.5 rounded-full inline-block"
-                style={{ backgroundColor: (CUE_TYPE_META[cueEditor.type] ?? CUE_TYPE_META.generic).color }}
-              />
-              {cueEditor.existingId ? '编辑路点提示' : '新增路点提示'}
-            </span>
+          <div data-move-handle="" className="flex items-center justify-between font-medium">
+            <span>{cueEditor.existingId ? '编辑路点提示' : '新增路点提示'}</span>
             <button
               type="button"
               onClick={() => setCueEditor(null)}
-              className="text-neutral-400 hover:text-white text-[11px]"
+              className="ui-icon-btn"
+              aria-label="关闭路点提示编辑"
             >
-              ✕
+              <X size={14} />
             </button>
           </div>
           <input
@@ -1578,8 +1586,8 @@ export const MapCanvas: React.FC = () => {
                 }
               })
             }}
-            placeholder="选填备注（留空仅显示分类标签）..."
-            className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-xs text-neutral-100 focus:outline-none focus:border-sky-500"
+            placeholder="选填备注，留空仅显示分类"
+            className="h-7 w-full rounded-md border border-white/15 bg-black/20 px-2 placeholder:text-muted focus:border-white/30 focus:outline-none"
           />
           <select
             value={cueEditor.type}
@@ -1588,7 +1596,7 @@ export const MapCanvas: React.FC = () => {
                 prev ? { ...prev, type: e.target.value as CuePoint['type'], manualType: true } : null
               )
             }
-            className="w-full bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-xs text-neutral-200"
+            className="h-7 w-full rounded-md border border-white/15 bg-black/20 px-2 [&>option]:bg-panel"
           >
             {(Object.keys(CUE_TYPE_META) as CuePoint['type'][]).map((t) => (
               <option key={t} value={t}>
@@ -1599,7 +1607,7 @@ export const MapCanvas: React.FC = () => {
           <div className="flex items-center gap-1.5">
             <button
               type="submit"
-              className="flex-1 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium"
+              className="h-7 flex-1 rounded-md bg-white/10 font-medium hover:bg-white/15"
             >
               保存
             </button>
@@ -1610,7 +1618,7 @@ export const MapCanvas: React.FC = () => {
                   useAppStore.getState().removeCuePoint(cueEditor.existingId!)
                   setCueEditor(null)
                 }}
-                className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-medium"
+                className="h-7 rounded-md px-2.5 text-muted hover:bg-hover hover:text-ink"
               >
                 删除
               </button>
