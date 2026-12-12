@@ -431,12 +431,30 @@ export function computeDistanceAlongRouteMeters(
   }
 }
 
+export function exceedsSegmentLimit(leg: RouteLeg): boolean {
+  if (!isCyclingMode(leg.mode)) return false
+  if (leg.limitExceededM != null) return true
+  if (leg.distanceM <= ROUTE_LEG_LIMIT_M) return false
+  const cuts = leg.mergedBreaks
+  if (!cuts?.length || cuts.length > (leg.viaCoords?.length ?? 0)) return true
+  let start = 0, total = 0
+  for (const end of [...cuts, leg.coordinates.length - 1]) {
+    if (!Number.isInteger(end) || end <= start || end >= leg.coordinates.length) return true
+    const meters = computeGeodesicLengthMeters(leg.coordinates.slice(start, end + 1))
+    if (!Number.isFinite(meters) || meters <= 0 || Math.round(meters) > ROUTE_LEG_LIMIT_M) return true
+    total += meters
+    start = end
+  }
+  const tolerance = (cuts.length + 1) * 0.5 + cuts.length * 2
+  return Math.abs(total - leg.distanceM) > tolerance
+}
+
 /** Inclusive ranges with a real road trace, or an explicitly drawn / ferry leg.
  * Older completed legs have no source metadata. Preserve their supplied geometry. */
 export function completedRouteParts(leg: RouteLeg): (Omit<RoutePart, 'source'> & { source?: RoutePart['source'] })[] {
   if (leg.isPending || leg.coordinates.length < 2) return []
   const cycling = isCyclingMode(leg.mode)
-  if (cycling && (leg.limitExceededM || leg.distanceM > ROUTE_LEG_LIMIT_M)) return []
+  if (exceedsSegmentLimit(leg)) return []
   if (leg.parts?.length) {
     return leg.parts.filter((part) =>
       (!cycling || part.source !== 'direct') && Number.isInteger(part.startIndex) && Number.isInteger(part.endIndex) &&
@@ -453,7 +471,7 @@ export function hasProhibitedCrossing(leg: Pick<RouteLeg, 'risks' | 'routingIssu
 export function navigationExportIssue(legs: RouteLeg[]): string | undefined {
   if (!legs.length) return '请先规划路线'
   if (legs.some((leg) => leg.isPending)) return '路线仍有未完成的分段，请先完成算路'
-  if (legs.some((leg) => isCyclingMode(leg.mode) && (leg.limitExceededM || leg.distanceM > ROUTE_LEG_LIMIT_M))) {
+  if (legs.some(exceedsSegmentLimit)) {
     return ROUTE_LEG_LIMIT_MESSAGE
   }
   if (legs.some((leg) => leg.routingIssue?.code === 'blocked-ferry')) {

@@ -26,7 +26,7 @@ import {
   X
 } from 'lucide-react'
 import { wgs84ToGcj02Coord } from '@shared/coords'
-import { canResolvePlace, hasProhibitedCrossing, navigationExportIssue, resolveRiskDistanceSpan, ROUTE_LEG_LIMIT_M, ROUTE_LEG_LIMIT_MESSAGE } from '@shared/geo'
+import { canResolvePlace, exceedsSegmentLimit, hasProhibitedCrossing, navigationExportIssue, resolveRiskDistanceSpan, ROUTE_LEG_LIMIT_MESSAGE } from '@shared/geo'
 import { footprintDraftRuns, measureCompletedRoutes, measuredRiskSpan } from '@shared/route-measurements'
 import { ferryStatus } from '@shared/route-ferry'
 import { canPrepareRoutingCoverage, isCyclingMode, lacksRoutingCoverage } from '@shared/route-choices'
@@ -79,9 +79,6 @@ function failureLabel(leg: RouteLeg): string {
   if (/请先启动离线/.test(warning)) return '离线服务未启动'
   return '本段未接通'
 }
-
-const exceedsSegmentLimit = (leg: RouteLeg) => isCyclingMode(leg.mode) &&
-  (leg.limitExceededM != null || leg.distanceM > ROUTE_LEG_LIMIT_M)
 
 function legStatus(leg: RouteLeg, measured: ReturnType<typeof measureCompletedRoutes>['legs'][number]): string {
   if (!measured.hasPath) return leg.isPending || exceedsSegmentLimit(leg) ? '' : failureLabel(leg)

@@ -503,6 +503,46 @@ async function main() {
     const openDetails = async (details) => {
       if (!await details.evaluate((el) => el.open)) await details.locator('summary').click()
     }
+    if (process.argv.includes('--long-merge')) {
+      await clickReviewStops([[5, 45], [7, 45], [9, 45], [11, 45]])
+      await win.getByTestId('leg-routing-details-2').waitFor()
+      const distance = win.getByTestId('plan-distance')
+      const initial = await distance.innerText()
+      assert(parseFloat(initial) > 450, initial)
+      const before = graphRequests
+      await win.getByRole('button', { name: '管理路书与分段' }).click()
+      await win.getByTitle('合并两段及以上连续路线').click()
+      await win.locator('button:has-text("全部合并")').click()
+      await win.waitForSelector('text=途经点 (2)', { timeout: 5000 })
+      assert.equal(await distance.innerText(), initial)
+      assert.equal(await win.getByTestId('leg-limit-0').count(), 0)
+      assert.equal(graphRequests, before)
+      await win.waitForTimeout(300)
+      await win.reload()
+      const details = win.getByTestId('leg-routing-details-0').locator('details')
+      await details.waitFor()
+      assert.equal(await distance.innerText(), initial)
+      assert.equal(graphRequests, before)
+      await openDetails(details)
+      await win.getByTestId('retry-leg-0').click()
+      await win.waitForFunction(() => !document.querySelector('[data-testid="leg-progress-0"]') &&
+        !!document.querySelector('[data-testid="retry-leg-0"]:enabled'))
+      assert(graphRequests >= before + 3)
+      assert.equal(await distance.innerText(), initial)
+      const bytes = {}
+      for (const format of ['fit', 'gpx']) {
+        const output = path.join(tmpUserData, 'merged.' + format)
+        await app.evaluate(({ dialog }, filePath) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath }) }, output)
+        await win.getByRole('button', { name: format === 'fit' ? 'FIT 路书' : 'GPX', exact: true }).click()
+        for (let i = 0; i < 50 && !fs.existsSync(output); i++) await win.waitForTimeout(100)
+        bytes[format] = fs.statSync(output).size
+        assert(bytes[format] > 0)
+        if (format === 'gpx') assert.equal(fs.readFileSync(output, 'utf8').match(/<trkpt /g)?.length, 37)
+      }
+      assert.deepEqual(runtimeErrors, [])
+      console.log('E2E PASS: three sections merged, draft restored, rerouted and exported', initial, bytes)
+      return
+    }
     const showFerry = async (testId) => {
       await win.getByTestId(testId).waitFor({ state: 'attached' })
       await openDetails(win.getByTestId('leg-routing-details-0').locator('details'))

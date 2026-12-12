@@ -418,6 +418,8 @@ export interface RouteLeg {
   fromWaypointId?: string
   toWaypointId?: string
   viaCoords?: [number, number][]
+  /** Interior geometry vertices where separately routed sections meet. */
+  mergedBreaks?: number[]
   lockedGeometry?: boolean
   mode: RoutingMode
   requestedMode?: CyclingStrategy

@@ -15,8 +15,10 @@ import {
   computeGeodesicLengthMeters,
   computeRiskKey,
   detectSteepGradeRisks,
+  exceedsSegmentLimit,
   fastHaversineMeters,
   interpolateRouteCoordinate,
+  navigationExportIssue,
   resolveRiskDistanceSpan,
   ROUTE_LEG_LIMIT_M,
   ROUTE_LEG_LIMIT_MESSAGE
@@ -332,7 +334,7 @@ function copyBend(v: BendPoint): BendPoint {
   if (origin) bendOrigins.set(point, origin)
   return point
 }
-export function mergedStopIndices(leg: RouteLeg) {
+export function mergedStopIndices(leg: Pick<RouteLeg, 'viaCoords'>) {
   return leg.viaCoords?.flatMap((v, i) => bendOrigins.get(v) === 'stop' ? [i] : [])
 }
 
@@ -544,7 +546,7 @@ function clearAllLegJobs(): void {
   useAppStore.setState({ routeProgress: {}, routeTileProgress: {} })
 }
 
-type RouteJobOptions = Pick<RouteComputeOptions, 'strategyChange' | 'dragEdit'>
+type RouteJobOptions = Pick<RouteComputeOptions, 'strategyChange' | 'dragEdit'> & { mergedPart?: boolean }
 
 function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: string, token: number,
   cacheKey: string, options: RouteJobOptions = {}): Promise<RouteResult | undefined> {
@@ -591,7 +593,7 @@ function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: s
     let arg = buildComputeRouteArg(key, options)
     const s = useAppStore.getState()
     const leg = s.legs.find(l => l.id === legId)
-    if (leg && isCyclingMode(mode) && typeof api.onRouteReviewUpdate === 'function') {
+    if (!options.mergedPart && leg && isCyclingMode(mode) && typeof api.onRouteReviewUpdate === 'function') {
       unsubscribeReviews ??= api.onRouteReviewUpdate(applyReview)
       const pins = pinSignature(s, leg, mode, points.slice(1, -1))
       const reviewContext = { projectRevision, legId, legRevision: token, inputHash: inputHash(JSON.stringify([points, pins])) }
@@ -853,13 +855,48 @@ async function computeLeg(
   })
   const started = performance.now()
   const record = (leg: ComputedLeg) => {
-    if (cycling && isLegJobActive(preserveId, jobToken)) {
+    if (cycling && !options?.mergedPart && isLegJobActive(preserveId, jobToken)) {
       const log = routeLog(routeJobKey(jobToken), leg, performance.now() - started)
       useAppStore.setState(s => ({ routingLogs: appendLog(s.routingLogs, log) }))
     }
     return leg
   }
   const lowerBoundM = cycling ? computeGeodesicLengthMeters(routePts) : 0
+  const stops = cycling ? mergedStopIndices({ viaCoords }) : undefined
+  const solveSections = async (boundaries: number[]): Promise<ComputedLeg> => {
+    const via = viaCoords ?? []
+    const spans: ComputedLeg[] = []
+    const kept: BendPoint[] = []
+    let start = from, offset = 0
+    const failed = (warning: string, part?: ComputedLeg): ComputedLeg => ({
+      ...buildPendingLeg(preserveId, from, to, fromIndex, toIndex, mode, via),
+      isPending: undefined, isDirectFallback: true, coordinates: [], distanceM: 0, warning,
+      routingIssue: part?.routingIssue ?? { code: 'disconnected' }, limitExceededM: part?.limitExceededM,
+      blockedByProhibition: part?.blockedByProhibition || part?.routingIssue?.code === 'blocked-ferry' ||
+        part?.routingIssue?.code === 'blocked-crossing' || part?.risks?.some(r => r.access === 'prohibited')
+    })
+    for (const end of [...boundaries, via.length]) {
+      const stop = via[end]
+      const target = stop ? { id: preserveId + ':' + end, lon: stop[0], lat: stop[1] } : to
+      const part = await computeLeg(start, target, fromIndex, toIndex, mode, via.slice(offset, end),
+        preserveId, jobToken, { ...options, mergedPart: true })
+      if (part.aborted || !isLegJobActive(preserveId, jobToken)) return { ...part, aborted: true }
+      const issue = navigationExportIssue([part])
+      if (issue) return record(failed(part.warning || issue, part))
+      spans.push(part)
+      if (part.viaCoords) kept.push(...part.viaCoords)
+      if (stop) kept.push(stop)
+      start = target
+      offset = end + 1
+    }
+    const issue = navigationExportIssue(spans)
+    if (issue) return record(failed(issue))
+    const result = buildMergedLeg(spans, from, to, fromIndex, kept, preserveId)
+    if (exceedsSegmentLimit(result)) return record(overLimit(result.distanceM))
+    return record(result)
+  }
+  if (stops?.length && (lowerBoundM > ROUTE_LEG_LIMIT_M ||
+      useAppStore.getState().legs.some(l => l.id === preserveId && l.mergedBreaks?.length))) return solveSections(stops)
   if (lowerBoundM > ROUTE_LEG_LIMIT_M) return record(overLimit(lowerBoundM))
   if (!options?.bypassCache) {
     const cached = getCachedLeg(from, to, fromIndex, toIndex, mode, viaCoords, preserveId)
@@ -906,6 +943,10 @@ async function computeLeg(
   }
   if (cycling && (res.limitExceededM || (res.source !== 'direct' &&
       !res.parts?.some((part) => part.source === 'direct') && res.distanceM > ROUTE_LEG_LIMIT_M))) {
+    if (stops?.length) {
+      forgetReview(preserveId, true)
+      return solveSections(stops)
+    }
     return record(overLimit(res.limitExceededM ?? res.distanceM))
   }
   const rawRisks =
@@ -962,7 +1003,7 @@ async function computeLeg(
   return record(leg)
 }
 
-type LegGeometry = Pick<RouteLeg, 'coordinates' | 'parts' | 'warning' | 'risks' | 'isDirectFallback' | 'auditIncomplete'>
+type LegGeometry = Pick<RouteLeg, 'coordinates' | 'parts' | 'warning' | 'risks' | 'isDirectFallback' | 'auditIncomplete' | 'mergedBreaks'>
 
 function sliceLegGeometry(leg: RouteLeg, startIndex: number, endIndex: number): LegGeometry {
   const coordinates = leg.coordinates.slice(startIndex, endIndex + 1)
@@ -999,11 +1040,13 @@ function sliceLegGeometry(leg: RouteLeg, startIndex: number, endIndex: number): 
   })
   const warning = leg.parts?.some((p) => p.ferry) && !parts?.some((p) => p.ferry)
     ? leg.warning?.split(/[。；]/).filter((s) => !s.startsWith('路线含轮渡')).join('。') || undefined : leg.warning
-  return { coordinates, risks, parts, warning, auditIncomplete: leg.auditIncomplete }
+  const mergedBreaks = leg.mergedBreaks?.filter(i => i > startIndex && i < endIndex).map(i => i - startIndex)
+  return { coordinates, risks, parts, warning, auditIncomplete: leg.auditIncomplete, mergedBreaks }
 }
 
-function joinLegGeometry(spans: LegGeometry[], mode: RoutingMode): LegGeometry {
+function joinLegGeometry(spans: LegGeometry[], mode: RoutingMode, merge = false): LegGeometry {
   const coordinates: Coord[] = []
+  const mergedBreaks: number[] = []
   const parts: RoutePart[] = []
   const risks: RouteRiskSegment[] = []
   const warnings = new Set<string>()
@@ -1012,9 +1055,12 @@ function joinLegGeometry(spans: LegGeometry[], mode: RoutingMode): LegGeometry {
     if (span.coordinates.length < 2) continue
     const last = coordinates.at(-1)
     const first = span.coordinates[0]
-    const hasSharedEndpoint = last?.[0] === first[0] && last?.[1] === first[1]
+    const gap = last ? fastHaversineMeters(last[0], last[1], first[0], first[1]) : Infinity
+    const hasSharedEndpoint = gap === 0 || (merge && cycling && gap <= 2)
     const offset = coordinates.length - (hasSharedEndpoint ? 1 : 0)
-    if (cycling && last && fastHaversineMeters(last[0], last[1], first[0], first[1]) > 1) {
+    if (merge && cycling && last) mergedBreaks.push(offset)
+    for (const i of span.mergedBreaks ?? []) mergedBreaks.push(offset + i)
+    if (cycling && last && !hasSharedEndpoint && gap > 1) {
       const warning = '相邻算路段接入点未接通，请重算完整分段'
       warnings.add(warning)
       parts.push({ startIndex: offset - 1, endIndex: offset, source: 'direct', warning })
@@ -1028,12 +1074,27 @@ function joinLegGeometry(spans: LegGeometry[], mode: RoutingMode): LegGeometry {
   }
   return {
     coordinates,
+    mergedBreaks: mergedBreaks.length ? mergedBreaks : undefined,
     parts: parts.length > 0 ? parts : undefined,
     risks,
     warning: [...warnings].join('；') || undefined,
     isDirectFallback: cycling && parts.some((part) => part.source === 'direct') || undefined,
     auditIncomplete: spans.some((span) => span.auditIncomplete) || undefined
   }
+}
+
+function buildMergedLeg(spans: RouteLeg[], from: RouteWaypoint, to: RouteWaypoint, index: number,
+  via: BendPoint[], id: string): RouteLeg {
+  const mode = spans[0].mode
+  const geometry = joinLegGeometry(spans, mode, true)
+  const leg = buildLegFromPrecomputedCoords(from, to, index, index + 1, mode, geometry, via, id)
+  if (!isCyclingMode(mode) || leg.distanceM <= ROUTE_LEG_LIMIT_M) return leg
+  const summedM = spans.reduce((m, span) => m + span.distanceM, 0)
+  const roundingM = ((leg.mergedBreaks?.length ?? 0) + 2) / 2
+  const distanceM = summedM > ROUTE_LEG_LIMIT_M && Math.abs(leg.distanceM - summedM) <= roundingM ? summedM : leg.distanceM
+  return { ...leg, distanceM,
+    ascentM: spans.reduce((m, span) => m + span.ascentM, 0),
+    descentM: spans.reduce((m, span) => m + span.descentM, 0) }
 }
 
 function buildLegFromPrecomputedCoords(
@@ -1052,6 +1113,7 @@ function buildLegFromPrecomputedCoords(
   const risks = filterDismissedRisks(geometry.risks, currentDismissedRiskSet)
   return {
     ...geometry,
+    mergedBreaks: distanceM > ROUTE_LEG_LIMIT_M ? geometry.mergedBreaks : undefined,
     id: preserveId ?? nextLegId(`leg_${from.id}_${to.id}`),
     fromIndex,
     toIndex,
@@ -1156,7 +1218,8 @@ async function recomputeLegsBatch(
     const toWp = s.waypoints[i + 1]
     if (!fromWp || !toWp) continue
 
-    const keepGeometry = opts.keepSolvedOnFailure && Boolean(routedAnchor(leg, false))
+    const keepGeometry = (opts.keepSolvedOnFailure || (opts.refreshInPlace && !!leg.mergedBreaks?.length)) &&
+      Boolean(routedAnchor(leg, false))
     const previousEnd = routedAnchor(s.legs[i - 1], true)
     const followingStart = routedAnchor(s.legs[i + 1], false)
     const start = strategyChange ? previousEnd : keepGeometry ? leg.coordinates[0] : undefined
@@ -1212,7 +1275,7 @@ async function recomputeLegsBatch(
             } else {
               if (!shownWarningToast) {
                 shownWarningToast = true
-                get().pushToast('部分路段换用新策略未接通，已保留原路线', 'warning')
+                get().pushToast(leg.mergedBreaks?.length ? '分段重算未接通，已保留合并路线' : '部分路段换用新策略未接通，已保留原路线', 'warning')
               }
               return
             }
@@ -1459,7 +1522,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     const next = s.legs.map((item) => item === leg ? updated : item)
     const legs = joinSelectedProviderStops(next) ?? next
-    if (legs.some((item, index) => item !== next[index] && item.distanceM > ROUTE_LEG_LIMIT_M)) {
+    if (legs.some((item, index) => item !== next[index] && exceedsSegmentLimit(item))) {
       return s.pushToast(ROUTE_LEG_LIMIT_MESSAGE, 'warning')
     }
     set({ legs, cuePoints: syncCueDistances(s.cuePoints, legs), focusedRisk: null,
@@ -2050,6 +2113,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const sampledLeg = fraction > 0 && fraction < 1 ? {
         ...existingLeg,
         coordinates: [...coords.slice(0, splitIdx), splitPt, ...coords.slice(splitIdx)],
+        mergedBreaks: existingLeg.mergedBreaks?.map(i => i + Number(i >= splitIdx)),
         parts: existingLeg.parts?.map((part) => ({
           ...part,
           startIndex: part.startIndex + Number(part.startIndex >= splitIdx),
@@ -2369,7 +2433,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         break
       }
     }
-    if (origin) bendOrigins.set(target, origin)
+    if (previous === 'stop') bendOrigins.set(target, 'stop')
+    else if (origin) bendOrigins.set(target, origin)
     const next = editBends(via, viaIndex, replace, returning ? undefined : target, line[0], line.at(-1)!, tolerance, line)
     if (!replace && next.length === via.length) return
     await get().updateLegBends(leg, next)
@@ -2397,7 +2462,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const roadEndsMatch = leg.isDirectFallback || !via.length || keepsRoadEndpoints(leg.coordinates, result.coordinates)
       const removesProhibitedRoad = result.blockedByProhibition &&
         result.risks?.some((risk) => risk.access === 'prohibited' && affectsPreviousRoad(leg, risk))
-      if (!removesProhibitedRoad && (result.isDirectFallback ? !clearing : !roadEndsMatch)) {
+      if (!removesProhibitedRoad && (result.isDirectFallback ? !clearing || !!result.limitExceededM : !roadEndsMatch)) {
         if (result.limitExceededM) get().pushToast(ROUTE_LEG_LIMIT_MESSAGE, 'warning')
         else preserveRoute()
         return
@@ -2491,6 +2556,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       s.pushToast('请选择连续且模式相同的分段进行合并', 'warning')
       return false
     }
+    const issue = isCyclingMode(slice[0].mode) && navigationExportIssue(slice)
+    if (issue) {
+      s.pushToast(issue, 'warning')
+      return false
+    }
     const snap = createSnapshot(s)
     const viaCoords: [number, number][] = []
     for (let k = 0; k < slice.length; k++) {
@@ -2510,11 +2580,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     const fromWp = s.waypoints[startLegIndex]
     const toWp = s.waypoints[endLegIndex + 1]
     const mode = slice[0].mode
-    const mergedLeg = buildLegFromPrecomputedCoords(
-      fromWp, toWp, startLegIndex, startLegIndex + 1, mode, joinLegGeometry(slice, mode),
-      viaCoords, nextLegId('leg_merged')
-    )
-    if (isCyclingMode(mode) && mergedLeg.distanceM > ROUTE_LEG_LIMIT_M) {
+    const mergedLeg = buildMergedLeg(slice, fromWp, toWp, startLegIndex, viaCoords, nextLegId('leg_merged'))
+    if (exceedsSegmentLimit(mergedLeg)) {
       s.pushToast(ROUTE_LEG_LIMIT_MESSAGE, 'warning')
       return false
     }
@@ -2535,7 +2602,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       undoStack: [...s.undoStack.slice(-24), snap],
       redoStack: []
     })
-    if (isCyclingMode(mode) && typeof plannerApi()?.onRouteReviewUpdate === 'function') {
+    if (isCyclingMode(mode) && !mergedLeg.mergedBreaks && typeof plannerApi()?.onRouteReviewUpdate === 'function') {
       void recomputeLegsBatch(get, set, [startLegIndex], { bypassCache: true })
     }
     return true
