@@ -32,6 +32,13 @@ const cases = [
   ['secondary', 'way', 'highway=secondary'],
   ['tertiary', 'way', 'highway=tertiary', 'surface=asphalt'],
   ['motor-trunk', 'way', 'highway=trunk', 'lanes=3'],
+  ['divided', 'way', 'highway=trunk', 'oneway=yes'],
+  ['ordinary', 'way', 'highway=trunk', 'lanes=2', 'maxspeed=70'],
+  ['network', 'way', 'highway=trunk', 'oneway=yes', 'route_bicycle_rcn=yes'],
+  ['fast-network', 'way', 'highway=trunk', 'maxspeed=80', 'route_bicycle_ncn=yes'],
+  ['blocked-network', 'way', 'highway=trunk', 'oneway=yes', 'route_bicycle_lcn=yes', 'bicycle=no'],
+  ['blocked-access', 'way', 'highway=trunk', 'oneway=yes', 'route_bicycle_lcn=yes', 'access=no'],
+  ['divided-bridge', 'way', 'highway=trunk', 'oneway=yes', 'bridge=yes'],
   ['motor-trunk-lane', 'way', 'highway=trunk', 'lanes=3', 'cycleway=lane'],
   ['motor-trunk-track', 'way', 'highway=trunk', 'lanes=3', 'cycleway:right=track'],
   ['motor-trunk-bike-allowed', 'way', 'highway=trunk', 'lanes=3', 'bicycle=yes'],
@@ -104,6 +111,15 @@ try {
     close(cost('independent-cycleway'), frontage ? 1 : 1.08)
     close(cost('bicycle-road'), cost('independent-cycleway'))
     close(cost('motor-trunk'), 1.85)
+    for (const id of ['ordinary', 'divided']) {
+      assert.equal(after[id].motorTrunk, 0)
+      close(cost(id), frontage ? 1.42 : 1.30)
+    }
+    close(cost('network'), frontage ? 1.40 : 1.28)
+    close(cost('fast-network'), 1.85)
+    close(cost('blocked-network'), 10000)
+    close(cost('blocked-access'), 10000)
+    close(cost('divided-bridge'), 2.55)
     assert.equal(after['motor-trunk'].motorTrunk, 1)
     assert.equal(after['motor-trunk-separate'].motorTrunk, 1)
     close(cost('motor-trunk-separate'), 1.85)

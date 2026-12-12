@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { chooseCyclingStrategy, cyclingRouteMetrics, mainRoadSelection, weightedRoadDistance } from '../main/routing/cycling-strategy'
+import { chooseCyclingStrategy, cyclingRouteMetrics, mainRoadBudgetClipped, mainRoadSelection, weightedRoadDistance } from '../main/routing/cycling-strategy'
 import { destinationPointMeters } from '../shared/geo'
 import type { Coord } from '../shared/types'
 
@@ -11,11 +11,27 @@ function road(distanceM: number, override: Partial<Metrics> = {}): Metrics {
 }
 
 describe('Cycling strategy decisions relative to the shortest legal road', () => {
+  it('only prioritizes a distance-constrained comparison when the absolute leg limit binds', () => {
+    for (const distance of [18000, 51000, 140000, 230000, 250000, 260000]) expect(mainRoadBudgetClipped(distance)).toBe(false)
+    expect(mainRoadBudgetClipped(240000)).toBe(true)
+    const base = road(240000, { mainRoadM: 145000, ascentM: 2450 })
+    const flat = road(246500, { mainRoadM: 188000, ascentM: 1870 })
+    expect(mainRoadSelection(base, [flat]).index).toBe(1)
+    expect(mainRoadSelection(base, [{ ...flat, distanceM: 250001 }]).index).toBe(0)
+    expect(mainRoadSelection(base, [{ ...flat, mainRoadM: 100000 }]).index).toBe(0)
+  })
+
   it('keeps the final main-road score consistent with the exposed trunk exception and flat surface penalties', () => {
     const vertices: Coord[] = [[36, 0, 20], [...destinationPointMeters(36, 0, Math.PI / 2, 1000), 20]]
     const adjustment = (tags: string) => cyclingRouteMetrics({ source: 'local-brouter', coordinates: vertices,
       ascentM: 0, auditRows: [{ tags, slice: vertices, distM: 1000 }] }).roadAdjustmentM
     expect(adjustment('highway=trunk lanes=3 cycleway:both=separate')).toBeCloseTo(450, 0)
+    expect(adjustment('highway=trunk oneway=yes')).toBe(0)
+    expect(adjustment('highway=trunk lanes=2 maxspeed=70')).toBe(0)
+    expect(adjustment('highway=trunk oneway=yes route_bicycle_rcn=yes')).toBeCloseTo(-20, 0)
+    expect(adjustment('highway=trunk maxspeed=80 route_bicycle_lcn=yes')).toBeCloseTo(450, 0)
+    expect(adjustment('highway=trunk oneway=yes bridge=yes')).toBeCloseTo(450, 0)
+    expect(adjustment('highway=trunk lanes=2 tunnel=yes route_bicycle_ncn=yes')).toBeCloseTo(450, 0)
     expect(adjustment('highway=trunk lanes=3 bicycle=yes')).toBe(0)
     expect(adjustment('highway=trunk lanes=3 cycleway=track')).toBeCloseTo(-100, 0)
     expect(adjustment('highway=residential surface=dirt')).toBeCloseTo(1000, 0)

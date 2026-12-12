@@ -1,6 +1,7 @@
 import { ChevronRight, ExternalLink } from 'lucide-react'
 import type { RouteReview, RouteReviewSection } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
+import { CorridorChoice } from './CorridorChoice'
 
 export const CHECK_LABELS = {
   corroborated: '同向匹配',
@@ -77,18 +78,22 @@ export function RouteReviewCard({ legId, review }: { legId: string; review: Rout
           {pending > 0 && <span className="text-amber-300">{pending} 条待核</span>}
         </p>}
         {review.providerWarning && <p className="text-amber-300">{review.providerWarning}</p>}
-        {alternatives.map((choice) => <button key={choice.id} type="button" data-testid="sidebar-amap-choice"
-          data-review-only={choice.reviewOnly || undefined} aria-pressed={selected === choice.id}
-          onClick={() => select(legId, choice.id)}
-          className={`flex w-full items-center justify-between rounded border px-2 py-1 text-left ${choice.reviewOnly
-            ? 'border-amber-700/60 text-amber-300' : 'border-sky-700/60 text-sky-300'}`}>
-          <span>{choice.providerTrip ? <>高德原报 {(choice.providerTrip.reportedDistanceM / 1000).toFixed(2)} km
-            <span className="block">{choice.providerTrip.connectedDistanceM == null ? '接驳后里程待核'
-              : '接驳后 ' + (choice.providerTrip.connectedDistanceM / 1000).toFixed(2) + ' km'}</span></>
-            : <>高德骑行 · {(choice.path.distanceM / 1000).toFixed(2)} km</>}</span>
-          <span>{choice.reviewOnly ? '待核 · 查看原因' : selected === choice.id ? '已选中' : '切换路线'}</span>
-        </button>)}
-        {selected && <button type="button" className="text-sky-300" onClick={() => select(legId)}>恢复原路线</button>}
+        {alternatives.map((choice) => <div key={choice.id}>
+          <button type="button" data-testid="sidebar-amap-choice"
+            data-review-only={choice.reviewOnly || undefined} aria-pressed={selected === choice.id}
+            onClick={() => select(legId, choice.id)}
+            className={`flex w-full items-center justify-between rounded border px-2 py-1 text-left ${choice.reviewOnly
+              ? 'border-amber-700/60 text-amber-300' : 'border-sky-700/60 text-sky-300'}`}>
+            <span>{choice.providerTrip ? <>高德原报 {(choice.providerTrip.reportedDistanceM / 1000).toFixed(2)} km
+              <span className="block">{choice.providerTrip.connectedDistanceM == null ? '接驳后里程待核'
+                : '接驳后 ' + (choice.providerTrip.connectedDistanceM / 1000).toFixed(2) + ' km'}</span></>
+              : <>高德骑行 · {(choice.path.distanceM / 1000).toFixed(2)} km</>}</span>
+            <span>{choice.reviewOnly ? '待核 · 查看原因' : selected === choice.id ? '已选中' : '切换路线'}</span>
+          </button>
+          <CorridorChoice legId={legId} choice={choice} />
+        </div>)}
+        {selected && !review.alternatives?.some(a => a.id === selected && a.reconstructedFrom) &&
+          <button type="button" className="text-sky-300" onClick={() => select(legId)}>恢复原路线</button>}
         <div className="flex items-center gap-3">
           {link && <a href={link} target="_blank" rel="noopener noreferrer" title={trip ? '在高德打开本段起终点' : '在高德打开局部核查位置'} className="inline-flex items-center gap-1 text-sky-300">
             高德自行车{trip ? ' · 整段' : ''} <ExternalLink className="h-3 w-3" aria-hidden="true" />

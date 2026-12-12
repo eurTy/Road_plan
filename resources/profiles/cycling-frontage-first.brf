@@ -60,10 +60,6 @@ assign hascycleway =
 assign is_standalone_cycleway = or highway=cycleway bicycle_road=yes
 assign has_bike_access_evidence = or bicycle_allowed or is_standalone_cycleway hascycleway
 assign is_classified_road = highway=trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link
-assign is_motor_trunk =
-  and highway=trunk|trunk_link
-  and ( not has_bike_access_evidence )
-  ( or is_high_exposure is_motor_oneway )
 assign is_motor_tunnel =
   and tunnel=yes
   and ( not has_bike_access_evidence )
@@ -73,6 +69,16 @@ assign is_motor_bridge =
   and ( not has_bike_access_evidence )
   and is_classified_road
   ( or is_motor_oneway is_high_exposure )
+assign is_motor_trunk =
+  and highway=trunk|trunk_link
+  and ( not has_bike_access_evidence )
+  ( or is_motor_bridge or is_motor_tunnel or lanes=3|4|5|6|7|8 maxspeed=80|90|100|110|120|130 )
+assign is_divided_trunk =
+  and highway=trunk|trunk_link
+  and ( not has_bike_access_evidence )
+  ( or is_motor_oneway lanes=2 )
+# A cycle network relation can adjust preference only, never access.
+assign bike_network = or route_bicycle_lcn=yes or route_bicycle_rcn=yes route_bicycle_ncn=yes
 
 assign has_opposite_cycleway =
   or cycleway=opposite|opposite_lane|opposite_track
@@ -110,7 +116,7 @@ assign surface_penalty =
   else 0
 
 assign traffic_penalty =
-  if or is_standalone_cycleway is_motor_trunk then 0
+  if or is_standalone_cycleway or is_motor_trunk is_divided_trunk then 0
   else if highway=trunk|trunk_link|primary|primary_link|secondary|secondary_link then
     ( if is_fast_road then 0.35
       else if is_multi_lane then 0.18
@@ -147,6 +153,7 @@ assign road_cost =
   else if highway=tertiary|tertiary_link then 1.14
   else if highway=unclassified|residential then 1.32
   else if is_motor_trunk then 1.85
+  else if is_divided_trunk then ( if bike_network then 1.40 else 1.42 )
   else if highway=primary|primary_link then 1.26
   else if highway=trunk|trunk_link then 1.34
   else if highway=living_street then 2.0

@@ -22,7 +22,7 @@ import {
 } from '@shared/geo'
 import type { RoadPlanAPI } from '@shared/ipc'
 import { BASEMAPS } from '@shared/opacity'
-import { isCyclingMode, routeGeometry } from '@shared/route-choices'
+import { canReconstructCorridor, isCyclingMode, routeGeometry } from '@shared/route-choices'
 import { usesRestrictedCarriageway } from '@shared/route-alignment'
 import { ferryStatus } from '@shared/route-ferry'
 import { measureCompletedRoutes, projectOnCompletedRoute } from '@shared/route-measurements'
@@ -181,6 +181,8 @@ export interface ChoicePoint { x: number; y: number }
 
 interface AppState {
   choicePrompt: { hits: RouteHit[]; at?: ChoicePoint } | null
+  corridorJobs: Record<string, { key: string; choiceId: string; leg: RouteLeg; revision: number; pins: string }>
+  reconstructCorridor: (legId: string, choiceId: string) => Promise<void>
   mode: AppMode
   theme: ThemeMode
   basemapId: BasemapId
@@ -413,6 +415,7 @@ function applyReview(packet: RouteReviewUpdate) {
 // Drag starts invalidate only the touched spans. Return the new reference for
 // the map's identity-based drag guard, including when Escape cancels the edit.
 export function interruptLegReview(leg: RouteLeg): RouteLeg {
+  cancelCorridor(leg.id)
   if (!leg.reviewPending) return leg
   forgetReview(leg.id, true)
   const stopped: RouteLeg = { ...leg, reviewPending: undefined, needsManualVerify: true,
@@ -478,7 +481,15 @@ async function stopEngineRoute(key?: string): Promise<void> {
   }
 }
 
+function cancelCorridor(legId: string): void {
+  const { [legId]: job, ...others } = useAppStore.getState().corridorJobs
+  if (!job) return
+  void stopEngineRoute(job.key)
+  useAppStore.setState({ corridorJobs: others })
+}
+
 function cancelLegJob(legId: string): void {
+  cancelCorridor(legId)
   forgetReview(legId, !activeLegTokens.has(legId))
   const token = activeLegTokens.get(legId)
   if (token === undefined) return
@@ -1240,6 +1251,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   showHeatmapOverlay: false,
   showRouteAlternatives: true,
   choicePrompt: null,
+  corridorJobs: {},
 
   project: null,
   importedRawTracks: [],
@@ -1321,6 +1333,41 @@ export const useAppStore = create<AppState>((set, get) => ({
   setSelectedSegmentId: (selectedSegmentId) => set({ selectedSegmentId }),
   setRoadCandidates: (roadCandidates) => set({ roadCandidates }),
   setHoverCoord: (hoverCoord) => set({ hoverCoord }),
+  reconstructCorridor: async (legId, choiceId) => {
+    const s = get()
+    const leg = s.legs.find(l => l.id === legId)
+    const review = leg?.review
+    const choice = review?.alternatives?.find(a => a.id === choiceId)
+    if (!leg || !review || !choice || !canReconstructCorridor(choice) || leg.isPending || leg.reviewPending ||
+        s.corridorJobs[legId] || activeLegTokens.has(legId) || !isCyclingMode(leg.mode)) return
+    const from = s.waypoints[leg.fromIndex], to = s.waypoints[leg.toIndex]
+    if (!from || !to) return
+    const job = { key: 'corridor:' + ++legJobTokenSeq, choiceId, leg, revision: projectRevision, pins: pinSignature(s, leg) }
+    set({ corridorJobs: { ...s.corridorJobs, [legId]: job } })
+    try {
+      const reference = leg.auditIncomplete && leg.originalPath ? leg.originalPath : routeGeometry(leg)
+      const prohibitions = [reference, leg, ...review.alternatives?.map(a => a.path) ?? []]
+        .flatMap(path => path.risks ?? []).filter(r => r.access === 'prohibited')
+      const result = await getRoadPlanApi().reconstructCorridor({
+        requestKey: job.key, reference, choice, prohibitions, nogos: s.nogoPoints,
+        waypoints: [[from.lon, from.lat], ...leg.viaCoords ?? [], [to.lon, to.lat]]
+      })
+      const state = get()
+      if (state.corridorJobs[legId] !== job || !state.legs.includes(leg) ||
+          projectRevision !== job.revision || job.pins !== pinSignature(state, leg)) return
+      if ('error' in result) return state.pushToast(result.error, 'warning')
+      const { [legId]: _done, ...others } = state.corridorJobs
+      const alternatives = (review.alternatives ?? []).filter(a => a.reconstructedFrom !== choiceId)
+      const updated = { ...leg, review: { ...review, alternatives: [...alternatives, result.alternative] } }
+      set({ corridorJobs: others, legs: state.legs.map(item => item === leg ? updated : item) })
+      state.pushToast('3D 路网备选已生成，可在路线详情中比较和切换')
+    } catch {
+      if (get().corridorJobs[legId] === job) get().pushToast('走廊试算失败，请稍后重试', 'warning')
+    } finally {
+      const { [legId]: current, ...others } = get().corridorJobs
+      if (current === job) set({ corridorJobs: others })
+    }
+  },
   selectRouteAlternative: (legId, choiceId, at) => {
     const s = get()
     if (s.choicePrompt) set({ choicePrompt: null })
@@ -2648,6 +2695,10 @@ export const useAppStore = create<AppState>((set, get) => ({
 useAppStore.subscribe((state, prev) => {
   if (state.legs === prev.legs && state.waypoints === prev.waypoints && state.nogoPoints === prev.nogoPoints &&
       state.amapKey === prev.amapKey && state.project === prev.project) return
+  for (const [id, job] of Object.entries(state.corridorJobs)) {
+    if (job.revision !== projectRevision || state.project !== prev.project || !state.legs.includes(job.leg) ||
+        pinSignature(state, job.leg) !== job.pins) cancelCorridor(id)
+  }
   for (const [id, job] of reviews) {
     if (isLegJobActive(id, job.id.legRevision)) {
       if (job.id.projectRevision !== projectRevision || state.amapKey !== prev.amapKey || state.nogoPoints !== prev.nogoPoints) {

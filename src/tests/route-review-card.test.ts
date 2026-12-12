@@ -99,3 +99,23 @@ it('renders a standalone pending card without a marker or a map slot', async () 
   const html = renderToStaticMarkup(PendingChoiceCard({ choice, link: section().amapUrl, busy: false, retry: vi.fn() }))
   for (const label of ['桥隧车道通行待核', '仅供对比', '重新核对', '在高德打开']) expect(html).toContain(label)
 })
+
+it('offers a manual graph solve on both pending and connected 2D cards but never for a blocked or over-limit offer', async () => {
+  const module = '../renderer/src/components/RouteChoicePrompt.tsx'
+  const { PendingChoiceCard } = await import(module)
+  const choice = alternative('amap', true)
+  const label = '按此走向试算 3D 路网'
+  const popup = () => renderToStaticMarkup(PendingChoiceCard({ choice, legId: 'middle', busy: false, retry: vi.fn() }))
+  const sidebar = () => renderToStaticMarkup(card({ legId: 'middle', review: { ...section(), alternatives: [choice] } }))
+  expect(popup()).toContain(label)
+  expect(sidebar()).toContain(label)
+  choice.reviewOnly = false
+  choice.path.auditIncomplete = true
+  expect(sidebar()).toContain(label)
+  choice.path.routingIssue = { code: 'blocked-crossing' }
+  expect(popup()).not.toContain(label)
+  expect(sidebar()).not.toContain(label)
+  choice.path.routingIssue = undefined
+  choice.providerTrip = { amapUrl: '', reportedDistanceM: 250001 }
+  expect(sidebar()).not.toContain(label)
+})

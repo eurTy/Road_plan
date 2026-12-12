@@ -353,6 +353,21 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
     }
   })
 
+  it.each([[mainRoadBrf, 1.30], [frontageBrf, 1.42]] as const)('separates divided and high-exposure trunks %#', (profile, ordinary) => {
+    const road = (extra: Record<string, string>) =>
+      evaluateBrfWayVars(profile, { highway: 'trunk', oneway: 'yes', ...extra }).costfactor
+    expect(road({})).toBeCloseTo(ordinary)
+    expect(road({ lanes: '2', maxspeed: '70' })).toBeCloseTo(ordinary)
+    expect(road({ route_bicycle_rcn: 'yes' })).toBeCloseTo(ordinary - 0.02)
+    expect(road({ maxspeed: '80', route_bicycle_ncn: 'yes' })).toBeCloseTo(1.85)
+    expect(road({ lanes: '3' })).toBeCloseTo(1.85)
+    expect(road({ bridge: 'yes', route_bicycle_lcn: 'yes' })).toBeCloseTo(2.55)
+    for (const deny of ['access', 'bicycle', 'motorroad', 'highway']) {
+      const value = deny === 'motorroad' ? 'yes' : deny === 'highway' ? 'motorway' : 'no'
+      expect(road({ [deny]: value, route_bicycle_rcn: 'yes' })).toBe(10000)
+    }
+  })
+
   it('weighs main-road bridge, tunnel and ground edges while preserving access rules', () => {
     const trunk = { highway: 'trunk', lanes: '3', maxspeed: '80', oneway: 'yes' }
     const cost = (tags: Record<string, string>) => evaluateBrfWayVars(mainRoadBrf, tags).costfactor

@@ -8,6 +8,8 @@ import type {
   BRouterTarget,
   LocalRoutingStatus,
   Coord,
+  CorridorRequest,
+  CorridorResult,
   FootprintSegment,
   ImportReport,
   NogoPoint,
@@ -55,6 +57,7 @@ export const IPC = {
   EXPORT_ROUTE: 'export:route',
 
   ROUTE_COMPUTE: 'route:compute',
+  ROUTE_RECONSTRUCT: 'route:reconstruct-corridor',
   ROUTE_REVIEW_UPDATE: 'route:review-update',
   ROUTE_PROGRESS: 'route:progress',
   ROUTE_CANCEL: 'route:cancel',
@@ -117,6 +120,7 @@ export interface RoadPlanAPI {
   onRouteReviewUpdate: (listener: (update: RouteReviewUpdate) => void) => () => void
   onRouteProgress: (requestKey: string, listener: (stage: RouteProgressStage, tile?: RoutingTileProgress) => void) => () => void
   cancelRoute: (requestKey?: string) => Promise<void>
+  reconstructCorridor: (request: CorridorRequest) => Promise<CorridorResult>
   previewRoute: (
     legs: { waypoints: [number, number][]; mode: RoutingMode }[],
     options?: { nogos?: NogoPoint[] }

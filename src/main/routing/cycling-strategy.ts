@@ -28,19 +28,25 @@ function mainRoadAdjustment(tags: Map<string, string>, highway: string | undefin
   const separated = highway === 'cycleway' || tags.get('bicycle_road') === 'yes'
   const facilities = ['cycleway', 'cycleway:left', 'cycleway:right', 'cycleway:both'].map((key) => tags.get(key) ?? '')
   const direction = tags.get('reversedirection') === 'yes' ? 'backward' : 'forward'
-  const bicycleAccess = tags.get('bicycle:' + direction) ?? tags.get('bicycle') ?? ''
-  const hasBikeEvidence = separated || /^(yes|designated|permissive)$/.test(bicycleAccess) ||
+  const directional = tags.get('bicycle:' + direction) ?? ''
+  const hasBikeEvidence = separated || /^(yes|designated)$/.test(directional) ||
+    (!/^(no|use_sidepath)$/.test(directional) && /^(yes|designated|permissive)$/.test(tags.get('bicycle') ?? '')) ||
     facilities.some((facility) => /^(track|opposite_track|lane|opposite_lane|share_busway|shared_lane)$/.test(facility))
-  const exposedTrunk = !hasBikeEvidence && /^(trunk|trunk_link)$/.test(highway ?? '') &&
-    (/^(yes|true|1|-1)$/.test(tags.get('oneway') ?? '') || /^[3-8]$/.test(tags.get('lanes') ?? '') ||
-      /^(60|70|80|90|100|110|120|130)$/.test(tags.get('maxspeed') ?? ''))
+  const trunk = !hasBikeEvidence && /^(trunk|trunk_link)$/.test(highway ?? '')
+  const oneWay = /^(yes|true|1|-1)$/.test(tags.get('oneway') ?? '')
+  const lanes = Number(tags.get('lanes')), speed = Number(tags.get('maxspeed'))
+  const structure = /^(yes|movable)$/.test(tags.get('bridge') ?? '') || tags.get('tunnel') === 'yes'
+  const exposedTrunk = trunk && (lanes >= 3 || speed >= 80 || (structure && (oneWay || speed >= 60)) ||
+    (tags.get('tunnel') === 'yes' && lanes === 2))
+  const network = trunk && !exposedTrunk && (oneWay || lanes === 2) &&
+    ['route_bicycle_lcn', 'route_bicycle_rcn', 'route_bicycle_ncn'].some(key => tags.get(key) === 'yes')
   const classified = /^(trunk|primary|secondary|tertiary)(_link)?$/.test(highway ?? '')
   const facilityDiscount = separated ? 0.22 : !classified ? 0 :
     facilities.some((facility) => /^(track|opposite_track)$/.test(facility)) ? 0.10 :
     facilities.some((facility) => /^(lane|opposite_lane|share_busway|shared_lane)$/.test(facility)) ? 0.05 : 0
   // Keep the whole-route comparison from crediting high-exposure or unpaved
   // edges as ordinary main roads when the shortest profile generated that path.
-  return length * ((exposedTrunk ? 0.45 : 0) + (highway === 'track' && !paved ? 0.45 : 0) +
+  return length * ((exposedTrunk ? 0.45 : network ? -0.02 : 0) + (highway === 'track' && !paved ? 0.45 : 0) +
     (rough ? 1.00 : compact ? 0.30 : 0) - facilityDiscount)
 }
 
@@ -148,6 +154,10 @@ function absoluteAllowance(distanceM: number, main = false): number {
 
 function detourBudget(distanceM: number, main = false): number {
   return Math.min(distanceM * (main ? 0.08 : 0.05), absoluteAllowance(distanceM, main), ROUTE_LEG_LIMIT_M - distanceM)
+}
+
+export function mainRoadBudgetClipped(distanceM: number): boolean {
+  return distanceM < ROUTE_LEG_LIMIT_M && distanceM + detourBudget(distanceM, true) >= ROUTE_LEG_LIMIT_M
 }
 
 // Short tunnels can require a substantial relative detour even on a short trip.

@@ -18,13 +18,13 @@ import type {
   TrackPoint
 } from './types'
 import { ferryStatus } from './route-ferry'
-import { isCyclingMode, lacksRoutingCoverage } from './route-choices'
+import { isCyclingMode, lacksRoutingCoverage, ROUTE_LEG_LIMIT_M } from './route-choices'
 
 const EARTH_RADIUS_M = 6371008.8
 const DEG_TO_RAD = Math.PI / 180
 const RAD_TO_DEG = 180 / Math.PI
 
-export const ROUTE_LEG_LIMIT_M = 250_000
+export { ROUTE_LEG_LIMIT_M }
 export const ROUTE_LEG_LIMIT_MESSAGE = '单段超过 250 km，建议设置更密集的途经点'
 
 /**

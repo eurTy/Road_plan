@@ -359,7 +359,7 @@ export const MapCanvas: React.FC = () => {
       if (!drag.moved) {
         if (!draggedPastThreshold(event.clientX - drag.startX, event.clientY - drag.startY)) return
         lineHandledClick = true
-        if (drag.leg.reviewPending) {
+        if (drag.leg.reviewPending || useAppStore.getState().corridorJobs[drag.leg.id]) {
           lineDragRef.current = null
           drag.leg = interruptLegReview(drag.leg)
           lineDragRef.current = drag

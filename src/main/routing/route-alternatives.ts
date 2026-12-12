@@ -130,8 +130,9 @@ export function addRouteAlternative(
       !commonEndpoint(original, line, true)) return
   const path = routeGeometry(result)
   path.coordinates = line.slice()
-  path.coordinates[0] = original[0]
-  path.coordinates[line.length - 1] = original[original.length - 1]
+  // A 2D reference must not strip the graph heights at matching stops.
+  if (!meta.reconstructedFrom || original[0].length === 3) path.coordinates[0] = original[0]
+  if (!meta.reconstructedFrom || original.at(-1)!.length === 3) path.coordinates[line.length - 1] = original.at(-1)!
   retainRoadEvidence(result, path)
   const reviewed = crossing ?? reviewedBypasses.get(result)
   if (meta.bypass && reviewed) reviewedBypasses.set(path, reviewed)

@@ -326,6 +326,9 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
     }
   )
 
+  ipcMain.handle(IPC.ROUTE_RECONSTRUCT, (_ev, request) =>
+    routing.reconstructCorridor(request, routingPrivacyZones()))
+
   ipcMain.handle(IPC.ROUTE_CANCEL, (_ev, requestKey?: string) => {
     routing.cancelRoute(typeof requestKey === 'string' ? requestKey : undefined)
   })

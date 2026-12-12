@@ -2,13 +2,14 @@ import { useEffect, useRef } from 'react'
 import type { Map as RoadMap } from 'maplibre-gl'
 import type { RouteAlternative } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
+import { CorridorChoice } from './CorridorChoice'
 
 const close = () => {
   if (useAppStore.getState().choicePrompt) useAppStore.setState({ choicePrompt: null })
 }
 
-export function PendingChoiceCard({ choice, link, busy, retry }: {
-  choice: RouteAlternative; link?: string; busy: boolean; retry: () => void
+export function PendingChoiceCard({ choice, link, busy, retry, legId }: {
+  choice: RouteAlternative; link?: string; busy: boolean; retry: () => void; legId?: string
 }) {
   const trip = choice.providerTrip
   const href = trip?.amapUrl ?? link
@@ -19,6 +20,7 @@ export function PendingChoiceCard({ choice, link, busy, retry }: {
       ? '接驳后里程尚未确定' : '接驳后 ' + (trip.connectedDistanceM / 1000).toFixed(2) + ' km'}</p>}
     <p className="mt-2 font-medium text-amber-900">{choice.path.warning || '通行条件待核对'}</p>
     <p className="mt-1 text-slate-600">仅供对比，暂不能切换为主线。</p>
+    {legId && <CorridorChoice legId={legId} choice={choice} popup />}
     <div className="mt-3 flex items-center gap-4 text-sky-800">
       <button type="button" disabled={busy} onClick={retry} className="font-semibold disabled:opacity-50">
         {busy ? '核对中…' : '重新核对'}
@@ -52,7 +54,17 @@ export function RouteChoicePrompt({ map }: { map: RoadMap | null }) {
       document.removeEventListener('pointerdown', outside, true)
     }
   }, [map, prompt])
-  useEffect(() => close, [map, show, legs])
+  useEffect(() => close, [map, show])
+  const previous = useRef(legs)
+  useEffect(() => {
+    const prior = previous.current
+    previous.current = legs
+    if (prior === legs || !prompt) return
+    // Appending a 3D choice keeps the original provider object and its card alive.
+    const { legId, choiceId } = prompt.hits[0]
+    const offered = prior.find(l => l.id === legId)?.review?.alternatives?.find(c => c.id === choiceId)
+    if (!offered || !legs.find(l => l.id === legId)?.review?.alternatives?.includes(offered)) close()
+  }, [legs, prompt])
   if (!map || !prompt) return null
   const items = prompt.hits.flatMap(({ legId, choiceId, active }) => {
     const leg = legs.find((l) => l.id === legId)
@@ -71,7 +83,7 @@ export function RouteChoicePrompt({ map }: { map: RoadMap | null }) {
     onMouseDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
     <button type="button" className="float-right px-1 text-sm" aria-label="关闭路线方案" onClick={close}>×</button>
     {prompt.hits.length === 1 && choice?.reviewOnly
-      ? <PendingChoiceCard choice={choice} busy={busy}
+      ? <PendingChoiceCard choice={choice} legId={leg.id} busy={busy}
           link={sections[choice.section]?.amapUrl}
           retry={() => { close(); void useAppStore.getState().retryLeg(leg.id) }} />
       : <><b>选择重叠路线</b>

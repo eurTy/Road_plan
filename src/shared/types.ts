@@ -292,6 +292,8 @@ export type RouteGeometry = Pick<RouteLeg, 'coordinates' | 'distanceM' | 'ascent
 
 export interface RouteAlternative {
   id: string
+  /** ID of the provider alternative used for a rider-requested graph solve. */
+  reconstructedFrom?: string
   section: number
   source: 'local-go' | 'brouter' | 'amap'
   reviewOnly?: boolean
@@ -302,6 +304,17 @@ export interface RouteAlternative {
   anchor: [number, number]
   path: RouteGeometry
 }
+
+export interface CorridorRequest {
+  requestKey: string
+  waypoints: [number, number][]
+  nogos: NogoPoint[]
+  reference: RouteGeometry
+  choice: RouteAlternative
+  prohibitions: RouteRiskSegment[]
+}
+
+export type CorridorResult = { alternative: RouteAlternative } | { error: string }
 
 export interface RouteReview extends RouteReviewSection {
   providerWarning?: string

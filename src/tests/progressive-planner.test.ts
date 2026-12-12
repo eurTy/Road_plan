@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { navigationExportIssue, REVIEW_EXPORT_HOLD } from '../shared/geo'
-import type { Coord, ProjectStatePayload, RouteComputeOptions, RouteResult, RouteReviewUpdate, RoutingMode } from '../shared/types'
+import type { Coord, CorridorRequest, CorridorResult, ProjectStatePayload, RouteComputeOptions, RouteResult, RouteReviewUpdate, RoutingMode } from '../shared/types'
 import { useAppStore, clearLegCacheForTests, interruptLegReview } from '../renderer/src/store/useAppStore'
 
 const state = useAppStore.getState
@@ -138,6 +138,49 @@ describe('progressive planner', () => {
     hidden: () => useAppStore.setState(s => ({ legs: [{ ...s.legs[0], viaCoords: [[114.206,30.501]] }, s.legs[1]] })),
     pin: () => useAppStore.setState(s => ({ waypoints: [{ ...s.waypoints[0], lon:114.199 }, ...s.waypoints.slice(1)] }))
   }
+  async function trial() {
+    await plan(3)
+    const original = interruptLegReview(state().legs[0])
+    const graph = original.review!.alternatives![0]
+    const provider = { ...graph, id: 'provider', source: 'amap' as const, reviewOnly: true,
+      path: { ...graph.path, auditIncomplete: true } }
+    const leg = { ...original, review: { ...original.review!, alternatives: [graph, provider] } }
+    useAppStore.setState(s => ({ legs: [leg, s.legs[1]] }))
+    let resolve!: (result: CorridorResult) => void
+    const start = vi.fn((_req: CorridorRequest) => new Promise<CorridorResult>(done => { resolve = done }))
+    Object.assign((window as unknown as { roadplan: object }).roadplan, { reconstructCorridor: start })
+    const pending = state().reconstructCorridor(leg.id, provider.id)
+    await state().reconstructCorridor(leg.id, provider.id)
+    expect(start).toHaveBeenCalledTimes(1)
+    const done = async () => {
+      resolve({ alternative: { ...graph, id: 'built', reconstructedFrom: provider.id } })
+      await pending
+    }
+    return { done, leg, key: start.mock.calls[0][0].requestKey }
+  }
+
+  it('attaches a manual graph choice without moving the main line, then switches and restores', async () => {
+    const { done, leg } = await trial()
+    await done()
+    expect(state().legs[0].coordinates).toBe(leg.coordinates)
+    expect(state().corridorJobs).toEqual({})
+    expect(state().legs[0].review?.alternatives?.find(a => a.id === 'provider')?.reviewOnly).toBe(true)
+    state().selectRouteAlternative(leg.id, 'built')
+    expect(state().legs[0].distanceM).toBe(1200)
+    state().selectRouteAlternative(leg.id)
+    expect(state().legs[0].coordinates).toEqual(leg.coordinates)
+  })
+
+  it.each(Object.keys(edits) as (keyof typeof edits)[])('aborts a corridor job and drops its stale result on %s', async key => {
+    const job = await trial()
+    await edits[key]()
+    await settled()
+    expect(cancel).toHaveBeenCalledWith(job.key)
+    const before = state().legs
+    await job.done()
+    expect(state().legs).toBe(before)
+    expect(state().corridorJobs).toEqual({})
+  })
   it.each(Object.keys(edits) as (keyof typeof edits)[])('cancels and drops the old reply on %s', async key => {
     await plan(3)
     const old = replies[0]

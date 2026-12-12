@@ -27,7 +27,8 @@ import {
   ROUTE_LEG_LIMIT_MESSAGE
 } from '../../shared/geo'
 import { PREVIEW_MAX_SPAN_M } from '../../shared/route-preview'
-import { AMAP_BICYCLING_PROFILE, isCyclingMode, routeGeometry } from '../../shared/route-choices'
+import { AMAP_BICYCLING_PROFILE, canReconstructCorridor, isCyclingMode, routeGeometry } from '../../shared/route-choices'
+import { divergentRuns, graphGuide, type CorridorGuide } from './corridor-reconstruction'
 import type {
   BRouterAttempt,
   BRouterProbe,
@@ -38,6 +39,8 @@ import type {
   BRouterOnlineCheck,
   BRouterStatus,
   Coord,
+  CorridorRequest,
+  CorridorResult,
   CyclingMode,
   CyclingStrategy,
   FootprintSegment,
@@ -69,7 +72,7 @@ import { BRouterTileCache, brouterTileName, brouterTileNames, isBRouterTileName 
 import { bundledBRouterEntry, copyRuntimeSeed, localHttp, reserveLoopbackPort, runtimeJavaEnvironment } from './brouter-local-runtime'
 import { addRouteAlternative, anchorReviewCorridor, bypassesReviewedCrossing, corridorGuides, followsCorridor } from './route-alternatives'
 import { compareRoutePaths, MIN_MEANINGFUL_SAVING_M } from './route-equivalence'
-import { chooseCyclingStrategy, climbBenefit, cyclingRouteMetrics, mainRoadSelection, safetyDetourLimit, weightedRoadDistance } from './cycling-strategy'
+import { chooseCyclingStrategy, climbBenefit, cyclingRouteMetrics, mainRoadBudgetClipped, mainRoadSelection, safetyDetourLimit, weightedRoadDistance } from './cycling-strategy'
 import { mergeReviewedRoute, newTimings, timed, REVIEW_TIMEOUT_MS } from './route-phases'
 import { hasContinuousProviderSteps, matchesCyclingPath, queryAmapCyclingPaths, usesRestrictedCarriageway, usesReviewedCrossing, verifyAmapCycling, CyclingQueryCache, sameReviewCorridor, type RouteAlignmentWorker } from './amap-cycling-review'
 import { buildProviderFerryRoute, markFerryParts } from './ferry-routing'
@@ -1360,6 +1363,146 @@ export class BRouterService {
     }
   }
 
+  /** A rider action, independent of the six requests available to the original leg.
+   * Never splice provider coordinates, inherit a provider clearance or call AMap. */
+  async reconstructCorridor(input: CorridorRequest, zones: PrivacyZone[] | null): Promise<CorridorResult> {
+    const { requestKey, waypoints, reference, choice, nogos, prohibitions } = input
+    if (!canReconstructCorridor(choice)) return { error: '该高德方案不符合试算条件' }
+    const target = choice.path.coordinates
+    const validPoint = ([x, y]: Coord) => Number.isFinite(x) && Number.isFinite(y) && Math.abs(x) <= 180 && Math.abs(y) <= 90
+    if (!requestKey?.startsWith('corridor:') || waypoints.length < 2 || reference.coordinates.length < 2 ||
+        ![waypoints, target, reference.coordinates].every(line => line.every(validPoint)) ||
+        nogos.some(n => !validPoint([n.lon, n.lat]) || !Number.isFinite(n.radiusM) || n.radiusM <= 0)) {
+      return { error: '路线或避让点数据不完整' }
+    }
+    if (!zones || conflictsWithRouteLimits(target, [], zones) || conflictsWithRouteLimits(reference.coordinates, [], zones) ||
+        waypoints.some(p => isPrivateWaypoint(p, zones))) return { error: '隐私保护已阻止走廊试算' }
+    const pins = matchRouteWaypoints(reference.coordinates, waypoints)?.map(p => p.point)
+    if (!pins) return { error: '当前路网与原途经点不匹配，请先重新算路' }
+    // Never infer the order of hidden stops by sorting their straight-line distances.
+    const [first, last] = [target[0], target.at(-1)!]
+    const ordered = matchRouteWaypoints(target, [[first[0], first[1]], ...pins.slice(1, -1), [last[0], last[1]]])
+    if (!ordered) return { error: '高德走向与原途经点顺序不匹配' }
+    const splits = divergentRuns(target, reference.coordinates)
+    if (!splits.windows.length) return { error: '与当前路网走向接近，没有可独立试算的分歧路段' }
+    const forbidden = prohibitions.filter(r => r.access === 'prohibited')
+    const tiles = this.tiles
+    const names = [...new Set([...brouterTileNames(pins), ...brouterTileNames(target.map(([x, y]) => [x, y]))])]
+    const controller = new AbortController()
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(ROUTE_BUDGET_MS)])
+    this.cancelRoute(requestKey)
+    this.activeRouteControllers.set(requestKey, controller)
+    const lease = tiles?.reserve(names)
+    const scope = this.native?.begin()
+    try {
+      const cached = tiles ? (await Promise.all(names.map(n => tiles.has(n)))).every(Boolean) : this.localRunning
+      if (cached && !this.localRunning) await untilCancelled(this.startLocalServer(), signal)
+      const onlineBase = cached || this.offlineOnly || !onlineNetworkAvailable() ? undefined :
+        [resolveOnlineBRouterUrl(), this.backupUrl].find(url => url && (this.onlineChecks.get(url)?.retryAt ?? 0) <= Date.now())
+      if (!cached && !onlineBase) return { error: this.offlineOnly || !onlineNetworkAvailable()
+        ? '离线时缺少本段路网，联网后可再次试算' : '在线 BRouter 正在冷却，稍后可再次试算' }
+      const options: RouteSearchOptions = {
+        phase: 'first', snapWaypoints: false, strictBikeAccess: true, workerScope: scope, nogos,
+        restrictedRoadNogos: structureRetryNogos(forbidden), onlineAllowed: !!onlineBase, onlineBase,
+        publicGraphs: { remaining: PUBLIC_GRAPH_GET_LIMIT, limited: false, replies: new Map(), signal },
+        localSolves: new Map()
+      }
+      const solve = async (points: [number, number][], mode: CyclingMode) => {
+        signal.throwIfAborted()
+        const route = await this.routeWithChunking(points, mode, signal, false, options, zones)
+        signal.throwIfAborted()
+        return route
+      }
+      const exclude = (p: [number, number]) => isPrivateWaypoint(p, zones) ||
+        nogos.some(n => fastHaversineMeters(...p, n.lon, n.lat) <= n.radiusM)
+      const guides: CorridorGuide[] = []
+      for (const window of splits.windows.slice(0, 2)) {
+        const probe = await solve(window.probe, 'cycle-shortest')
+        if (probe.transientFailure) return { error: probe.warning || '路网探测超时，请稍后重试' }
+        if (!auditedGraphRoute(probe)) continue
+        const guide = graphGuide(target, window, probe.auditRows!, exclude)
+        if (guide) { guides.push(guide); break }
+      }
+      if (!guides.length) return { error: '未找到同向、连续且远离桥隧的地面路网引导点' }
+      const stops = () => {
+        const result = [pins[0]]
+        const pending = [...guides].sort((a, b) => a.along - b.along)
+        let end = 0
+        for (let i = 1; i < pins.length; i++) {
+          end += i === pins.length - 1 ? Infinity : computeGeodesicLengthMeters(waypointSpan(target, ordered, i - 1))
+          while (pending.length && pending[0].along < end) result.push(pending.shift()!.point)
+          result.push(pins[i])
+        }
+        return result
+      }
+      let mode: CyclingMode = 'cycle-low-climb'
+      let points = stops()
+      let raw = await solve(points, mode)
+      if (raw.distanceM > ROUTE_LEG_LIMIT_M && auditedGraphRoute(raw)) {
+        // A distance solve may satisfy the cap by abandoning a different part of
+        // the corridor. Recover only those losses backed by the terrain solve.
+        const terrain = raw
+        mode = 'cycle-shortest'
+        raw = await solve(points, mode)
+        if (auditedGraphRoute(raw)) {
+          const lost = divergentRuns(target, raw.coordinates)
+          for (const window of lost.windows.slice(0, 2)) {
+            if (guides.some(g => g.along >= window.start && g.along <= window.end)) continue
+            const guide = graphGuide(target, window, terrain.auditRows!, exclude)
+            if (guide) guides.push(guide)
+          }
+          if (guides.length > 1) {
+            points = stops()
+            raw = await solve(points, mode)
+          }
+        }
+      }
+      if (raw.routingIssue?.code === 'blocked-ferry') return { error: '该走向需要乘坐禁携车轮渡' }
+      if (!this.isResolvedRoute(raw)) return { error: raw.warning || '未找到连续的可骑道路' }
+      const checked = raw.accessDataMissing || raw.risks?.some(r => r.access)
+        ? await this.resolveStructureAccess(points, mode, raw, options, zones, signal) : raw
+      const result = reviewCrossingGeometry(await this.applyLocalReviews(points, mode, raw, checked, options, zones, signal))
+      signal.throwIfAborted()
+      if (result.routingIssue?.code === 'blocked-ferry') return { error: '该走向需要乘坐禁携车轮渡' }
+      if (result.blockedByProhibition || result.risks?.some(r => r.access === 'prohibited') ||
+          forbidden.some(r => usesRestrictedCarriageway(r.coordinates, result.coordinates))) {
+        return { error: '试算路线仍命中明确禁行路段，未找到合法绕行' }
+      }
+      if (result.distanceM > ROUTE_LEG_LIMIT_M || computeGeodesicLengthMeters(result.coordinates) > ROUTE_LEG_LIMIT_M) {
+        return { error: ROUTE_LEG_LIMIT_MESSAGE }
+      }
+      if (!auditedGraphRoute(result) || !result.parts?.length ||
+          result.parts.some((part, i, parts) => part.startIndex !== (i ? parts[i - 1].endIndex : 0) ||
+            part.endIndex <= part.startIndex) || result.parts.at(-1)!.endIndex !== result.coordinates.length - 1 ||
+          !matchRouteWaypoints(result.coordinates, points, 2) ||
+          !matchRouteWaypoints(result.coordinates, waypoints) || conflictsWithRouteLimits(result.coordinates, nogos, zones)) {
+        return { error: '没有找到满足原途经点、避让和通行条件的连续路网路线' }
+      }
+      if (result.parts?.some(p => p.ferry)) return { error: '走廊试算包含轮渡，无法提供完整骑行高程' }
+      if (!completeGraphRoute(result) || !Number.isFinite(result.ascentM) || !Number.isFinite(result.descentM)) {
+        return { error: '路网高程缺失或坡度未知，无法生成完整 3D 路线' }
+      }
+      if (divergentRuns(target, result.coordinates).missingM >= splits.missingM) {
+        return { error: '路网绕行未能更贴近高德走向，已保留当前路线' }
+      }
+      const alternative = addRouteAlternative([], reference, result, {
+        id: 'corridor-' + choice.id, source: 'brouter', section: choice.section, reconstructedFrom: choice.id
+      })
+      if (!alternative || alternative.path.coordinates.some(p => !Number.isFinite(p[2]))) {
+        return { error: '未得到与原线同端点、无折返的独立 3D 方案' }
+      }
+      if (computeGeodesicLengthMeters(alternative.path.coordinates) > ROUTE_LEG_LIMIT_M) return { error: ROUTE_LEG_LIMIT_MESSAGE }
+      return { alternative }
+    } catch {
+      return { error: controller.signal.aborted ? '试算已取消' : signal.aborted ? '走廊试算超时，请稍后重试' : '路网试算失败，请检查路网与连接' }
+    } finally {
+      controller.abort()
+      if (this.activeRouteControllers.get(requestKey) === controller) this.activeRouteControllers.delete(requestKey)
+      this.native?.end(scope)
+      await lease?.release().catch(() => undefined)
+    }
+  }
+
   async route(
     waypoints: [number, number][],
     mode: RoutingMode,
@@ -1460,9 +1603,15 @@ export class BRouterService {
           }
           // A winning 3D climb route has already beaten the audited baseline.
           // Spend the remaining graph budget on the crossings the rider will use.
-          if (strategy === 'cycle-low-climb' && result.objective === 'climb' &&
-              completeGraphRoute(result) && this.isNavigationCandidate(result)) {
-            return this.applyLocalReviews(waypoints, strategy, base, result, background, privacyZones ?? undefined, token)
+          if (result.objective === 'climb' && completeGraphRoute(result) && this.isNavigationCandidate(result)) {
+            if (strategy === 'cycle-low-climb') {
+              return this.applyLocalReviews(waypoints, strategy, base, result, background, privacyZones ?? undefined, token)
+            }
+            // Review the winning graph's actual stops before consulting a national-road
+            // alternative. Nearby snaps on a rejected baseline can be on a different lane.
+            if (strategy === 'cycle-main') {
+              return this.selectCyclingRoute(waypoints, strategy, base, result, background, privacyZones ?? undefined, token)
+            }
           }
           return evaluate(background, token)
         })
@@ -1749,6 +1898,8 @@ export class BRouterService {
     const fixed = (route: RouteSpanResult) => this.isNavigationCandidate(route) &&
       (!frozen || !!matchRouteWaypoints(route.coordinates, frozen, 2))
     const tunnels = exposedTunnels(base)
+    const constrained = mode === 'cycle-main' && mainRoadBudgetClipped(base.distanceM)
+    const reviewingTerrain = opts.phase === 'review' && mode === 'cycle-main' && base.objective === 'climb'
     const safeGraphBypass = (route: RouteSpanResult) => tunnels.length > 0 && completeGraphRoute(route) &&
       avoidsExposedTunnels(base, tunnels, route)
     const study = async (route: RouteSpanResult, requested: CyclingMode) => {
@@ -1757,21 +1908,42 @@ export class BRouterService {
       if (fixed(checked)) return checked
     }
     const getCandidate = async () => {
-      if (!mayCompare || signal.aborted) return
+      if (!mayCompare || signal.aborted || reviewingTerrain) return
       if (mode === 'cycle-shortest' && (base.objective === 'distance' ||
           base.distanceM <= computeGeodesicLengthMeters(frozen) + 2)) return
       const first = await initialClimb
       if (signal.aborted) return
       if (first?.objective === 'climb' && fixed(first)) return first
       const opt = { ...opts, background: true }
-      return timed(opts.timings, 'strategySolveMs', () => this.routeWithChunking(frozen, mode, signal, false, opt, zones))
+      return timed(opts.timings, 'strategySolveMs', async () => {
+        // Under a binding leg cap, spend the metered comparison on a bounded
+        // distance-profile candidate first. Never promote it without main-road scoring.
+        if (constrained && opts.onlineBase) {
+          const terrain = await this.routeWithChunking(frozen, 'cycle-low-climb', signal, false, opt, zones)
+          if (signal.aborted || fixed(terrain) && completeGraphRoute(terrain) && terrain.distanceM <= ROUTE_LEG_LIMIT_M &&
+              mainRoadSelection(cyclingRouteMetrics(base), [cyclingRouteMetrics(terrain)]).index) return terrain
+        }
+        const candidate = await this.routeWithChunking(frozen, mode, signal, false, opt, zones)
+        // An over-limit main-road solve cannot enter the comparison. Try the
+        // terrain-aware distance profile at the same snaps, still scored as main-road.
+        if (mode === 'cycle-main' && !(constrained && opts.onlineBase) && candidate.distanceM > ROUTE_LEG_LIMIT_M && !signal.aborted &&
+            (!opts.onlineBase || opts.phase === 'review' || (opts.publicGraphs?.remaining ?? 0) > 2)) {
+          return this.routeWithChunking(frozen, 'cycle-low-climb', signal, false, opt, zones)
+        }
+        return candidate
+      })
     }
     const nationalCandidate = opts.phase !== 'first' && mayCompare && mode === 'cycle-main' && this.nationalRoads && !this.offlineOnly &&
       opts.onlineAllowed !== false && waypoints.every(isMainlandPoint) && !zones?.some((zone) => zone.enabled)
       ? this.preferNationalRoad(frozen, base, { ...opts, reserveEndpoints: !!opts.onlineBase &&
           !!(opts.amapReviewKey || process.env.AMAP_WEB_SERVICE_KEY)?.trim() && unmarkedCrossings(base).length > 0 }, zones, signal) : undefined
     const [reviewed, strategyRoute, national] = await Promise.all([
-      this.applyLocalReviews(waypoints, mode === 'cycle-low-climb' ? 'cycle-shortest' : mode, original, base, opts, zones, signal),
+      // Keep a tunnel exclusion on the distance baseline in its own profile.
+      // Trying the unconstrained main-road profile here duplicates the candidate
+      // search and can consume the safety budget before a legal bypass is checked.
+      this.applyLocalReviews(waypoints, reviewingTerrain ? 'cycle-low-climb' :
+        mode === 'cycle-low-climb' || (constrained && tunnels.length && base.objective === 'distance')
+        ? 'cycle-shortest' : mode, original, base, opts, zones, signal),
       getCandidate(), nationalCandidate
     ])
     let reviewedNational: RouteSpanResult | undefined
@@ -1794,7 +1966,7 @@ export class BRouterService {
         if (!safeGraphBypass(route) && mode !== 'cycle-main' && raw.distanceM >= m0.distanceM &&
             chooseCyclingStrategy(mode, m0, [raw]) === 0) continue
       }
-      const checked = await study(route, mode)
+      const checked = await study(route, route.objective === 'climb' ? 'cycle-low-climb' : mode)
       if (checked) {
         valid.push(checked)
         if (route === national) reviewedNational = checked

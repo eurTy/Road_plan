@@ -40,6 +40,7 @@ const api: RoadPlanAPI = {
   exportSanitizedFootprints: () => ipcRenderer.invoke(IPC.EXPORT_FOOTPRINTS_SANITIZED),
   exportRoute: (plan, format) => ipcRenderer.invoke(IPC.EXPORT_ROUTE, plan, format),
 
+  reconstructCorridor: (request) => ipcRenderer.invoke(IPC.ROUTE_RECONSTRUCT, request),
   computeRoute: (waypoints, mode, requestKeyOrOpts) =>
     ipcRenderer.invoke(IPC.ROUTE_COMPUTE, waypoints, mode, requestKeyOrOpts),
   onRouteReviewUpdate: (listener) => {
