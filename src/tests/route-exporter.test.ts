@@ -109,7 +109,7 @@ it.each(['unverified', 'prohibited'] as const)('keeps an %s crossing draft-only,
   const risk: RouteRiskSegment = { kind: 'bridge', label: '测试跨水桥梁', access,
     coordinates: leg.coordinates.slice(0, 2), distanceM: 855 }
   const plan: RoutePlan = { ...SAMPLE_PLAN, legs: [{ ...leg, risks: [risk], parts: [
-    { startIndex: 0, endIndex: 2, source: 'online-valhalla' }
+    { startIndex: 0, endIndex: 2, source: 'online-brouter' }
   ] }] }
   const reviewed = { navigationReviewed: true }
   expect(() => exportRouteToFile(plan, 'fit', '', reviewed)).toThrow('请绕行')
@@ -125,12 +125,12 @@ it('blocks a prohibited crossing when the engine only has a diagnostic issue and
   expect(() => exportRouteToFile({ ...SAMPLE_PLAN, legs: [leg] }, 'gpx', '')).toThrow('禁骑')
 })
 
-it('requires fresh confirmation of offline crossings with missing tags and preserves the GeoJSON draft', () => {
+it.each(['local-brouter', 'online-brouter'] as const)('requires confirmation of %s crossings with missing tags and preserves the GeoJSON draft', (source) => {
   const leg = SAMPLE_PLAN.legs[0]
   const risk: RouteRiskSegment = { kind: 'bridge', label: '测试跨水桥梁', access: 'unverified', requiresExportReview: true,
     coordinates: leg.coordinates.slice(0, 2), distanceM: 855 }
   const plan: RoutePlan = { ...SAMPLE_PLAN, legs: [{ ...leg, risks: [risk], parts: [
-    { startIndex: 0, endIndex: 2, source: 'local-brouter' }
+    { startIndex: 0, endIndex: 2, source }
   ] }] }
   expect(navigationExportIssue(plan.legs)).toBeUndefined()
   expect(navigationExportReviewCrossings(plan.legs)).toEqual([{ legIndex: 0, risk }])
@@ -145,18 +145,14 @@ it('requires fresh confirmation of offline crossings with missing tags and prese
   expect(() => buildRouteGpxXml(prohibited, { navigationReviewed: true })).toThrow('禁骑')
 })
 
-it.each(['online-valhalla', 'online-osrm'] as const)('requires review for an %s part embedded in an otherwise local leg', (source) => {
+it('exports a mixed online and local BRouter leg without an extra confirmation', () => {
   const leg = SAMPLE_PLAN.legs[0]
   const plan: RoutePlan = { ...SAMPLE_PLAN, legs: [{ ...leg, parts: [
-    { startIndex: 0, endIndex: 1, source: 'local-brouter' }, { startIndex: 1, endIndex: 2, source }
+    { startIndex: 0, endIndex: 1, source: 'local-brouter' }, { startIndex: 1, endIndex: 2, source: 'online-brouter' }
   ] }] }
-  expect(() => buildRouteFitBytes(plan)).toThrow('先人工核验')
-  expect(() => buildRouteGpxXml(plan)).toThrow('先人工核验')
-  expect(buildRouteGeoJson(plan).features[0].properties).toMatchObject({ draftOnly: true,
-    navigationWarning: expect.stringContaining('先人工核验') })
-  expect(buildRouteFitBytes(plan, { navigationReviewed: true })).toBeInstanceOf(Uint8Array)
-  expect(buildRouteGpxXml(plan, { navigationReviewed: true })).toContain('trkpt')
-  expect(() => buildRouteGpxXml(plan)).toThrow('先人工核验')
+  expect(buildRouteFitBytes(plan)).toBeInstanceOf(Uint8Array)
+  expect(buildRouteGpxXml(plan)).toContain('trkpt')
+  expect(buildRouteGeoJson(plan).features[0].properties?.draftOnly).toBeUndefined()
 })
 
 it('saves the waypoints of an over-limit draft with no invented road geometry', () => {

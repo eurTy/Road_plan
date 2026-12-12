@@ -315,7 +315,7 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
     expect(evalWay({ highway: 'service', access: 'no', bicycle: 'permissive' }).costfactor).toBeLessThan(10000)
     expect(evalWay({ highway: 'service', vehicle: 'no' }).costfactor).toBe(10000)
     expect(evalWay({ highway: 'secondary', tunnel: 'yes', lanes: '3' }).costfactor).toBeCloseTo(
-      evalWay({ highway: 'secondary', lanes: '3' }).costfactor + 4.0
+      evalWay({ highway: 'secondary', lanes: '3' }).costfactor + 5.5
     )
     expect(evalWay({ highway: 'secondary', oneway: 'yes', reversedirection: 'yes' }).costfactor).toBe(10000)
     const way = { highway: 'primary', lanes: '2', surface: 'asphalt' }
@@ -362,7 +362,7 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
     const trunk = { highway: 'trunk', lanes: '3', maxspeed: '80', oneway: 'yes' }
     const cost = (tags: Record<string, string>) => evaluateBrfWayVars(mainRoadBrf, tags).costfactor
     const accessibleWays: [Record<string, string>, number][] = [
-      [trunk, 1.85], [{ ...trunk, bridge: 'yes' }, 2.55], [{ ...trunk, tunnel: 'yes' }, 5.85],
+      [trunk, 1.85], [{ ...trunk, bridge: 'yes' }, 2.55], [{ ...trunk, tunnel: 'yes' }, 7.35],
       [{ highway: 'primary', surface: 'gravel' }, 2.16], [{ highway: 'tertiary' }, 1.40]
     ]
     for (const [tags, expected] of accessibleWays) {

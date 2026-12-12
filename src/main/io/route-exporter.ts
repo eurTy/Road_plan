@@ -17,7 +17,6 @@ import {
   unknownGradeEdges
 } from '../../shared/geo'
 import { CUE_TYPE_META } from '../../shared/opacity'
-import { requiresEmergencyNavigationReview } from '../../shared/route-choices'
 import { measureCompletedRoutes, projectOnCompletedRoute } from '../../shared/route-measurements'
 import { ferryStatus } from '../../shared/route-ferry'
 import type { Coord, CuePoint, RoutePlan } from '../../shared/types'
@@ -81,9 +80,8 @@ interface NavigationExportOptions {
 function exportIssue(plan: RoutePlan, options?: NavigationExportOptions): string | undefined {
   const issue = navigationExportIssue(plan.legs)
   if (issue) return issue
-  if (!options?.navigationReviewed) {
-    if (navigationExportReviewCrossings(plan.legs).length) return '待核桥隧需先人工核验骑行通行条件，可使用 GeoJSON 保存草稿'
-    if (requiresEmergencyNavigationReview(plan.legs)) return '在线应急路线需先人工核验骑行通行条件，可使用 GeoJSON 保存草稿'
+  if (!options?.navigationReviewed && navigationExportReviewCrossings(plan.legs).length) {
+    return '待核桥隧需先人工核验骑行通行条件，可使用 GeoJSON 保存草稿'
   }
   return undefined
 }

@@ -1,14 +1,14 @@
+import { createHash } from 'crypto'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   applyClimbPreferenceToBrf,
   auditRouteRisks,
   BRouterService,
   formatNogosParam,
-  resolveOnlineBRouterUrl,
-  sanitizeWaypointsForOnlineRouting
+  resolveOnlineBRouterUrl
 } from '../main/routing/brouter-service'
 import * as netFetch from '../main/routing/net-fetch'
 import { followedNationalRoad } from '../main/routing/national-roads'
@@ -37,8 +37,41 @@ function profileAssignment(profile: string, name: string): string {
   return assignment?.slice(`assign ${name} =`.length).replace(/\s+/g, ' ').trim() ?? ''
 }
 
+const onlineUrl = 'http://127.0.0.1:18080/brouter'
+const localUrl = 'http://127.0.0.1:17777/brouter'
+
+function mockBRouter(route: (request: URL, script?: string) => Response | Promise<Response>) {
+  const profiles = new Map<string, string>()
+  return vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url, init) => {
+    const request = new URL(url)
+    const online = request.origin === new URL(onlineUrl).origin
+    expect(online || request.origin === new URL(localUrl).origin).toBe(true)
+    if (init?.method === 'POST') {
+      expect(online).toBe(true)
+      expect(typeof init.body).toBe('string')
+      const script = String(init.body)
+      const hash = createHash('sha256').update(script).digest('hex')
+      const profileid = `custom_${hash}`
+      expect(request.pathname).toBe(`/brouter/profile/${profileid}`)
+      profiles.set(profileid, script)
+      return Response.json({ profileid })
+    }
+    expect(init?.method ?? 'GET').toBe('GET')
+    expect(request.pathname).toBe('/brouter')
+    const script = profiles.get(request.searchParams.get('profile') ?? '')
+    if (online) expect(script).toBeDefined()
+    return route(request, script)
+  })
+}
+
+beforeEach(() => {
+  vi.stubEnv('ROADPLAN_BROUTER_URL', onlineUrl)
+  vi.stubEnv('AMAP_WEB_SERVICE_KEY', '')
+})
+
 afterEach(() => {
   vi.restoreAllMocks()
+  vi.unstubAllEnvs()
 })
 
 describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Blacklist', () => {
@@ -125,7 +158,7 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
     expect(profileAssignment(profile, 'requires_sidepath')).toBe('bicycle=use_sidepath')
     expect(profileAssignment(profile, 'is_private')).toContain('if or requires_sidepath bicycle=no|private|dismount|permit then true')
     expect(profileAssignment(profile, 'is_motor_tunnel')).toContain('and ( not has_bike_access_evidence ) ( or is_motor_oneway or is_high_exposure lanes=2 )')
-    expect(profileAssignment(profile, 'structure_penalty')).toContain('if is_motor_tunnel then 4.0')
+    expect(profileAssignment(profile, 'structure_penalty')).toContain('if is_motor_tunnel then 5.5')
     expect(profileAssignment(profile, 'costfactor')).toMatch(/^if .+is_private.+ then 10000 else /)
     expect(profileAssignment(profile, 'elevationbufferreduce')).toBe('0.333')
   })
@@ -254,8 +287,8 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
     const waypoints: [number, number][] = [slice[0], slice.at(-1)!].map(([lon, lat]) => [lon, lat])
     const urls: string[] = []
     const service = new BRouterService(os.tmpdir(), profilesDir)
-    vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url) => {
-      if (url.includes('/profile/')) return Response.json({ profileid: 'custom_test' })
+    mockBRouter((request) => {
+      const url = decodeURIComponent(request.href)
       urls.push(url)
       const alternate = url.includes('alternativeidx=1')
       const messages = roadMessages(...waypoints[1])
@@ -276,8 +309,7 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
   it('keeps a route as a draft when an access row does not match its geometry', async () => {
     const waypoints: [number, number][] = [[117.9526, 24.158], [117.9681, 24.178]]
     const service = new BRouterService(os.tmpdir(), profilesDir)
-    vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url) => {
-      if (url.includes('/profile/')) return Response.json({ profileid: 'custom_test' })
+    mockBRouter(() => {
       const messages = roadMessages(117.91, 24.14)
       messages[1][9] = 'highway=trunk bridge=yes bicycle=no'
       return Response.json({
@@ -389,44 +421,20 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
     expect(span.midLon).toBeCloseTo(121.494, 2)
   })
 
-  it('routes online with a built-in profile, climb preferences and no-go points in one request', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'roadplan-brouter-'))
-    const service = new BRouterService(tmpDir, profilesDir)
-
-    const sampleGeoJson = {
-      type: 'FeatureCollection',
-      features: [
-        {
-          type: 'Feature',
-          properties: { messages: roadMessages(118.0955, 24.5918) },
-          geometry: {
-            type: 'LineString',
-            coordinates: [
-              [118.0865, 24.579, 10],
-              [118.0955, 24.5918, 12]
-            ]
-          }
-        }
-      ]
-    }
-
-    const fetch = vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url, init) => {
-      const request = new URL(url)
-      expect(request.pathname).toBe('/brouter')
-      expect(init?.method ?? 'GET').toBe('GET')
-      expect(init?.body).toBeUndefined()
-      expect(request.searchParams.get('profile')).toBe('trekking')
-      expect(request.searchParams.get('profile:uphillcost')).toBe('145')
+  it('uploads the climb-adjusted script once and keeps no-go points on subsequent online requests', async () => {
+    const service = new BRouterService(os.tmpdir(), profilesDir)
+    const coordinates: Coord[] = [[118.0865, 24.579, 10], [118.0955, 24.5918, 12]]
+    const fetch = mockBRouter((request, script) => {
+      expect(script).toBeDefined()
+      expect(profileAssignment(script!, 'uphillcost')).toBe('145')
+      expect(request.searchParams.get('profile:uphillcost')).toBeNull()
       expect(request.searchParams.get('profile:processUnusedTags')).toBe('1')
       expect(request.searchParams.get('nogos')?.split('|')).toContain('118.090000,24.585000,120')
-      return new Response(JSON.stringify(sampleGeoJson), { status: 200 })
+      return routeResponse(coordinates, () => 'highway=tertiary')
     })
 
-    const res = await service.route(
-      [
-        [118.0865, 24.579],
-        [118.0955, 24.5918]
-      ],
+    const compute = () => service.route(
+      coordinates.map(([lon, lat]) => [lon, lat]),
       'cycle-frontage',
       {
         climbPreference: 'flat',
@@ -434,19 +442,18 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
       }
     )
 
-    expect(fetch).toHaveBeenCalledTimes(1)
-    expect(res.source).toBe('online-brouter')
-    expect(res.coordinates.length).toBe(2)
-
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+    for (const result of [await compute(), await compute()]) {
+      expect(result).toMatchObject({ source: 'online-brouter', coordinates })
+    }
+    expect(fetch.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['POST', 'GET', 'GET'])
   })
 
   it('uses the two mapped portals across tunnel rows and route chunks in both directions', async () => {
     const coords: Coord[] = Array.from({ length: 13 }, (_, i): Coord => [20 + i / 1000, i === 3 ? 40.0005 : 40,
       i <= 1 ? 10 : i >= 11 ? 15 : i % 2 ? 220 : -30])
     const point = (i: number): [number, number] => [coords[i][0], coords[i][1]]
-    const mockRoute = vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url) => {
-      const stops = new URL(url).searchParams.get('lonlats')!.split('|')
+    const mockRoute = mockBRouter((request) => {
+      const stops = request.searchParams.get('lonlats')!.split('|')
       const index = (stop: string) => Math.round((Number(stop.split(',')[0]) - 20) * 1000)
       const start = index(stops[0]), end = index(stops.at(-1)!)
       const line = coords.slice(Math.min(start, end), Math.max(start, end) + 1)
@@ -460,7 +467,7 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
     })
     const service = new BRouterService(os.tmpdir(), profilesDir)
     const out = await service.route([point(0), point(2), point(6), point(12)], 'cycle-frontage')
-    expect(mockRoute).toHaveBeenCalledTimes(2)
+    expect(mockRoute.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['POST', 'GET', 'GET'])
     expect(out.coordinates.map(([lon, lat]) => [lon, lat])).toEqual(coords.map(([lon, lat]) => [lon, lat]))
     expect(out).toMatchObject({ ascentM: 5, descentM: 0 })
     expect(out.risks?.some(({ kind }) => kind === 'steep')).toBe(false)
@@ -485,7 +492,7 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
       [20.013, 45, 200], [20.021, 45, 108], [20.022, 45, 108]
     ]
     const tags = ['', ' bridge=yes', ' bridge=yes', ' tunnel=yes', ' tunnel=yes', '']
-    vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async () => routeResponse(coords, (i) => `highway=cycleway${tags[i]}`))
+    mockBRouter(() => routeResponse(coords, (i) => `highway=cycleway${tags[i]}`))
     const service = new BRouterService(os.tmpdir(), profilesDir)
     const result = await service.route([[20.000, 45], [20.022, 45]], 'cycle-frontage')
 
@@ -504,20 +511,17 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
   it('uses the modeled native slope when both waypoints are inside a tunnel', async () => {
     const coordinates: Coord[] = [[20, 40, 10], [20.001, 40, 11.75], [20.002, 40, 13.5]]
     const points: [number, number][] = [[20, 40], [20.002, 40]]
-    const fetch = vi.spyOn(netFetch, 'fetchWithProxy')
-    const response = () => routeResponse(coordinates, () => 'highway=cycleway tunnel=yes roadplan:structure_grade=0.02')
-    fetch.mockImplementation(async () => response())
+    mockBRouter(() => routeResponse(coordinates, () => 'highway=cycleway tunnel=yes roadplan:structure_grade=0.02'))
     const service = new BRouterService(os.tmpdir(), profilesDir)
     const localService = service as unknown as { localRunning: boolean }
     localService.localRunning = true
-    const local = await service.route(points, 'cycle-frontage')
+    const local = await service.route(points, 'cycle-frontage', { onlineFallback: 'never' })
     expect(local).toMatchObject({ source: 'local-brouter', ascentM: 3, descentM: 0 })
     expect(local.auditIncomplete).toBeUndefined()
     const { samples } = computeElevationStats(local.coordinates)
     expect(samples[1].gradePct).toBeCloseTo(2, 8)
     expect(samples[2].gradePct).toBeCloseTo(2, 8)
 
-    localService.localRunning = false
     const online = await service.route(points, 'cycle-frontage')
     expect(online.source).toBe('online-brouter')
     expect(online.coordinates.every((point) => point[2] === undefined)).toBe(true)
@@ -528,12 +532,12 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
       [20, 40, 100], [20.001, 40, 100], [20.002, 40, 110], [20.003, 40, 130],
       [20.004, 40, 120], [20.005, 40, 100], [20.006, 40, 100]
     ]
-    vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async () => routeResponse(coordinates, (i) =>
+    mockBRouter(() => routeResponse(coordinates, (i) =>
       i === 0 || i === 5 ? 'highway=cycleway' : `highway=cycleway bridge=yes roadplan:structure_grade=${i < 3 ? 0.176 : -0.176}`))
     const service = new BRouterService(os.tmpdir(), profilesDir)
     const localService = service as unknown as { localRunning: boolean }
     localService.localRunning = true
-    const result = await service.route([[20, 40], [20.006, 40]], 'cycle-frontage')
+    const result = await service.route([[20, 40], [20.006, 40]], 'cycle-frontage', { onlineFallback: 'never' })
     expect(result).toMatchObject({ source: 'local-brouter', ascentM: 30, descentM: 30 })
     expect(result.coordinates[3][2]).toBe(130)
     expect(result.coordinates[2][2]).toBeCloseTo(115, 7)
@@ -596,7 +600,7 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
     expect(useAppStore.getState().legs[0].risks).toEqual([])
   })
 
-  it('restricts ROADPLAN_BROUTER_URL override to test/multi-instance loopback and sanitizes online endpoints inside PrivacyZones', async () => {
+  it('restricts ROADPLAN_BROUTER_URL override to test or multi-instance loopback', () => {
     expect(
       resolveOnlineBRouterUrl({
         NODE_ENV: 'production',
@@ -617,7 +621,9 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
         ROADPLAN_BROUTER_URL: 'http://127.0.0.1:18080/brouter/'
       } as NodeJS.ProcessEnv)
     ).toBe('http://127.0.0.1:18080/brouter')
+  })
 
+  it('keeps all waypoints local when a start, via, or finish is private', async () => {
     const zones = [
       {
         zoneId: 'pz_home',
@@ -628,147 +634,51 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Climb Tiers & Nogo Black
         exitGates: [[121.486, 31.23]] as [number, number][],
         enabled: true,
         createdAt: new Date().toISOString()
-      },
-      {
-        zoneId: 'pz_work',
-        name: 'Work Poly',
-        shapeType: 'polygon' as const,
-        coordinates: [
-          [121.52, 31.24],
-          [121.53, 31.24],
-          [121.53, 31.25],
-          [121.52, 31.25],
-          [121.52, 31.24]
-        ] as [number, number][],
-        radiusM: 0,
-        exitGates: [],
-        enabled: true,
-        createdAt: new Date().toISOString()
       }
     ]
-
-    // Start inside circle privacy zone (uses exitGate), end inside polygon privacy zone (projected outside), mid unchanged
-    const san = sanitizeWaypointsForOnlineRouting(
-      [
-        [121.4805, 31.2302],
-        [121.505, 31.238],
-        [121.525, 31.245]
-      ],
-      zones
-    )
-    expect(san.redactedCount).toBe(2)
-    expect(san.startStub).toEqual([121.4805, 31.2302])
-    expect(san.endStub).toEqual([121.525, 31.245])
-    expect(san.sanitizedWaypoints[0]).toEqual([121.486, 31.23])
-    expect(san.sanitizedWaypoints[1]).toEqual([121.505, 31.238])
-    // Projected polygon endpoint must lie outside [121.52..121.53, 31.24..31.25]
-    expect(
-      san.sanitizedWaypoints[2][0] < 121.52 ||
-        san.sanitizedWaypoints[2][0] > 121.53 ||
-        san.sanitizedWaypoints[2][1] < 31.24 ||
-        san.sanitizedWaypoints[2][1] > 31.25
-    ).toBe(true)
-
-    // Verify BRouterService.route sends sanitized coords remotely & splices home stub locally
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'roadplan-priv-route-'))
-    const svc = new BRouterService(tmpDir, profilesDir)
-    let queriedUrl = ''
-    vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url) => {
-      if (url.includes('/brouter/profile/')) {
-        return new Response(JSON.stringify({ profileid: 'custom_rp_priv' }), { status: 200 })
-      }
-      queriedUrl = url
-      return new Response(
-        JSON.stringify({
-          type: 'FeatureCollection',
-          features: [
-            {
-              type: 'Feature',
-              properties: { messages: roadMessages(121.505, 31.238) },
-              geometry: {
-                type: 'LineString',
-                coordinates: [
-                  [121.486, 31.23, 12],
-                  [121.505, 31.238, 15]
-                ]
-              }
-            }
-          ]
-        }),
-        { status: 200 }
-      )
+    const service = new BRouterService(os.tmpdir(), profilesDir)
+    Object.assign(service, { localRunning: true })
+    const fetch = mockBRouter((request) => {
+      expect(request.origin).toBe(new URL(localUrl).origin)
+      const coords = request.searchParams.get('lonlats')!.split('|').map((pair): Coord => {
+        const [lon, lat] = pair.split(',').map(Number)
+        return [lon, lat, 12]
+      })
+      return routeResponse(coords, () => 'highway=cycleway')
     })
 
-    const routed = await svc.route(
-      [
-        [121.4805, 31.2302],
-        [121.505, 31.238]
-      ],
-      'cycle-main',
-      undefined,
-      undefined,
-      [zones[0]]
-    )
-    expect(queriedUrl).not.toContain('121.4805')
-    expect(queriedUrl).toContain('121.486000,31.230000')
-    expect(routed.privacySanitized).toBe(true)
-    expect(routed.warning).toContain('隐私区端点采用本地直连')
-    expect(routed.parts?.some((part) => part.source === 'direct')).toBe(true)
-    expect(routed.coordinates[0][0]).toBeCloseTo(121.4805, 4)
-    expect(routed.coordinates[0][1]).toBeCloseTo(31.2302, 4)
-    expect(routed.coordinates[0][2]).toBeUndefined()
-    expect(routed.coordinates[1][2]).toBe(12)
-
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+    const home: [number, number] = [121.4805, 31.2302]
+    const before: [number, number] = [121.469, 31.225]
+    const after: [number, number] = [121.505, 31.238]
+    for (const points of [[home, after], [before, home, after], [before, home]]) {
+      const result = await service.route(points, 'cycle-frontage', undefined, undefined, zones)
+      expect(result.source).toBe('local-brouter')
+      expect(result.coordinates.map(([lon, lat]) => [lon, lat])).toEqual(points)
+    }
+    expect(fetch.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'GET', 'GET', 'GET'])
   })
 
-  it('retains the general cycling baseline when the optional main-road profile times out', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'roadplan-timeout-fb-'))
-    const svc = new BRouterService(tmpDir, profilesDir)
-
-    const seenProfiles: string[] = []
-    vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url) => {
-      const prof = new URL(url).searchParams.get('profile') ?? ''
-      seenProfiles.push(prof)
-      if (prof === 'fastbike') {
+  it('retains the successful uploaded distance baseline when the optional main-road candidate times out', async () => {
+    const service = new BRouterService(os.tmpdir(), profilesDir)
+    const coordinates: Coord[] = [[121.46006, 31.14098, 5], [120.6, 30.65, 18], [119.84672, 30.15671, 22]]
+    const seenObjectives: string[] = []
+    mockBRouter((request, script) => {
+      expect(script).toBeDefined()
+      if (script!.includes('顺畅主路')) {
+        seenObjectives.push('main-road')
         throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
       }
-      return new Response(
-        JSON.stringify({
-          type: 'FeatureCollection',
-          features: [
-            {
-              type: 'Feature',
-              properties: { messages: roadMessages(119.84672, 30.15671) },
-              geometry: {
-                type: 'LineString',
-                coordinates: [
-                  [121.46006, 31.14098, 5],
-                  [120.6, 30.65, 18],
-                  [119.84672, 30.15671, 22]
-                ]
-              }
-            }
-          ]
-        }),
-        { status: 200 }
-      )
+      expect(profileAssignment(script!, 'roadplan_strategy')).toBe('0')
+      expect(request.searchParams.get('profile:roadplan_strategy')).toBe('0')
+      seenObjectives.push('distance')
+      return routeResponse(coordinates, () => 'highway=tertiary')
     })
 
-    const res = await svc.route(
-      [
-        [121.46006, 31.14098],
-        [119.84672, 30.15671]
-      ],
-      'cycle-main'
-    )
-
-    expect(seenProfiles).toEqual(['trekking', 'fastbike'])
-    expect(res.source).toBe('online-brouter')
-    expect(res.coordinates.length).toBe(3)
-    expect(res.parts?.[0].profile).toBe('trekking')
-    expect(res.strategyEvaluation?.baseline).toBe('available-routes')
-
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+    const result = await service.route(coordinates.map(([lon, lat]) => [lon, lat]), 'cycle-main')
+    expect(seenObjectives).toEqual(['distance', 'main-road'])
+    expect(result).toMatchObject({
+      source: 'online-brouter', coordinates, parts: [{ profile: 'cycling-distance' }],
+      strategyEvaluation: { baseline: 'distance-profile' }
+    })
   })
 })

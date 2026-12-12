@@ -12,8 +12,8 @@ import path from 'path'
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { computeGeodesicLengthMeters, navigationExportIssue, navigationExportReviewCrossings } from '../shared/geo'
 import { IPC } from '../shared/ipc'
-import { requiresEmergencyNavigationReview } from '../shared/route-choices'
 import type {
+  BRouterStatus,
   ClimbPreference,
   Coord,
   FootprintSegment,
@@ -36,6 +36,22 @@ import { searchPlaces } from './routing/geocoder-service'
 import { fetchParallelRoadCandidates } from './routing/overpass-service'
 
 let stravaHeatmapWin: BrowserWindow | null = null
+
+function localRoutingStatus(status: BRouterStatus): LocalRoutingStatus {
+  const bundled = [...new Set(status.bundledSegments)].sort()
+  const cached = [...new Set(status.installedSegments)].filter((segment) => !bundled.includes(segment)).sort()
+  const state = !status.javaAvailable ? 'unavailable' : !status.jarInstalled ? 'invalid' :
+    bundled.length || cached.length ? 'ready' : 'missing'
+  const onlineBackupUrl = status.online?.backupUrl
+  return {
+    state,
+    running: status.localRunning,
+    segments: { bundled, cached },
+    cache: status.cache,
+    onlineBackupUrl,
+    revision: JSON.stringify([bundled, cached, onlineBackupUrl])
+  }
+}
 
 export function closeCompanionWindows(): void {
   if (stravaHeatmapWin && !stravaHeatmapWin.isDestroyed()) {
@@ -250,7 +266,7 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
     if (issue) throw new Error(issue)
     let navigationReviewed = false
     const crossings = format === 'geojson' ? [] : navigationExportReviewCrossings(plan.legs)
-    if (format !== 'geojson' && (crossings.length > 0 || requiresEmergencyNavigationReview(plan.legs))) {
+    if (crossings.length > 0) {
       const crossingList = crossings.map(({ legIndex, risk }) => {
         const start = risk.coordinates[0]
         const location = start ? `，入口 ${start[1].toFixed(5)}, ${start[0].toFixed(5)}` : ''
@@ -258,8 +274,8 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
       }).join('\n')
       const prompt = {
         type: 'warning' as const,
-        title: crossings.length ? '核验路线桥隧通行' : '核验在线应急路线',
-        message: crossings.length ? '导出导航前，请逐项确认待核桥隧允许骑行。' : '导出导航前，请核验这条应急路线的骑行通行条件。',
+        title: '核验路线桥隧通行',
+        message: '导出导航前，请逐项确认待核桥隧允许骑行。',
         detail: [crossingList, '请核对实际路线经过的跨水桥梁、隧道和禁非路段。确认可骑行后再继续本次导出。'].filter(Boolean).join('\n\n'),
         buttons: ['返回路线复核', '已核验，继续导出'],
         defaultId: 0,
@@ -310,9 +326,6 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
   ipcMain.handle(IPC.ROUTE_CANCEL, (_ev, requestKey?: string) => {
     routing.cancelRoute(typeof requestKey === 'string' ? requestKey : undefined)
   })
-
-  ipcMain.handle(IPC.ROUTE_USE_ONLINE, (_ev, requestKey: unknown) =>
-    typeof requestKey === 'string' && routing.useOnlineRouting(requestKey))
 
   ipcMain.handle(
     IPC.ROUTE_PREVIEW,
@@ -396,17 +409,12 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
     }
   )
 
-  ipcMain.handle(IPC.LOCAL_ROUTING_STATUS, async (): Promise<LocalRoutingStatus> => {
-    const status = await routing.getStatus()
-    const bundled = [...new Set(status.bundledSegments)].sort()
-    const cached = [...new Set(status.installedSegments)].filter((segment) => !bundled.includes(segment)).sort()
-    const state = !status.javaAvailable ? 'unavailable' : !status.jarInstalled ? 'invalid' :
-      bundled.length || cached.length ? 'ready' : 'missing'
-    return {
-      state,
-      running: status.localRunning,
-      segments: { bundled, cached },
-      revision: [...bundled, ...cached].join(',')
-    }
-  })
+  ipcMain.handle(IPC.LOCAL_ROUTING_STATUS, async () => localRoutingStatus(await routing.getStatus()))
+  ipcMain.handle(IPC.ROUTING_ONLINE_BACKUP_SET, async (_event, value: unknown) =>
+    localRoutingStatus(await routing.setOnlineBackup(value)))
+  ipcMain.handle(IPC.ROUTING_TILE_CACHE_LIMIT_SET, async (_event, value: unknown) =>
+    localRoutingStatus(await routing.setTileCacheLimit(value)))
+  ipcMain.handle(IPC.ROUTING_CACHED_TILE_DELETE, async (_event, name: unknown) =>
+    localRoutingStatus(await routing.deleteCachedTile(name)))
+  ipcMain.handle(IPC.ROUTING_CACHED_TILES_CLEAR, async () => localRoutingStatus(await routing.clearCachedTiles()))
 }

@@ -18,6 +18,7 @@ import type {
   RoutePlan,
   RouteProgressStage,
   RouteResult,
+  RoutingCacheLimitMiB,
   RoutingTileProgress,
   RoutingMode,
   SearchPlaceOptions,
@@ -53,14 +54,17 @@ export const IPC = {
   ROUTE_COMPUTE: 'route:compute',
   ROUTE_PROGRESS: 'route:progress',
   ROUTE_CANCEL: 'route:cancel',
-  ROUTE_USE_ONLINE: 'route:use-online',
   ROUTE_PREVIEW: 'route:preview',
   ROUTE_CANCEL_PREVIEW: 'route:cancel-preview',
   ROUTE_ROAD_CANDIDATES: 'route:road-candidates',
   PLACE_SEARCH: 'place:search',
   STRAVA_OPEN_HEATMAP: 'strava:open-heatmap',
 
-  LOCAL_ROUTING_STATUS: 'routing:local-status'
+  LOCAL_ROUTING_STATUS: 'routing:local-status',
+  ROUTING_ONLINE_BACKUP_SET: 'routing:online-backup-set',
+  ROUTING_TILE_CACHE_LIMIT_SET: 'routing:tile-cache-limit-set',
+  ROUTING_CACHED_TILE_DELETE: 'routing:cached-tile-delete',
+  ROUTING_CACHED_TILES_CLEAR: 'routing:cached-tiles-clear'
 } as const
 
 export interface RoadPlanAPI {
@@ -107,7 +111,6 @@ export interface RoadPlanAPI {
   ) => Promise<RouteResult>
   onRouteProgress: (requestKey: string, listener: (stage: RouteProgressStage, tile?: RoutingTileProgress) => void) => () => void
   cancelRoute: (requestKey?: string) => Promise<void>
-  useOnlineRouting: (requestKey: string) => Promise<boolean>
   previewRoute: (
     legs: { waypoints: [number, number][]; mode: RoutingMode }[],
     options?: { climbPreference?: ClimbPreference; nogos?: NogoPoint[] }
@@ -121,4 +124,8 @@ export interface RoadPlanAPI {
   openStravaHeatmapWindow: (view: { lon: number; lat: number; zoom: number }) => Promise<void>
 
   getLocalRoutingStatus: () => Promise<LocalRoutingStatus>
+  setOnlineRoutingBackup: (url: string) => Promise<LocalRoutingStatus>
+  setTileCacheLimit: (limitMiB: RoutingCacheLimitMiB) => Promise<LocalRoutingStatus>
+  deleteCachedTile: (name: string) => Promise<LocalRoutingStatus>
+  clearCachedTiles: () => Promise<LocalRoutingStatus>
 }

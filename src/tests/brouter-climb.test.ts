@@ -26,7 +26,7 @@ describe('BRouter cycling ascent preferences', () => {
     })
     const preferences = ['flat', 'balanced', 'climber'] as const
     for (const [i, pref] of preferences.entries()) {
-      const route = await engine.route(pins, 'cycle-main', { climbPreference: pref }, undefined, [])
+      const route = await engine.route(pins, 'cycle-main', { climbPreference: pref, onlineFallback: 'never' }, undefined, [])
       const suffix = pref === 'balanced' ? '' : `-${pref}`
       expect(route.source).toBe('local-brouter')
       expect(route.parts?.[0].profile).toBe('cycling-main-road' + suffix)

@@ -391,7 +391,8 @@ async function main() {
       await localStatusLabel.filter({ hasText: statusText[localStatus.state] }).waitFor()
       assert.equal(await localStatusLabel.innerText(), statusText[localStatus.state])
       await win.getByText(`内置 ${localStatus.segments.bundled.length} 块`, { exact: true }).waitFor()
-      await win.getByText(`已缓存 ${localStatus.segments.cached.length} 块`, { exact: true }).waitFor()
+      if (localStatus.cache) await win.getByText(/^非内置缓存 /).waitFor()
+      else await win.getByText(`已缓存 ${localStatus.segments.cached.length} 块`, { exact: true }).waitFor()
     }
     if (process.argv.includes('--routing-contract-only')) {
       await enableFixtureAmap()

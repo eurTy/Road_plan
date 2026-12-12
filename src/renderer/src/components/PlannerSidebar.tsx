@@ -38,7 +38,7 @@ import { AMAP_BICYCLING_PROFILE, canPrepareRoutingCoverage, isCyclingMode, lacks
 import { LegFerry } from './LegFerry'
 import { CUE_TYPE_META, CYCLING_ROUTE_PALETTE, inferCueTypeFromText } from '@shared/opacity'
 import type { ClimbPreference, CuePoint, CyclingMode, RouteLeg, RouteRiskSegment, RoutingIssue, RoutingMode } from '@shared/types'
-import { emergencyRouteProviders, useAppStore } from '../store/useAppStore'
+import { useAppStore } from '../store/useAppStore'
 import { RouteReviewCard } from './RouteReviewCard'
 
 const STRATEGIES = [
@@ -141,7 +141,7 @@ function LegRetry({ legId, index }: { legId: string; index: number }) {
     return () => window.clearInterval(timer)
   }, [busy, legId, stage])
   const downloading = busy && stage === 'preparing-coverage'
-  const text = downloading ? '下载路网' : stage === 'routing-online' ? '在线应急算路' : stage === 'routing' ? '接通路线' : '算路中'
+  const text = downloading ? '下载路网' : stage === 'routing-online' ? '在线 BRouter 算路' : stage === 'routing' ? '接通路线' : '算路中'
   return <>{busy && <span role="status" data-testid={`leg-progress-${index}`}
     data-stage={stage} className="text-[11px] text-emerald-400 tabular-nums">
     {text}{seconds >= 3 ? <span aria-hidden="true"> {seconds} 秒</span> : '…'}
@@ -158,8 +158,6 @@ function LegRetry({ legId, index }: { legId: string; index: number }) {
 
 function LegTileProgress({ legId, index }: { legId: string; index: number }) {
   const progress = useAppStore((s) => s.routeTileProgress[legId])
-  const useOnline = useAppStore((s) => s.useOnlineLegRouting)
-  const [switching, setSwitching] = useState(false)
   if (!progress) return null
   const downloaded = (progress.downloadedBytes / (1024 * 1024)).toFixed(1)
   const total = progress.totalBytes === undefined ? null : (progress.totalBytes / (1024 * 1024)).toFixed(1)
@@ -167,37 +165,17 @@ function LegTileProgress({ legId, index }: { legId: string; index: number }) {
     <span data-testid={`leg-tile-progress-${index}`} className="tabular-nums text-neutral-300">
       {progress.tile} · {total === null ? downloaded : `${downloaded} / ${total}`} MiB
     </span>
-    {progress.canUseOnline && <button type="button" data-testid={`use-online-leg-${index}`}
-      title="途经点会发送给公共算路服务" disabled={switching}
-      onClick={() => {
-        setSwitching(true)
-        void useOnline(legId).finally(() => setSwitching(false))
-      }}
-      className="rounded px-1 text-sky-300 underline underline-offset-2 hover:text-sky-100 focus-visible:outline disabled:opacity-50">
-      改用在线应急
-    </button>}
   </div>
 }
 
 export function LegRouteSource({ leg, index }: { leg: RouteLeg; index: number }) {
-  const retry = useAppStore((s) => s.retryLeg)
-  const busy = useAppStore((s) => s.isLegRouting(leg.id))
   if (leg.isPending) return null
-  const providers = emergencyRouteProviders(leg)
-  if (providers.length) return <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
-    <span data-testid={`leg-online-source-${index}`} className="text-amber-300">
-      全球在线应急（{providers.join(' / ')}）
-    </span>
-    <button type="button" data-testid={`retry-offline-leg-${index}`} disabled={busy}
-      onClick={() => void retry(leg.id, 'never')}
-      className="rounded text-sky-300 underline underline-offset-2 hover:text-sky-100 focus-visible:outline disabled:opacity-50">
-      补离线瓦片并重算
-    </button>
+  const sources = new Set(leg.parts?.map(({ source }) => source))
+  if (!sources.has('online-brouter') && !sources.has('local-brouter')) return null
+  return <div className="flex flex-wrap gap-x-2 text-[10px] text-neutral-400">
+    {sources.has('online-brouter') && <span data-testid={`leg-online-brouter-${index}`}>在线 BRouter</span>}
+    {sources.has('local-brouter') && <span data-testid={`leg-local-brouter-${index}`}>本地离线 BRouter</span>}
   </div>
-  if (!leg.isDirectFallback && leg.parts?.length && leg.parts.every((part) => part.source === 'local-brouter')) {
-    return <span className="text-[10px] text-neutral-400" data-testid={`leg-local-brouter-${index}`}>本地 BRouter 离线</span>
-  }
-  return null
 }
 
 export function LegNavigationHold({ leg, index }: { leg: RouteLeg; index: number }) {
@@ -294,7 +272,6 @@ export const PlannerSidebar: React.FC = () => {
     const status = ferryStatus(leg)
     return status === 'manual' || status === 'unknown'
   })
-  const hasEmergencyRoute = legs.some((leg) => !leg.isPending && emergencyRouteProviders(leg).length > 0)
   const hasAccessHold = legs.some((leg) => routeAccessHold(leg))
   const hasCrossingReview = navigationExportReviewCrossings(legs).length > 0
   const exportRiskNote = hasAccessHold || hasCrossingReview ? 'navigation-export-hold-note' : undefined
@@ -1449,15 +1426,6 @@ export const PlannerSidebar: React.FC = () => {
 
       {/* Export Footer */}
       <div className="p-3 border-t border-neutral-700/80 space-y-2 bg-neutral-900/55">
-        {hasEmergencyRoute && <div data-testid="online-route-notice"
-          className="space-y-1 rounded border border-amber-600/40 bg-amber-950/35 px-2 py-1.5 text-[11px] text-amber-200">
-          <p>应急算路会向公共服务发送途经点。导出 FIT 或 GPX 前需人工核验跨水桥隧和禁非路段的骑行通行条件。</p>
-          <div className="flex flex-wrap gap-x-2 gap-y-1 text-neutral-300">
-            <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer" className="underline">© OpenStreetMap 贡献者</a>
-            <a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noopener noreferrer" className="underline">修正地图</a>
-            <a href="https://routing.openstreetmap.de/about.html#usage-policy" target="_blank" rel="noopener noreferrer" className="underline">公共服务说明</a>
-          </div>
-        </div>}
         {exportRiskNote && <p id={exportRiskNote} data-testid="navigation-export-access-hold"
           className="text-[11px] text-orange-200">{hasAccessHold ? '请处理桥隧通行风险后再导出 FIT 或 GPX。可用 GeoJSON 保存草稿。'
             : '导出 FIT 或 GPX 时会列出待核桥隧，确认实际可骑后才继续本次导出。'}</p>}

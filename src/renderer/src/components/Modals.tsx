@@ -6,7 +6,7 @@
 import React, { useEffect, useState } from 'react'
 import { CheckCircle2, Cpu, Download, History, Shield, Trash2, X } from 'lucide-react'
 import { canPrepareRoutingCoverage } from '@shared/route-choices'
-import type { PrivacyZone } from '@shared/types'
+import type { LocalRoutingStatus, PrivacyZone, RoutingCacheLimitMiB } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
 
 export const Modals: React.FC = () => {
@@ -19,6 +19,7 @@ export const Modals: React.FC = () => {
   const setLocalRoutingStatus = useAppStore((s) => s.setLocalRoutingStatus)
   const legs = useAppStore((s) => s.legs)
   const downloading = useAppStore((s) => Object.values(s.routeProgress).includes('preparing-coverage'))
+  const routingActive = useAppStore((s) => s.isRouting)
   const lastAuditReport = useAppStore((s) => s.lastAuditReport)
   const setDrawingPrivacyPolygon = useAppStore((s) => s.setDrawingPrivacyPolygon)
   const pushToast = useAppStore((s) => s.pushToast)
@@ -30,15 +31,21 @@ export const Modals: React.FC = () => {
   const [snapNote, setSnapNote] = useState('')
   const [busy, setBusy] = useState(false)
   const [tileStatusError, setTileStatusError] = useState(false)
+  const [routingBusy, setRoutingBusy] = useState(false)
+  const [backupDraft, setBackupDraft] = useState<string>()
   useEffect(() => {
-    if (activeModal !== 'local-routing') return
+    if (activeModal !== 'local-routing') {
+      setBackupDraft(undefined)
+      return
+    }
+    if (routingBusy) return
     let active = true
     setTileStatusError(false)
     void window.roadplan.getLocalRoutingStatus().then((status) => {
       if (active) setLocalRoutingStatus(status)
     }).catch(() => { if (active) setTileStatusError(true) })
     return () => { active = false }
-  }, [activeModal, downloading, setLocalRoutingStatus])
+  }, [activeModal, downloading, routingActive, routingBusy, setLocalRoutingStatus])
 
   if (activeModal === 'none') return null
   const retryLegs = activeModal === 'local-routing'
@@ -49,6 +56,20 @@ export const Modals: React.FC = () => {
     const { retryLeg } = useAppStore.getState()
     for (const leg of retryLegs) void retryLeg(leg.id)
   }
+  const runRoutingAction = async (action: () => Promise<LocalRoutingStatus>) => {
+    setRoutingBusy(true)
+    try {
+      setLocalRoutingStatus(await action())
+      return true
+    } catch (error) {
+      pushToast((error as Error).message, 'error')
+      return false
+    } finally {
+      setRoutingBusy(false)
+    }
+  }
+  const backupUrl = backupDraft ?? localRouting?.onlineBackupUrl ?? ''
+  const cache = localRouting?.cache
 
   const handleSaveCircleZone = async () => {
     const lon = Number(zoneLon)
@@ -254,17 +275,71 @@ export const Modals: React.FC = () => {
                     unavailable: '内置 Java 运行时不可用'
                   }[localRouting.state] : tileStatusError ? '无法读取本地状态' : '正在读取路网…'}
                 </div>
-                {localRouting?.segments && [
-                  { label: '内置', tiles: localRouting.segments.bundled },
-                  { label: '已缓存', tiles: localRouting.segments.cached }
-                ].map(({ label, tiles }) => <div key={label} className="space-y-0.5">
-                  <p className="text-neutral-200">{label} {tiles.length} 块</p>
-                  {tiles.length > 0 && <p className="break-words text-neutral-400">{tiles.join('、')}</p>}
-                </div>)}
+                {localRouting?.segments && <div className="space-y-0.5">
+                  <p className="text-neutral-200">内置 {localRouting.segments.bundled.length} 块</p>
+                  {localRouting.segments.bundled.length > 0 && <p className="break-words text-neutral-400">
+                    {localRouting.segments.bundled.join('、')}
+                  </p>}
+                  {!cache && <p className="text-neutral-200">已缓存 {localRouting.segments.cached.length} 块</p>}
+                </div>}
                 <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer"
                   className="text-sky-300 hover:underline">© OpenStreetMap contributors</a>
               </div>
-              <p className="text-neutral-400">首次规划未缓存的地区时会自动下载 5° × 5° 路网瓦片，下载后可离线算路。</p>
+              <form className="space-y-1.5 rounded border border-neutral-700/80 bg-neutral-900/70 p-3" onSubmit={(event) => {
+                event.preventDefault()
+                void runRoutingAction(() => window.roadplan.setOnlineRoutingBackup(backupUrl.trim())).then((saved) => {
+                  if (saved) setBackupDraft(undefined)
+                })
+              }}>
+                <label htmlFor="online-routing-backup" className="font-medium text-neutral-200">备用 BRouter 地址</label>
+                <div className="flex gap-2">
+                  <input id="online-routing-backup" type="url" value={backupUrl} disabled={routingBusy}
+                    onChange={(event) => setBackupDraft(event.target.value)}
+                    placeholder="https://routing.example.org/brouter" aria-describedby="online-routing-backup-help"
+                    className="min-w-0 flex-1 rounded border border-neutral-700 bg-neutral-800 px-2 py-1.5" />
+                  <button type="submit" disabled={routingBusy || backupUrl.trim() === (localRouting?.onlineBackupUrl ?? '')}
+                    className="shrink-0 rounded bg-neutral-700 px-2.5 py-1.5 text-neutral-200 hover:bg-neutral-600 disabled:opacity-50">
+                    保存地址
+                  </button>
+                </div>
+                <p id="online-routing-backup-help" className="text-neutral-400">支持社区 BRouter 服务，留空关闭备用服务。</p>
+              </form>
+              {cache && <div className="space-y-2 rounded border border-neutral-700/80 bg-neutral-900/70 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-medium tabular-nums text-neutral-200">非内置缓存 {formatCacheSize(cache.usageBytes)}</p>
+                  <label className="flex items-center gap-1.5 text-neutral-300">
+                    容量上限
+                    <select value={cache.limitMiB} disabled={routingBusy}
+                      onChange={(event) => {
+                        const limit = Number(event.target.value) as RoutingCacheLimitMiB
+                        void runRoutingAction(() => window.roadplan.setTileCacheLimit(limit))
+                      }} className="rounded border border-neutral-700 bg-neutral-800 px-1.5 py-1">
+                      <option value={512}>512 MiB</option>
+                      <option value={1024}>1 GiB</option>
+                      <option value={2048}>2 GiB</option>
+                    </select>
+                  </label>
+                </div>
+                {cache.entries.length ? <ul className="max-h-36 divide-y divide-neutral-700/60 overflow-y-auto">
+                  {cache.entries.map((entry) => <li key={entry.name} className="flex items-center justify-between gap-2 py-1.5">
+                    <span className="min-w-0 break-words text-neutral-200">{entry.name}</span>
+                    <div className="flex shrink-0 items-center gap-2 text-neutral-400">
+                      <span className="tabular-nums">{formatCacheSize(entry.sizeBytes)}</span>
+                      {entry.active ? <span>使用中</span> : <button type="button" disabled={routingBusy}
+                        aria-label={`删除 ${entry.name}`} onClick={() => void runRoutingAction(() => window.roadplan.deleteCachedTile(entry.name))}
+                        className="rounded p-1 hover:bg-neutral-800 hover:text-rose-300 disabled:opacity-50">
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>}
+                    </div>
+                  </li>)}
+                </ul> : <p className="text-neutral-400">暂无已下载瓦片。</p>}
+                <button type="button" disabled={routingBusy || !cache.entries.some((entry) => !entry.active)}
+                  onClick={() => void runRoutingAction(() => window.roadplan.clearCachedTiles())}
+                  className="rounded bg-neutral-700 px-2.5 py-1.5 text-neutral-200 hover:bg-neutral-600 disabled:opacity-50">
+                  一键清理非内置缓存
+                </button>
+              </div>}
+              <p className="text-neutral-400">切换到本地算路时，缺少的 5° × 5° 路网瓦片会按需下载。</p>
               {downloading && <p role="status" className="text-sky-300">正在下载瓦片。可在规划侧栏查看进度或取消。</p>}
               {tileStatusError && localRouting && <p role="alert" className="text-rose-300">未能刷新瓦片状态，请重新打开离线算路。</p>}
               {retryLegs.length > 0 && (
@@ -298,4 +373,9 @@ export const Modals: React.FC = () => {
       </div>
     </div>
   )
+}
+
+function formatCacheSize(bytes: number): string {
+  const mib = bytes / (1024 * 1024)
+  return mib >= 1024 ? `${(mib / 1024).toFixed(2)} GiB` : `${mib.toFixed(mib > 0 && mib < 1 ? 2 : 1)} MiB`
 }

@@ -320,6 +320,7 @@ export function auditUnmarkedCrossings(rows: readonly (StructureAuditRow | null)
         const evidence = waterEvidence ? '有跨水设施标记' : kind === 'bridge' ? '长跨且有近水系线索' :
           exposed ? '机动车道暴露较高' : '隧道较长'
         risks.push({ kind, access: 'unverified', requiresExportReview: true, distanceM: Math.round(distanceM), coordinates,
+          highMotorExposure: kind === 'tunnel' && exposed || undefined,
           label: `${kind === 'bridge' ? '桥梁' : '隧道'}未标明骑行通道（${evidence}）` })
       }
     }
@@ -339,8 +340,10 @@ export function auditUnmarkedCrossings(rows: readonly (StructureAuditRow | null)
     const metresNearRiver = kind === 'bridge' && tags.get('estimated_river_class') === '6'
       ? computeGeodesicLengthMeters(row.slice) : 0
     const viaduct = tags.get('bridge') === 'viaduct' || tags.get('bridge:structure') === 'viaduct' || tags.get('man_made') === 'viaduct'
-    const exposed = mainRoad.test(tags.get('highway') ?? '') &&
-      (dividedDirection.test(tags.get('oneway') ?? '') && Number(tags.get('lanes')) >= 2 || Number(tags.get('lanes')) >= 4)
+    const lanes = Number(tags.get('lanes')), oneway = dividedDirection.test(tags.get('oneway') ?? '')
+    const exposed = mainRoad.test(tags.get('highway') ?? '') && (kind === 'tunnel'
+      ? oneway || lanes >= 2 || Number(tags.get('maxspeed')) >= 60
+      : oneway && lanes >= 2 || lanes >= 4)
     if (run) {
       for (let i = 1; i < row.slice.length; i++) run.coordinates.push(row.slice[i])
       run.waterEvidence ||= waterEvidence

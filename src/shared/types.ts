@@ -191,6 +191,7 @@ export interface RouteRiskSegment {
   access?: 'prohibited' | 'unverified'
   /** Missing OSM cycling evidence on a sensitive crossing, with no recorded prohibition. */
   requiresExportReview?: true
+  highMotorExposure?: true
   sourceUrl?: string
   maxGradePct?: number
   coordinates: Coord[]
@@ -218,8 +219,7 @@ export interface RouteComputeOptions {
   dragEdit?: true
 }
 
-export type RouteSource = 'local-go' | 'local-brouter' | 'online-brouter' | 'amap-cycling' |
-  'online-valhalla' | 'online-osrm' | 'direct'
+export type RouteSource = 'local-go' | 'local-brouter' | 'online-brouter' | 'amap-cycling' | 'direct'
 
 /** Inclusive coordinate indices in the containing route geometry. */
 export interface RoutePart {
@@ -283,7 +283,6 @@ export interface RoutingTileProgress {
   tile: string
   downloadedBytes: number
   totalBytes?: number
-  canUseOnline?: boolean
 }
 
 export interface RoutingIssue {
@@ -417,6 +416,14 @@ export interface BRouterOnlineCheck {
   retryAt?: number
 }
 
+export type RoutingCacheLimitMiB = 512 | 1024 | 2048
+
+export interface BRouterCacheStatus {
+  usageBytes: number
+  limitMiB: RoutingCacheLimitMiB
+  entries: { name: string; sizeBytes: number; downloadedAt: number; lastUsedAt: number; active?: boolean }[]
+}
+
 export interface BRouterStatus {
   javaAvailable: boolean
   javaVersion: string | null
@@ -425,6 +432,7 @@ export interface BRouterStatus {
   localUrl: string
   installedSegments: string[]
   bundledSegments?: string[]
+  cache?: BRouterCacheStatus
   routingBackend?: 'go' | 'electron'
   workerStats?: RoutingWorkerStats
   online?: {
@@ -446,6 +454,8 @@ export interface LocalRoutingStatus {
   revision?: string
   running?: boolean
   segments?: { bundled: string[]; cached: string[] }
+  cache?: BRouterCacheStatus
+  onlineBackupUrl?: string
   map?: LocalRoadMap
   additionalMaps?: LocalRoadMap[]
 }

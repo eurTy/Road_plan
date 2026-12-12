@@ -46,15 +46,16 @@ Windows x64 提供便携版和安装版。[下载最新版](https://github.com/e
 
 ### 4. 按需下载离线路网
 
-- Windows 版默认带 `E115_N20.rd5` 和 `E115_N25.rd5` 两块瓦片，覆盖福建常用路线。首次规划超出已缓存覆盖的路段时，应用从 BRouter 公共目录下载所需的 5° × 5° `.rd5`，校验后继续用原点位算路。请求地址只含瓦片名。 [BRouter 公共路网目录](https://brouter.de/brouter/segments4/) · [OpenStreetMap 数据许可](https://www.openstreetmap.org/copyright)
-- 算路侧栏显示下载进度，支持取消和重试。瓦片校验通过后保存在用户数据目录，重启后可继续离线使用。「离线算路」面板显示内置和缓存的瓦片。
+- Windows 版默认带 `E115_N20.rd5` 和 `E115_N25.rd5` 两块瓦片，覆盖福建常用路线。切换到本地算路时，若超出已有瓦片覆盖，应用从 BRouter 公共目录下载所需的 5° × 5° `.rd5`，校验后继续用原点位算路。下载请求地址只含瓦片名。 [BRouter 公共路网目录](https://brouter.de/brouter/segments4/) · [OpenStreetMap 数据许可](https://www.openstreetmap.org/copyright)
+- 算路侧栏显示下载进度，支持取消和重试。「离线算路」面板显示内置瓦片和非内置缓存占用，可删除单块缓存或一键清理。缓存上限默认 1 GiB，可选 512 MiB 或 2 GiB。超过上限时按最近使用时间清理，目标为上限的 85% 以下。内置瓦片和正在算路的瓦片受到保护。
 - OpenFreeMap 提供底图显示瓦片。BRouter 的 `.rd5` 储存用于搜索的道路拓扑、方向、骑行属性和高程数据。
-- 缺图下载失败、超时，或规划时选择「改用在线应急」，会将本段途经点提交给 FOSSGIS Valhalla。Valhalla 超时或服务繁忙时切换到 FOSSGIS OSRM 骑行图。路线标出实际服务，恢复下载后可用「重算为本地离线」切回。启用的隐私区内有途经点、隐私配置无法读取或设置了避让点时，途经点留在本机。应急路线使用公共自行车规则，跨水桥隧和国内禁非路段需人工复核。 [FOSSGIS 使用政策](https://routing.openstreetmap.de/about.html#usage-policy)
-- 桥隧明确禁骑时先尝试绕行，找不到可骑绕行时结束该段算路。检测到通行待核实的桥隧时，地图和侧栏高亮风险，GeoJSON 可保存草稿。FIT 和 GPX 受主进程导出检查约束。公共应急路线在符合导出条件时，仍需在每次导航导出前核验当次路线。
+- 桥隧明确禁骑时先尝试绕行，找不到可骑绕行时结束该段算路。检测到通行待核实的桥隧时，地图和侧栏高亮风险，GeoJSON 可保存草稿。FIT 和 GPX 受主进程导出检查约束。
 
 ### 算路架构
 
-桌面端用随包 Java 启动 BRouter，仅通过本机回环地址提交途经点。现有 `.brf` 策略负责骑行代价，BRouter 读取 `.rd5` 搜索道路。拖线预览使用已有瓦片，正式算路可触发下载。 [BRouter](https://github.com/abrensch/brouter)
+正式算路优先使用内置或已缓存的路网。缺少瓦片时，在线 BRouter 按脚本内容复用自定义 `.brf`，每段最多发出 6 次公网路网 GET（含备用地址与复核）。在线成功直接出线，遇到在线服务失败则按需下载瓦片并交给随包 Java 算路。可在「离线算路」面板配置备用地址。途经点涉及隐私区或隐私配置无法读取时使用本地算路，拖线预览只使用本地已有瓦片。路段显示实际算路来源。 [BRouter](https://github.com/abrensch/brouter)
+
+配置高德 Web 服务 Key 后，中国大陆非隐私路段支持桥隧复核和补充备选路线。在线 BRouter 不可用、所需本地瓦片又缺失且下载失败时，高德普通自行车可提供整段路线。
 
 「更偏平缓」「均衡标准」「接受爬坡」适用于顺畅主路和辅路优先。顺畅主路仍用纯距离最短路线约束候选绕行，在可比较的同源高程上评估爬坡代价。不同档位可能选中同一条满足条件的路线。
 
@@ -128,14 +129,14 @@ npm run build:win
 npm run test:e2e -- --exe "dist/win-unpacked/RoadPlan Studio.exe" --download
 ```
 
-### 在线应急与进程清理复测
+### 缓存优先、在线补充与进程清理复测
 
 ```powershell
-node e2e/brouter-online-emergency.e2e.mjs "dist/win-unpacked/RoadPlan Studio.exe"
+node e2e/brouter-delta-integrations.e2e.mjs "dist/win-unpacked/RoadPlan Studio.exe"
 node e2e/brouter-process-lifecycle.e2e.mjs "dist/win-unpacked/RoadPlan Studio.exe"
 ```
 
-应急测试默认模拟公网响应。手动加 `--live` 时各发送一次实际请求，验证 Valhalla 和 OSRM 骑行端点。[Valhalla 公共节点说明](https://github.com/valhalla/valhalla#demo-server)
+集成复测模拟在线 BRouter、高德和瓦片服务，通过随包 BRouter 实际运行本地算路。
 
 ---
 

@@ -15,10 +15,6 @@ export function canPrepareRoutingCoverage(leg: RouteLeg): boolean {
     (lacksRoutingCoverage(leg.routingIssue) || leg.routingIssue?.code === 'disconnected')
 }
 
-export function requiresEmergencyNavigationReview(legs: readonly Pick<RouteLeg, 'parts'>[]): boolean {
-  return legs.some((leg) => leg.parts?.some((part) => part.source === 'online-valhalla' || part.source === 'online-osrm'))
-}
-
 /** Copy all path-dependent fields together, including absent warnings and risks. */
 export function routeGeometry(path: RouteGeometry): RouteGeometry {
   return {

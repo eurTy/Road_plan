@@ -305,9 +305,8 @@ interface AppState {
   setEndWaypoint: (lon: number, lat: number, label?: string) => Promise<void>
   removeWaypoint: (index: number) => Promise<void>
   setLegMode: (legIndex: number, mode: RoutingMode) => Promise<void>
-  retryLeg: (legId: string, onlineFallback?: 'never') => Promise<void>
+  retryLeg: (legId: string) => Promise<void>
   cancelLegDownload: (legId: string) => void
-  useOnlineLegRouting: (legId: string) => Promise<void>
   isLegRouting: (legId: string) => boolean
   setWaypointMode: (index: number, mode?: RoutingMode) => Promise<void>
   mergeLegs: (startLegIndex: number, endLegIndex: number) => boolean
@@ -402,7 +401,7 @@ function clearAllLegJobs(): void {
   useAppStore.setState({ routeProgress: {}, routeTileProgress: {} })
 }
 
-type RouteJobOptions = Pick<RouteComputeOptions, 'strategyChange' | 'onlineFallback' | 'dragEdit'>
+type RouteJobOptions = Pick<RouteComputeOptions, 'strategyChange' | 'dragEdit'>
 
 function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: string, token: number,
   options: RouteJobOptions = {}): Promise<RouteResult | undefined> {
@@ -424,14 +423,13 @@ function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: s
     let coverageDeadline: number | undefined
     startTimer(routeTimeout)
     unsubscribe = api.onRouteProgress?.(key, (stage, tile) => {
-      if (!isLegJobActive(legId, token) || (stage === 'routing' && lastStage !== 'preparing-coverage') ||
-          (lastStage === 'routing-online' && stage !== 'routing-online')) return
+      if (!isLegJobActive(legId, token)) return
       if (stage !== lastStage) {
         lastStage = stage
         const now = Date.now()
-        coverageDeadline ??= now + COVERAGE_REPLY_TIMEOUT_MS
-        const timeout = stage === 'preparing-coverage' ? coverageDeadline - now :
-          Math.min(routeTimeout, coverageDeadline + routeTimeout - now)
+        if (stage === 'preparing-coverage') coverageDeadline ??= now + COVERAGE_REPLY_TIMEOUT_MS
+        const remaining = coverageDeadline === undefined ? routeTimeout : coverageDeadline - now
+        const timeout = stage === 'preparing-coverage' ? remaining : Math.min(routeTimeout, remaining + routeTimeout)
         startTimer(Math.max(0, timeout))
         useAppStore.setState((state) => {
           const { [legId]: _previousTile, ...routeTileProgress } = state.routeTileProgress
@@ -442,7 +440,7 @@ function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: s
         useAppStore.setState((state) => {
           const previous = state.routeTileProgress[legId]
           if (previous?.tile === tile.tile && previous.downloadedBytes === tile.downloadedBytes &&
-              previous.totalBytes === tile.totalBytes && previous.canUseOnline === tile.canUseOnline) return state
+              previous.totalBytes === tile.totalBytes) return state
           return { routeTileProgress: { ...state.routeTileProgress, [legId]: tile } }
         })
       }
@@ -455,15 +453,14 @@ function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: s
   })
 }
 
-function buildComputeRouteArg(requestKey: string, { strategyChange, onlineFallback, dragEdit }: RouteJobOptions): string | RouteComputeOptions {
+function buildComputeRouteArg(requestKey: string, { strategyChange, dragEdit }: RouteJobOptions): string | RouteComputeOptions {
   const amapReviewKey = useAppStore.getState().amapKey.trim() || undefined
-  if (!strategyChange && !onlineFallback && !dragEdit && !amapReviewKey && currentClimbPreference === 'balanced' && currentNogoPoints.length === 0) {
+  if (!strategyChange && !dragEdit && !amapReviewKey && currentClimbPreference === 'balanced' && currentNogoPoints.length === 0) {
     return requestKey
   }
   return {
     requestKey,
     strategyChange,
-    onlineFallback,
     dragEdit,
     amapReviewKey,
     climbPreference: currentClimbPreference,
@@ -601,18 +598,9 @@ function affectsPreviousRoad(leg: RouteLeg, risk: RouteRiskSegment): boolean {
   return Boolean(risk.access) && usesRestrictedCarriageway(risk.coordinates, leg.coordinates)
 }
 
-export function emergencyRouteProviders({ parts }: Pick<RouteLeg, 'parts'>): string[] {
-  const providers = new Set<string>()
-  for (const { source } of parts ?? []) {
-    if (source === 'online-valhalla') providers.add('Valhalla')
-    if (source === 'online-osrm') providers.add('OSRM')
-  }
-  return [...providers]
-}
-
 function needsVerification(path: Pick<RouteLeg, 'parts' | 'coordinates' | 'warning' | 'needsManualVerify'>,
   mode: RoutingMode, risks: RouteRiskSegment[] | undefined): boolean | undefined {
-  if (mode === 'ferry' || ferryStatus(path) === 'unknown' || emergencyRouteProviders(path).length) return true
+  if (mode === 'ferry' || ferryStatus(path) === 'unknown') return true
   return (risks ? risks.some((r) => r.kind === 'tunnel' || r.kind === 'bridge') : path.needsManualVerify) || undefined
 }
 
@@ -790,7 +778,7 @@ async function computeLeg(
     risks: filteredRisks,
     review: routingProjectRevision === projectRevision ? res.review : undefined
   }
-  if (!isDirectFallback && !leg.review && !leg.warning && !leg.auditIncomplete && !emergencyRouteProviders(leg).length &&
+  if (!isDirectFallback && !leg.review && !leg.warning && !leg.auditIncomplete &&
       routingProjectRevision === projectRevision) {
     // Store unfiltered risks in cache so restoreDismissedRisks or cache hits filter dynamically
     setCachedLeg(cacheKey, { ...leg, risks: rawRisks, needsManualVerify: res.needsManualVerify }, viaCoords)
@@ -915,7 +903,6 @@ interface RecomputeBatchOptions {
   refreshInPlace?: boolean
   keepSolvedOnFailure?: boolean
   strategyChange?: true
-  onlineFallback?: 'never'
   surfaceWarningToast?: boolean
   toastOnErrorPrefix?: string
   mapViaCoords?: (leg: RouteLeg) => [number, number][] | undefined
@@ -971,7 +958,6 @@ async function recomputeLegsBatch(
     overrideMode,
     bypassCache = false,
     strategyChange,
-    onlineFallback,
     surfaceWarningToast = true,
     toastOnErrorPrefix,
     mapViaCoords
@@ -999,9 +985,8 @@ async function recomputeLegsBatch(
     const keepGeometry = opts.keepSolvedOnFailure && Boolean(routedAnchor(leg, false))
     const previousEnd = routedAnchor(s.legs[i - 1], true)
     const followingStart = routedAnchor(s.legs[i + 1], false)
-    const useNeighborAnchors = strategyChange || onlineFallback === 'never'
-    const start = useNeighborAnchors ? previousEnd : keepGeometry ? leg.coordinates[0] : undefined
-    const end = useNeighborAnchors ? followingStart : keepGeometry ? leg.coordinates.at(-1) : undefined
+    const start = strategyChange ? previousEnd : keepGeometry ? leg.coordinates[0] : undefined
+    const end = strategyChange ? followingStart : keepGeometry ? leg.coordinates.at(-1) : undefined
     const routeFrom = start ? { ...fromWp, lon: start[0], lat: start[1] } : fromWp
     const routeTo = end ? { ...toWp, lon: end[0], lat: end[1] } : toWp
     const legId = leg.id
@@ -1026,7 +1011,7 @@ async function recomputeLegsBatch(
             viaCoords,
             legId,
             token,
-            { bypassCache, strategyChange, onlineFallback, keepOnTransientFailure: opts.refreshInPlace && !leg.isPending &&
+            { bypassCache, strategyChange, keepOnTransientFailure: opts.refreshInPlace && !leg.isPending &&
               (!leg.isDirectFallback || leg.parts?.some((part) => part.source !== 'direct') ||
                 leg.risks?.some((risk) => risk.access)) }
           )
@@ -1053,7 +1038,7 @@ async function recomputeLegsBatch(
             } else {
               if (!shownWarningToast) {
                 shownWarningToast = true
-                get().pushToast(onlineFallback === 'never' ? '离线路线未接通，已保留在线路线' : '部分路段换用新策略未接通，已保留原路线', 'warning')
+                get().pushToast('部分路段换用新策略未接通，已保留原路线', 'warning')
               }
               return
             }
@@ -1429,8 +1414,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     const indices = s.legs.flatMap((leg, index) => {
       const mode = leg.requestedMode ?? leg.mode
-      return mode === 'cycle-frontage' || mode === 'cycle-main' || emergencyRouteProviders(leg).length ||
-        s.routeProgress[leg.id] === 'routing-online' ? [index] : []
+      return mode === 'cycle-frontage' || mode === 'cycle-main' ? [index] : []
     })
     await recomputeLegsBatch(get, set, indices, {
       refreshInPlace: true, keepSolvedOnFailure: true, toastOnErrorPrefix: '切换坡度偏好重算失败'
@@ -2163,7 +2147,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       finishLegJob(leg.id, token)
     }
   },
-  retryLeg: async (legId, onlineFallback) => {
+  retryLeg: async (legId) => {
     const { legs } = get()
     const index = legs.findIndex((leg) => leg.id === legId)
     if (index < 0 || activeLegTokens.has(legId)) return
@@ -2171,7 +2155,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (strategyChange) set({ legs: legs.map((leg, i) => i === index ? { ...leg, strategyIssue: undefined } : leg) })
     await recomputeLegsBatch(get, set, [index], {
       onlyCycling: false, bypassCache: true, refreshInPlace: true, surfaceWarningToast: false,
-      strategyChange, onlineFallback, keepSolvedOnFailure: strategyChange || onlineFallback === 'never',
+      strategyChange, keepSolvedOnFailure: strategyChange,
       toastOnErrorPrefix: '本段重算失败',
       mapViaCoords: (leg) => leg.viaCoords ?? (leg.mode === 'freehand' || leg.mode === 'ferry'
         ? leg.coordinates.slice(1, -1).map(([x, y]) => [x, y]) : undefined)
@@ -2186,20 +2170,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     finishLegJob(legId, token, feedback)
     if (!pending) get().pushToast(feedback, 'info')
     void stopEngineRoute(routeJobKey(token))
-  },
-  useOnlineLegRouting: async (legId) => {
-    const token = activeLegTokens.get(legId)
-    const state = get()
-    if (token === undefined || state.routeProgress[legId] !== 'preparing-coverage' ||
-        !state.routeTileProgress[legId]?.canUseOnline) return
-    try {
-      if (await getRoadPlanApi().useOnlineRouting(routeJobKey(token))) return
-    } catch {
-      // Keep the running local request if the switch fails.
-    }
-    if (isLegJobActive(legId, token) && get().routeProgress[legId] === 'preparing-coverage') {
-      get().pushToast('当前下载无法切换在线应急', 'warning')
-    }
   },
   setLegMode: async (legIndex, mode) => {
     const s = get()

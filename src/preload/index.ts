@@ -49,14 +49,17 @@ const api: RoadPlanAPI = {
     }
   },
   cancelRoute: (requestKey) => ipcRenderer.invoke(IPC.ROUTE_CANCEL, requestKey),
-  useOnlineRouting: (requestKey) => ipcRenderer.invoke(IPC.ROUTE_USE_ONLINE, requestKey),
   previewRoute: (legs, options) => ipcRenderer.invoke(IPC.ROUTE_PREVIEW, legs, options),
   cancelPreviewRoute: () => ipcRenderer.invoke(IPC.ROUTE_CANCEL_PREVIEW),
   fetchRoadCandidates: (bbox) => ipcRenderer.invoke(IPC.ROUTE_ROAD_CANDIDATES, bbox),
   searchPlace: (query, options) => ipcRenderer.invoke(IPC.PLACE_SEARCH, query, options),
   openStravaHeatmapWindow: (view) => ipcRenderer.invoke(IPC.STRAVA_OPEN_HEATMAP, view),
 
-  getLocalRoutingStatus: () => ipcRenderer.invoke(IPC.LOCAL_ROUTING_STATUS)
+  getLocalRoutingStatus: () => ipcRenderer.invoke(IPC.LOCAL_ROUTING_STATUS),
+  setOnlineRoutingBackup: (url) => ipcRenderer.invoke(IPC.ROUTING_ONLINE_BACKUP_SET, url),
+  setTileCacheLimit: (limitMiB) => ipcRenderer.invoke(IPC.ROUTING_TILE_CACHE_LIMIT_SET, limitMiB),
+  deleteCachedTile: (name) => ipcRenderer.invoke(IPC.ROUTING_CACHED_TILE_DELETE, name),
+  clearCachedTiles: () => ipcRenderer.invoke(IPC.ROUTING_CACHED_TILES_CLEAR)
 }
 
 contextBridge.exposeInMainWorld('roadplan', api)

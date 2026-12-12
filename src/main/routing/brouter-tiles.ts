@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
-import { mkdir, open, readFile, rename, rm, stat, type FileHandle } from 'node:fs/promises'
+import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile, type FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -17,11 +17,76 @@ const maxTileBytes = 1024 ** 3
 const lookupMajor = 11
 const downloadTimeoutMs = 120_000
 const concurrentDownloads = 2
+const mebibyte = 1024 ** 2
+const defaultLimitMiB = 1024
+const shrinkRatio = 0.85
+const cacheIndexName = 'rd5-cache.json'
+const lockedFileRetryMs = 250
+const lockedFileRetryBudgetMs = 10_000
+const bundledCore = ['E115_N20.rd5', 'E115_N25.rd5']
 
 export interface BRouterTileProgress {
   tile: string
   receivedBytes: number
   totalBytes?: number
+}
+
+export type BRouterTileLimitMiB = 512 | 1024 | 2048
+
+export interface BRouterCachedTile {
+  name: string
+  sizeBytes: number
+  downloadedAt: number
+  lastUsedAt: number
+  active?: boolean
+}
+
+export interface BRouterTileCacheStatus {
+  usageBytes: number
+  limitMiB: BRouterTileLimitMiB
+  entries: BRouterCachedTile[]
+}
+
+interface TileCacheIndex {
+  limitMiB: BRouterTileLimitMiB
+  entries: Map<string, BRouterCachedTile>
+  trimPending: boolean
+}
+
+function isTileLimit(value: unknown): value is BRouterTileLimitMiB {
+  return value === 512 || value === 1024 || value === 2048
+}
+
+function assertTileName(name: string): void {
+  if (!isBRouterTileName(name)) throw new Error(`无效的 BRouter 瓦片名 ${name}`)
+}
+
+function missingFile(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException)?.code === 'ENOENT'
+}
+
+function lockedFile(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException)?.code
+  return code === 'EBUSY' || (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES'))
+}
+
+async function tileIdentity(file: string): Promise<string | null | undefined> {
+  const status = await stat(file).catch((error: unknown) => {
+    if (missingFile(error)) return undefined
+    if (lockedFile(error)) return null
+    throw error
+  })
+  if (status === null) return null
+  if (!status?.isFile()) return
+  return [status.dev, status.ino, status.size, status.birthtimeMs, status.mtimeMs, status.ctimeMs].join('/')
+}
+
+async function listTiles(directory: string): Promise<string[]> {
+  const files = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
+    if (missingFile(error)) return []
+    throw error
+  })
+  return files.filter((file) => file.isFile() && isBRouterTileName(file.name)).map((file) => file.name)
 }
 
 type TileProgressListener = (progress: BRouterTileProgress) => void
@@ -224,14 +289,141 @@ export class BRouterTileCache {
   private readonly downloads = new Map<string, PendingTile>()
   private readonly validated = new Map<string, string>()
   private readonly waitingForSlot = new Set<() => void>()
+  private readonly protectedTiles = new Set<string>()
+  private readonly reserved = new Map<string, number>()
+  private readonly deferredRemovals = new Map<string, { identity: string; retryUntil: number }>()
+  private deletionRetry?: ReturnType<typeof setTimeout>
+  private lruRetryUntil = 0
   private activeDownloads = 0
+  private activeSolves = 0
   private version?: Promise<number>
+  private index?: Promise<TileCacheIndex>
+  private mutations = Promise.resolve()
 
   constructor(
     private readonly cacheDir: string,
     private readonly bundledDir?: string,
     private readonly lookupFile?: string
-  ) {}
+  ) {
+    if (bundledDir) for (const name of bundledCore) this.protectedTiles.add(name)
+  }
+
+  reserve(names: Iterable<string> = []): { add: (tiles: Iterable<string>) => void; release: () => Promise<void> } {
+    const held = new Set<string>()
+    let released = false
+    const add = (tiles: Iterable<string>) => {
+      if (released) return
+      const unique = new Set(tiles)
+      for (const name of unique) assertTileName(name)
+      for (const name of unique) {
+        if (held.has(name)) continue
+        held.add(name)
+        this.reserved.set(name, (this.reserved.get(name) ?? 0) + 1)
+      }
+    }
+    add(names)
+    return { add, release: async () => {
+      if (released) return
+      released = true
+      for (const name of held) {
+        const count = this.reserved.get(name)!
+        if (count === 1) this.reserved.delete(name)
+        else this.reserved.set(name, count - 1)
+      }
+      await this.trimReleasedTiles()
+    } }
+  }
+
+  /** The server can read detour tiles outside the requested waypoint corridor. */
+  async beginSolve(): Promise<() => Promise<void>> {
+    this.activeSolves++
+    await this.mutations // Let any unlink that already started finish before handing work to Java.
+    let released = false
+    return async () => {
+      if (released) return
+      released = true
+      this.activeSolves--
+      await this.trimReleasedTiles()
+    }
+  }
+
+  async getStatus(): Promise<BRouterTileCacheStatus> {
+    return this.serialize(async () => {
+      const index = await this.getIndex()
+      const refreshed = await this.refreshEntries(index)
+      const trimmed = await this.trim(index)
+      if (refreshed || trimmed) await this.saveIndex(index).catch(() => undefined)
+      const entries = [...index.entries.values()].sort((a, b) => a.name.localeCompare(b.name)).map((entry) => ({
+        ...entry, active: this.isActive(entry.name) || undefined
+      }))
+      return { usageBytes: this.usage(index), limitMiB: index.limitMiB, entries }
+    })
+  }
+
+  async setLimitMiB(limit: unknown): Promise<void> {
+    if (!isTileLimit(limit)) throw new Error('离线路网缓存上限必须为 512 MiB、1 GiB 或 2 GiB')
+    await this.serialize(async () => {
+      const index = await this.getIndex()
+      const previous = index.limitMiB
+      const pending = index.trimPending
+      index.limitMiB = limit
+      if (limit > previous) index.trimPending = false
+      // Save the new setting before deleting files. A write error must not silently change the limit.
+      try {
+        await this.saveIndex(index)
+      } catch (error) {
+        index.limitMiB = previous
+        index.trimPending = pending
+        throw error
+      }
+      await this.refreshEntries(index)
+      await this.trim(index)
+      await this.saveIndex(index)
+    })
+  }
+
+  async delete(name: string): Promise<boolean> {
+    assertTileName(name)
+    return this.serialize(async () => {
+      const index = await this.getIndex()
+      if (this.protectedTiles.has(name) || this.isActive(name)) return false
+      if (!index.entries.has(name)) await this.refreshEntries(index)
+      const result = await this.removeEntry(index, name, true)
+      if (result === 'removed' || this.deferredRemovals.has(name)) await this.saveIndex(index)
+      return result === 'removed'
+    })
+  }
+
+  async clear(): Promise<number> {
+    return this.serialize(async () => {
+      const index = await this.getIndex()
+      await this.refreshEntries(index)
+      let removed = 0
+      for (const name of index.entries.keys()) {
+        if (await this.removeEntry(index, name, true).catch(() => 'skipped') === 'removed') removed++
+      }
+      if (removed || this.deferredRemovals.size) await this.saveIndex(index)
+      return removed
+    })
+  }
+
+  async touch(names: Iterable<string>): Promise<void> {
+    const unique = new Set(names)
+    if (!unique.size) return
+    for (const name of unique) assertTileName(name)
+    await this.serialize(async () => {
+      const index = await this.getIndex()
+      let changed = false
+      const now = Date.now()
+      for (const name of unique) {
+        const entry = index.entries.get(name)
+        if (!entry || entry.lastUsedAt === now) continue
+        entry.lastUsedAt = now
+        changed = true
+      }
+      if (changed) await this.saveIndex(index)
+    }).catch(() => undefined)
+  }
 
   async has(name: string): Promise<boolean> {
     return Boolean(await this.find(name))
@@ -301,25 +493,241 @@ export class BRouterTileCache {
   }
 
   async find(name: string): Promise<string | undefined> {
-    if (!isBRouterTileName(name)) throw new Error(`无效的 BRouter 瓦片名 ${name}`)
-    const version = await this.getVersion()
-    for (const directory of [this.cacheDir, this.bundledDir]) {
-      if (!directory) continue
-      const path = join(directory, name)
-      try {
-        const status = await stat(path)
-        if (!status.isFile()) continue
-        const fingerprint = this.fingerprint(status, version)
-        if (this.validated.get(path) !== fingerprint) {
-          await validateTile(path, status.size, version)
-          this.validated.set(path, fingerprint)
+    assertTileName(name)
+    return this.serialize(async () => {
+      for (const directory of [this.cacheDir, this.bundledDir]) {
+        if (!directory) continue
+        const path = join(directory, name)
+        try {
+          const status = await stat(path)
+          if (!status.isFile()) continue
+          const version = await this.getVersion()
+          const fingerprint = this.fingerprint(status, version)
+          if (this.validated.get(path) !== fingerprint) {
+            await validateTile(path, status.size, version)
+            this.validated.set(path, fingerprint)
+          }
+          if (directory === this.cacheDir && !this.protectedTiles.has(name)) {
+            await this.recordUse(name, status).catch(() => undefined)
+          }
+          return path
+        } catch {
+          this.validated.delete(path)
         }
-        return path
-      } catch {
-        this.validated.delete(path)
+      }
+      return undefined
+    })
+  }
+
+  private serialize<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.mutations.then(task)
+    this.mutations = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  private getIndex(): Promise<TileCacheIndex> {
+    this.index ??= this.loadIndex().catch((error: unknown) => {
+      this.index = undefined
+      throw error
+    })
+    return this.index
+  }
+
+  private async loadIndex(): Promise<TileCacheIndex> {
+    if (this.bundledDir) {
+      for (const name of await listTiles(this.bundledDir)) this.protectedTiles.add(name)
+    }
+    const index: TileCacheIndex = { limitMiB: defaultLimitMiB, entries: new Map(), trimPending: false }
+    const raw = await readFile(join(this.cacheDir, cacheIndexName), 'utf8').catch((error: unknown) => {
+      if (missingFile(error)) return undefined
+      throw error
+    })
+    try {
+      const saved = raw ? JSON.parse(raw) : undefined
+      if (isTileLimit(saved?.limitMiB)) index.limitMiB = saved.limitMiB
+      index.trimPending = saved?.trimPending === true
+      for (const pending of Array.isArray(saved?.pendingDeletes) ? saved.pendingDeletes : []) {
+        if (typeof pending?.name === 'string' && isBRouterTileName(pending.name) &&
+            typeof pending.identity === 'string' && !this.protectedTiles.has(pending.name)) {
+          this.deferredRemovals.set(pending.name, { identity: pending.identity, retryUntil: 0 })
+        }
+      }
+      for (const entry of Array.isArray(saved?.entries) ? saved.entries : []) {
+        if (!entry || typeof entry.name !== 'string' || !isBRouterTileName(entry.name) ||
+            !Number.isSafeInteger(entry.sizeBytes) || entry.sizeBytes < 0 ||
+            !Number.isFinite(entry.downloadedAt) || !Number.isFinite(entry.lastUsedAt)) continue
+        const { name, sizeBytes, downloadedAt, lastUsedAt } = entry
+        index.entries.set(name, { name, sizeBytes, downloadedAt, lastUsedAt })
+      }
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error
+    }
+    await this.refreshEntries(index)
+    if (await this.retryManualRemovals(index)) await this.saveIndex(index)
+    return index
+  }
+
+  private async refreshEntries(index: TileCacheIndex): Promise<boolean> {
+    const files = (await listTiles(this.cacheDir)).filter((name) => !this.protectedTiles.has(name))
+    const seen = new Set<string>()
+    let changed = false
+    for (const name of files) {
+      const status = await stat(join(this.cacheDir, name)).catch((error: unknown) => {
+        if (missingFile(error)) return undefined
+        throw error
+      })
+      if (!status?.isFile()) continue
+      seen.add(name)
+      if (index.entries.get(name)?.sizeBytes === status.size) continue
+      index.entries.set(name, { name, sizeBytes: status.size, downloadedAt: status.mtimeMs, lastUsedAt: status.mtimeMs })
+      changed = true
+    }
+    for (const name of index.entries.keys()) {
+      if (seen.has(name)) continue
+      index.entries.delete(name)
+      this.validated.delete(join(this.cacheDir, name))
+      changed = true
+    }
+    return changed
+  }
+
+  private async saveIndex(index: TileCacheIndex): Promise<void> {
+    await mkdir(this.cacheDir, { recursive: true })
+    const path = join(this.cacheDir, cacheIndexName)
+    const pending = `${path}.${randomUUID()}.part`
+    try {
+      await writeFile(pending, JSON.stringify({ limitMiB: index.limitMiB, trimPending: index.trimPending,
+        pendingDeletes: [...this.deferredRemovals].map(([name, { identity }]) => ({ name, identity })),
+        entries: [...index.entries.values()] }), { flag: 'wx' })
+      await rename(pending, path)
+    } finally {
+      await rm(pending, { force: true })
+    }
+  }
+
+  private async recordUse(name: string, status: { size: number; mtimeMs: number }, downloaded = false): Promise<void> {
+    const index = await this.getIndex()
+    if (this.protectedTiles.has(name)) return
+    const previous = index.entries.get(name)
+    const now = Date.now()
+    const sameFileSize = previous?.sizeBytes === status.size
+    if (!downloaded && sameFileSize && previous.lastUsedAt === now) return
+    if (downloaded) this.deferredRemovals.delete(name)
+    index.entries.set(name, { name, sizeBytes: status.size,
+      downloadedAt: downloaded ? now : (sameFileSize ? previous.downloadedAt : status.mtimeMs),
+      lastUsedAt: now })
+    if (downloaded) {
+      await this.refreshEntries(index)
+      await this.trim(index)
+    }
+    await this.saveIndex(index)
+  }
+
+  private usage(index: TileCacheIndex): number {
+    let bytes = 0
+    for (const entry of index.entries.values()) bytes += entry.sizeBytes
+    return bytes
+  }
+
+  private isActive(name: string): boolean {
+    return this.activeSolves > 0 || this.reserved.has(name) || this.downloads.has(name)
+  }
+
+  private async removeEntry(index: TileCacheIndex, name: string, manual = false): Promise<'removed' | 'busy' | 'skipped'> {
+    if (this.protectedTiles.has(name) || this.isActive(name) || !index.entries.has(name)) return 'skipped'
+    const path = join(this.cacheDir, name)
+    const identity = manual ? await tileIdentity(path) : undefined
+    if (identity === null) return 'busy'
+    // A route can acquire a lease while the filesystem is identifying the tile.
+    if (this.isActive(name)) return 'skipped'
+    try {
+      await rm(path, { force: true })
+    } catch (error) {
+      if (!lockedFile(error)) throw error
+      if (identity) {
+        this.deferredRemovals.set(name, { identity, retryUntil: Date.now() + lockedFileRetryBudgetMs })
+        this.scheduleDeletionRetry()
+      }
+      return 'busy'
+    }
+    index.entries.delete(name)
+    this.validated.delete(path)
+    this.deferredRemovals.delete(name)
+    return 'removed'
+  }
+
+  private async retryManualRemovals(index: TileCacheIndex, activeWindowOnly = false): Promise<boolean> {
+    let changed = false
+    for (const [name, { identity, retryUntil }] of this.deferredRemovals) {
+      if (activeWindowOnly && Date.now() >= retryUntil) continue
+      if (!index.entries.has(name) || this.protectedTiles.has(name)) {
+        this.deferredRemovals.delete(name)
+        changed = true
+      } else if (!this.isActive(name)) {
+        const current = await tileIdentity(join(this.cacheDir, name))
+        if (current === null) continue
+        if (current !== identity) changed = this.deferredRemovals.delete(name) || changed
+        else if (await this.removeEntry(index, name) === 'removed') changed = true
       }
     }
-    return undefined
+    return changed
+  }
+
+  private scheduleDeletionRetry(): void {
+    if (this.deletionRetry || (this.lruRetryUntil <= Date.now() &&
+        ![...this.deferredRemovals.values()].some((pending) => pending.retryUntil > Date.now()))) return
+    this.deletionRetry = setTimeout(() => {
+      this.deletionRetry = undefined
+      void this.serialize(async () => {
+        const index = await this.getIndex()
+        const removed = await this.retryManualRemovals(index, true)
+        const trimmed = this.lruRetryUntil > Date.now() && await this.trim(index, false)
+        if (removed || trimmed) await this.saveIndex(index)
+      }).catch(() => undefined).finally(() => this.scheduleDeletionRetry())
+    }, lockedFileRetryMs)
+    this.deletionRetry.unref()
+  }
+
+  private async trim(index: TileCacheIndex, scheduleLockedTrim = true): Promise<boolean> {
+    // Background polling stops after ten seconds. Startup and later cache maintenance still honor the same file identity.
+    let changed = scheduleLockedTrim && await this.retryManualRemovals(index)
+    const limit = index.limitMiB * mebibyte
+    let remaining = this.usage(index)
+    const previousPending = index.trimPending
+    if (!previousPending && remaining <= limit) {
+      this.lruRetryUntil = 0
+      return changed
+    }
+    const target = limit * shrinkRatio
+    let locked = false
+    if (!this.activeSolves) {
+      const oldest = [...index.entries.values()].sort((a, b) => a.lastUsedAt - b.lastUsedAt ||
+        a.downloadedAt - b.downloadedAt || a.name.localeCompare(b.name))
+      for (const entry of oldest) {
+        if (remaining < target) break
+        const removal = await this.removeEntry(index, entry.name).catch(() => 'skipped')
+        locked ||= removal === 'busy'
+        if (removal === 'removed') {
+          remaining -= entry.sizeBytes
+          changed = true
+        }
+      }
+    }
+    index.trimPending = remaining >= target
+    if (!index.trimPending) this.lruRetryUntil = 0
+    else if (locked && scheduleLockedTrim) {
+      this.lruRetryUntil = Date.now() + lockedFileRetryBudgetMs
+      this.scheduleDeletionRetry()
+    }
+    return changed || index.trimPending !== previousPending
+  }
+
+  private async trimReleasedTiles(): Promise<void> {
+    if (!this.index || this.activeSolves) return
+    await this.serialize(async () => {
+      const index = await this.getIndex()
+      if (await this.trim(index)) await this.saveIndex(index)
+    }).catch(() => undefined)
   }
 
   private fingerprint(status: { size: number; mtimeMs: number; ctimeMs: number }, version: number): string {
@@ -375,9 +783,13 @@ export class BRouterTileCache {
       await pipeline(Readable.from(body), createWriteStream(pending, { flags: 'wx' }), { signal })
       const { size } = await stat(pending)
       await validateTile(pending, size, version, signal)
-      signal.throwIfAborted()
-      await rename(pending, path)
-      this.validated.set(path, this.fingerprint(await stat(path), version))
+      await this.serialize(async () => {
+        signal.throwIfAborted()
+        await rename(pending, path)
+        const landed = await stat(path)
+        this.validated.set(path, this.fingerprint(landed, version))
+        await this.recordUse(name, landed, true).catch(() => undefined)
+      })
       return path
     } catch (error) {
       signal.throwIfAborted()

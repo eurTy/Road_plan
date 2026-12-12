@@ -2,6 +2,15 @@ import { createRequire } from 'module'
 
 const require = createRequire(import.meta.url)
 
+export function onlineNetworkAvailable(): boolean {
+  try {
+    const electron = require('electron') as { net?: { isOnline?: () => boolean } }
+    return electron?.net?.isOnline?.() ?? true
+  } catch {
+    return true
+  }
+}
+
 export function untilCancelled<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return work
   return new Promise<T>((resolve, reject) => {

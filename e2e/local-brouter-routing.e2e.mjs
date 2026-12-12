@@ -109,7 +109,7 @@ function compute(win, points, requestKey, recordProgress = false) {
       if (recordProgress) progress.push({ stage, tile, elapsedMs: Math.round(performance.now() - start) })
     })
     try {
-      const result = await window.roadplan.computeRoute(points, 'cycle-shortest', { requestKey })
+      const result = await window.roadplan.computeRoute(points, 'cycle-shortest', { requestKey, onlineFallback: 'never' })
       return { result, progress }
     } finally {
       unsubscribe()

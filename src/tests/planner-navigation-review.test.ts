@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it } from 'vitest'
 import { useAppStore } from '../renderer/src/store/useAppStore'
 import { navigationExportIssue, navigationExportReviewCrossings } from '../shared/geo'
-import { requiresEmergencyNavigationReview, routeGeometry } from '../shared/route-choices'
+import { routeGeometry } from '../shared/route-choices'
 import type { Coord, RouteLeg, RouteRiskSegment, RouteWaypoint } from '../shared/types'
 
 const waypoints: RouteWaypoint[] = [
@@ -57,13 +57,13 @@ describe('planner navigation review', () => {
 
   it('keeps online source ranges after merging, including locally computed neighbor parts', () => {
     const local: RouteLeg = { ...leg(0, 1), parts: [{ startIndex: 0, endIndex: 1, source: 'local-brouter' }] }
-    const online: RouteLeg = { ...leg(1, 2), parts: [{ startIndex: 0, endIndex: 1, source: 'online-osrm' }] }
+    const online: RouteLeg = { ...leg(1, 2), parts: [{ startIndex: 0, endIndex: 1, source: 'online-brouter' }] }
     useAppStore.setState({ waypoints, legs: [local, online], cuePoints: [] })
     expect(useAppStore.getState().mergeLegs(0, 1)).toBe(true)
     const merged = useAppStore.getState().legs
     expect(merged[0].parts).toEqual([{ startIndex: 0, endIndex: 1, source: 'local-brouter' },
-      { startIndex: 1, endIndex: 2, source: 'online-osrm' }])
-    expect(requiresEmergencyNavigationReview(merged)).toBe(true)
+      { startIndex: 1, endIndex: 2, source: 'online-brouter' }])
+    expect(navigationExportIssue(merged)).toBeUndefined()
   })
 
   it('keeps a missing-tag crossing highlighted and reviewable after splitting the geometry', async () => {

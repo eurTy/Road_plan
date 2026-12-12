@@ -134,7 +134,7 @@ try {
     assert.equal(after['tertiary-fine-gravel'].unpaved, 1)
     assert.equal(after['tunnel-separate'].motorTunnel, 1)
     assert.equal(after['tunnel-cycling-lane'].motorTunnel, 0)
-    close(cost('tunnel-separate'), cost('primary') + 4.0)
+    close(cost('tunnel-separate'), cost('primary') + 5.5)
     assert(cost('bridge-separate') >= cost('primary') + 0.69)
     for (const id of ['bridge-prohibited', 'tunnel-prohibited', 'tunnel-reverse', 'sidepath-required',
       'motor-trunk-prohibited-track', 'motor-trunk-motorroad-track']) {

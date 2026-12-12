@@ -1,10 +1,13 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import os from 'os'
+import path from 'path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BRouterService } from '../main/routing/brouter-service'
 import { BRouterTileCache } from '../main/routing/brouter-tiles'
-import * as provider from '../main/routing/provider-road-route'
+import * as netFetch from '../main/routing/net-fetch'
 import { auditStructureAccess, auditUnmarkedCrossings, type StructureAuditRow } from '../main/routing/structure-access'
 import { structureClosures } from '../main/routing/structure-restrictions'
-import type { Coord, RouteResult } from '../shared/types'
+import type { Coord } from '../shared/types'
+import { wgs84ToGcj02Coord } from '../shared/coords'
 
 const start: Coord = [4.001, 52.1]
 const joint: Coord = [4.004, 52.1]
@@ -12,24 +15,147 @@ const end: Coord = [4.007, 52.1]
 const road = (tags: string, a: Coord = start, b: Coord = end): StructureAuditRow => ({ tags, distM: 70, slice: [a, b] })
 const riverBridge = 'highway=secondary bridge=yes estimated_river_class=6'
 
-function localFixture(route: RouteResult & { auditRows: StructureAuditRow[] }) {
-  const service = new BRouterService('test-user-data', 'test-profiles', undefined, undefined, 'test-resources')
-  vi.spyOn(service, 'startLocalServer').mockResolvedValue({ javaAvailable: true, javaVersion: '17', jarInstalled: true,
-    localRunning: true, localUrl: 'http://127.0.0.1/brouter', installedSegments: [] })
-  vi.spyOn(BRouterTileCache.prototype, 'has').mockResolvedValue(true)
-  vi.spyOn(service as unknown as { routeWithChunking: () => Promise<RouteResult> }, 'routeWithChunking').mockResolvedValue(route)
-  return service
+function graphFixture(coordinates: Coord[], tags: string) {
+  const service = new BRouterService(os.tmpdir(), path.resolve('resources', 'profiles'))
+  Object.assign(service, { localRunning: true })
+  const messages = [
+    ['Longitude', 'Latitude', 'Elevation', 'Distance', 'CostPerKm', 'ElevCost', 'TurnCost', 'NodeCost', 'InitialCost', 'WayTags'],
+    ...coordinates.slice(1).map(([lon, lat]) =>
+      [Math.round(lon * 1e6), Math.round(lat * 1e6), 0, 250, 1000, 0, 0, 0, 0, tags])
+  ]
+  const fetch = vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (url, init) => {
+    const request = new URL(url)
+    expect(request.hostname).toBe('127.0.0.1')
+    if (init?.method === 'POST') {
+      expect(request.pathname).toMatch(/^\/brouter\/profile\/custom_/)
+      expect(String(init.body)).toContain('assign validForBikes')
+      return Response.json({ profileid: 'custom_crossing' })
+    }
+    expect(request.searchParams.get('profile')).toBe(request.port === '18080' ? 'custom_crossing' : 'cycling-frontage-first')
+    return Response.json({ features: [{ properties: { messages }, geometry: { type: 'LineString', coordinates } }] })
+  })
+  return { service, fetch }
 }
 
-function localRoad(coordinates: Coord[], auditRows: StructureAuditRow[]): RouteResult & { auditRows: StructureAuditRow[] } {
-  return { source: 'local-brouter', coordinates, distanceM: 75, ascentM: 0, descentM: 0,
-    parts: [{ startIndex: 0, endIndex: coordinates.length - 1, source: 'local-brouter' }],
-    risks: auditStructureAccess(auditRows, coordinates), auditRows }
-}
+beforeEach(() => {
+  vi.stubEnv('AMAP_WEB_SERVICE_KEY', '')
+  vi.stubEnv('ROADPLAN_BROUTER_URL', 'http://127.0.0.1:18080/brouter')
+})
 
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs() })
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllEnvs()
+})
 
-describe('offline structure review', () => {
+describe('BRouter structure review', () => {
+  // Two fixed road junctions, a divided tunnel and an independent surface street.
+  // A custom profile or a targeted exclusion can produce the surface geometry.
+  const stops: [number, number][] = [[111.200, 30.5], [111.221, 30.5]]
+  const through: Coord[] = [[...stops[0], 25], [111.205, 30.5, 26], [111.216, 30.5, 27], [...stops[1], 29]]
+  const surface: Coord[] = [through[0], [111.205, 30.509, 39], [111.216, 30.509, 45], through[3]]
+  function tunnelFixture(alternate: 'profile' | 'nogo' | 'none' | 'too far' | '2D', missingTile?: string) {
+    const service = new BRouterService(os.tmpdir(), path.resolve('resources', 'profiles'))
+    Object.assign(service, { localRunning: true })
+    const fetch = vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (address) => {
+      const url = new URL(address)
+      if (url.hostname === 'restapi.amap.com') {
+        const polyline = surface.map((p) => wgs84ToGcj02Coord(p).slice(0, 2).join(',')).join(';')
+        return Response.json({ status: '1', count: '1', route: { paths: [{ distance: 3400, steps: [{ polyline }] }] } })
+      }
+      const points = url.searchParams.get('lonlats')!.split('|').map((p) => p.split(',').map(Number) as [number, number])
+      const full = points[0][0] === stops[0][0] && points.at(-1)![0] === stops[1][0]
+      const excluded = url.searchParams.has('nogos')
+      if (missingTile && excluded && url.searchParams.get('profile') === 'cycling-frontage-first') {
+        return new Response(`Missing ${missingTile}`, { status: 400 })
+      }
+      const alternateProfile = !url.searchParams.get('profile')!.startsWith('cycling-distance')
+      let line: Coord[] = through
+      if (!full) line = points.map(([x,y]) => [x,y,25])
+      else if ((alternate === 'profile' && alternateProfile && !excluded) ||
+          (alternate !== 'profile' && alternate !== 'none' && excluded)) {
+        line = alternate === 'too far' ? [surface[0], [111.21,30.55,35], surface[3]] :
+          alternate === '2D' ? surface.map(([x,y]) => [x,y]) : surface
+      }
+      const messages = [[], ...line.slice(1).map(([x,y,z], i) => [Math.round(x*1e6), Math.round(y*1e6), z, 500,
+        1000, 0, 0, 0, 0, line === through && i === 1 ? 'highway=secondary lanes=2 oneway=yes tunnel=yes' : 'highway=tertiary'])]
+      return Response.json({ features: [{ properties: { messages }, geometry: { type: 'LineString', coordinates: line } }] })
+    })
+    return { service, fetch }
+  }
+
+  it.each(['cycle-main', 'cycle-low-climb', 'cycle-shortest'] as const)('prefers a complete exposed-tunnel bypass above the ordinary distance cap for %s', async (mode) => {
+    const { service } = tunnelFixture('nogo')
+    const result = await service.route(stops, mode, { onlineFallback: 'never' })
+    expect(result.coordinates).toEqual(surface)
+    expect(result.source).toBe('local-brouter')
+    expect(result.distanceM).toBeGreaterThan(result.strategyEvaluation!.baselineDistanceM * 1.08)
+    expect(result.auditIncomplete).toBeFalsy()
+    expect(result.ascentM).toBeGreaterThan(0)
+  })
+
+  it.each(['profile', 'nogo'] as const)('chooses the audited 3D %s detour ahead of the signed 2D provider route', async (alternate) => {
+    const { service, fetch } = tunnelFixture(alternate)
+    const result = await service.route(stops, 'cycle-main', { onlineFallback: 'never', amapReviewKey: 'fixture' })
+    expect(fetch.mock.calls.some(([url]) => new URL(url).hostname === 'restapi.amap.com')).toBe(true)
+    expect(result.coordinates).toEqual(surface)
+    expect(result.parts?.every((p) => p.source === 'local-brouter')).toBe(true)
+    expect(result.ascentM).toBeGreaterThan(0)
+    expect(result.auditIncomplete).toBeFalsy()
+    expect(result.review?.amapCheck?.status).toBe('detour')
+  })
+
+  it.each(['none', 'too far', '2D'] as const)('retains the only usable tunnel with its export review when the graph alternative is %s', async (alternate) => {
+    const { service } = tunnelFixture(alternate)
+    const result = await service.route(stops, 'cycle-main', { onlineFallback: 'never' })
+    expect(result).toMatchObject({ source: 'local-brouter', needsManualVerify: true,
+      risks: expect.arrayContaining([expect.objectContaining({ kind: 'tunnel', access: 'unverified', requiresExportReview: true })]) })
+    expect(result.coordinates.map(([x,y]) => [x,y])).toEqual(through.map(([x,y]) => [x,y]))
+  })
+
+  it('promotes the connected provider bypass only when the graph cannot avoid the tunnel', async () => {
+    const { service } = tunnelFixture('none')
+    const result = await service.route(stops, 'cycle-main', { onlineFallback: 'never', amapReviewKey: 'fixture' })
+    expect(result.review?.amapCheck?.status).toBe('detour')
+    expect(result.parts?.some((part) => part.source === 'amap-cycling')).toBe(true)
+    expect(result.auditIncomplete).toBe(true)
+    expect(result.coordinates.some(([x,y]) => Math.abs(x - surface[1][0]) < 0.00002 && Math.abs(y - surface[1][1]) < 0.00002)).toBe(true)
+  })
+
+  it('keeps a legal graph bypass with unknown elevation ahead of a 2D provider bypass following a detour review', async () => {
+    const { service } = tunnelFixture('2D')
+    const result = await service.route(stops, 'cycle-main', { onlineFallback: 'never', amapReviewKey: 'fixture' })
+    expect(result.coordinates).toEqual(surface.map(([x,y]) => [x,y]))
+    expect(result.parts?.every((p) => p.source === 'local-brouter')).toBe(true)
+    expect(result.auditIncomplete).toBe(true)
+  })
+
+  it('still solves the 3D safety bypass when privacy settings are unavailable', async () => {
+    const { service, fetch } = tunnelFixture('nogo')
+    const result = await service.route(stops, 'cycle-main', { amapReviewKey: 'fixture' }, undefined, null)
+    expect(result.coordinates).toEqual(surface)
+    expect(fetch.mock.calls.every(([url]) => new URL(url).hostname === '127.0.0.1')).toBe(true)
+  })
+
+  it('keeps a tunnel bypass local even when a second solve requests a missing tile and an environment Key is set', async () => {
+    vi.stubEnv('AMAP_WEB_SERVICE_KEY', 'environment-fixture')
+    vi.spyOn(netFetch, 'onlineNetworkAvailable').mockReturnValue(true)
+    const missingTile = 'E115_N30.rd5'
+    const { service, fetch } = tunnelFixture('nogo', missingTile)
+    const tiles = new BRouterTileCache(os.tmpdir())
+    const has = vi.spyOn(tiles, 'has').mockImplementation(async (name) => name !== missingTile)
+    vi.spyOn(tiles, 'touch').mockResolvedValue()
+    const download = vi.spyOn(tiles, 'ensure').mockResolvedValue(missingTile)
+    const find = vi.fn()
+    Object.assign(service, { tiles, nationalRoads: { find } })
+
+    const result = await service.route(stops, 'cycle-main', undefined, undefined, null)
+    expect(result).toMatchObject({ source: 'local-brouter', coordinates: surface })
+    expect(has).toHaveBeenCalledWith(missingTile)
+    expect(download).not.toHaveBeenCalled()
+    expect(find).not.toHaveBeenCalled()
+    expect(fetch.mock.calls.every(([url]) => new URL(url).hostname === '127.0.0.1')).toBe(true)
+  })
+
   it('flags a long unlabelled bridge across contiguous message rows, even when cycleway is separate', () => {
     const tags = `${riverBridge} cycleway=separate`
     expect(auditUnmarkedCrossings([road(tags, start, joint), road(tags, joint, end)])).toEqual([
@@ -70,34 +196,24 @@ describe('offline structure review', () => {
     expect(auditStructureAccess([forbidden], forbidden.slice)).toMatchObject([{ access: 'prohibited' }])
   })
 
-  it('marks an unlabelled bridge for per-export review without a provider or Key', async () => {
-    vi.stubEnv('AMAP_WEB_SERVICE_KEY', '')
-    const emergency = vi.spyOn(provider, 'resolveEmergencyCyclingRoute')
-    const result = await localFixture(localRoad([start, end], [road(riverBridge)]))
-      .route([[4.001, 52.1], [4.007, 52.1]], 'cycle-frontage', { onlineFallback: 'never' }, undefined, null)
-    expect(result).toMatchObject({ source: 'local-brouter', coordinates: [start, end], needsManualVerify: true,
-      risks: [{ access: 'unverified', kind: 'bridge', requiresExportReview: true }] })
-    expect(emergency).not.toHaveBeenCalled()
-  })
+  it.each(['local-brouter', 'online-brouter'] as const)(
+    'marks an unlabelled bridge for per-export review without a provider or Key (%s)', async (source) => {
+      const { service, fetch } = graphFixture([start, end], riverBridge)
+      const result = await service.route([[4.001, 52.1], [4.007, 52.1]], 'cycle-frontage',
+        source === 'local-brouter' ? { onlineFallback: 'never' } : undefined)
+      expect(result).toMatchObject({ source, coordinates: [start, end], needsManualVerify: true,
+        risks: [{ access: 'unverified', kind: 'bridge', requiresExportReview: true }] })
+      expect(fetch.mock.calls.map(([, init]) => init?.method ?? 'GET'))
+        .toEqual(source === 'online-brouter' ? ['POST', 'GET'] : ['GET'])
+    }
+  )
 
   it('clears the riding geometry when the registered East Sea tunnel cannot be bypassed with the original points', async () => {
-    vi.stubEnv('AMAP_WEB_SERVICE_KEY', '')
     const tunnel = structureClosures.find(({ id }) => id === 'QZ01')!.axes[0]
-    const result = await localFixture(localRoad(tunnel, [{ ...road('highway=primary tunnel=yes'), slice: tunnel }]))
-      .route(tunnel.map(([lon, lat]) => [lon, lat]), 'cycle-frontage', { onlineFallback: 'never' }, undefined, null)
+    const { service } = graphFixture(tunnel, 'highway=primary tunnel=yes')
+    const result = await service.route(tunnel.map(([lon, lat]) => [lon, lat]), 'cycle-frontage',
+      { onlineFallback: 'never' }, undefined, null)
     expect(result).toMatchObject({ source: 'direct', coordinates: [], blockedByProhibition: true,
       routingIssue: { code: 'blocked-crossing' }, risks: [{ kind: 'tunnel', access: 'prohibited' }] })
-  })
-
-  it('keeps an emergency provider line along a registered bore on an export hold', async () => {
-    const tunnel = structureClosures.find(({ id }) => id === 'QZ01')!.axes[0]
-    const emergency = { ...localRoad(tunnel, []), source: 'online-valhalla' as const, auditIncomplete: true, risks: undefined }
-    const service = localFixture(emergency)
-    vi.mocked(BRouterTileCache.prototype.has).mockResolvedValue(false)
-    vi.spyOn(BRouterTileCache.prototype, 'ensure').mockRejectedValue(new Error('fixture tile unavailable'))
-    vi.spyOn(provider, 'resolveEmergencyCyclingRoute').mockResolvedValue(emergency)
-    const result = await service.route(tunnel.map(([lon, lat]) => [lon, lat]), 'cycle-main', 'public-tunnel', undefined, [], vi.fn())
-    expect(result).toMatchObject({ source: 'online-valhalla', needsManualVerify: true,
-      risks: [{ access: 'unverified', kind: 'tunnel' }] })
   })
 })

@@ -28,7 +28,7 @@ const onlineWithAmap = onlineTest && process.env.ROADPLAN_QA_EXISTING_AMAP_KEY =
 const measureNative = process.env.ROADPLAN_ENGINE === 'go'
 const nativeVerification = onlineTest && measureNative
 assert(!bundledRouter || !onlineTest && !measureNative,
-  'Use brouter-online-emergency.e2e.mjs for the bundled online fallback; Go worker measurements require the archived build')
+  'Use brouter-delta-integrations.e2e.mjs for bundled online and local routing; Go worker measurements require the archived build')
 assert(!onlineTest || randomTest, 'Run a clean online-only profile with a route manifest')
 const randomManifest = randomTest ? JSON.parse(fs.readFileSync(previousRoutes, 'utf8')) : undefined
 assert(!capture || (['--waypoint-bends', '--badge-layout'].includes(capture) && onlyCase === 'shantou') ||
