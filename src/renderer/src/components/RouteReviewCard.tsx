@@ -48,7 +48,8 @@ export function RouteReviewCard({ legId, review }: { legId: string; review: Rout
   }
   const pending = alternatives.filter((choice) => choice.reviewOnly).length
   const available = alternatives.length - pending
-  const link = sections.find((section) => section.amapUrl)?.amapUrl
+  const trip = alternatives.find(choice => choice.providerTrip)?.providerTrip
+  const link = trip?.amapUrl ?? sections.find((section) => section.amapUrl)?.amapUrl
   return (
     <details data-testid="route-review" className="group text-[11px] text-neutral-300">
       <summary className="inline-flex cursor-pointer list-none items-center gap-0.5 rounded text-sky-300 focus-visible:outline">
@@ -75,18 +76,22 @@ export function RouteReviewCard({ legId, review }: { legId: string; review: Rout
           {available > 0 && <span>{available} 条可选</span>}
           {pending > 0 && <span className="text-amber-300">{pending} 条待核</span>}
         </p>}
+        {review.providerWarning && <p className="text-amber-300">{review.providerWarning}</p>}
         {alternatives.map((choice) => <button key={choice.id} type="button" data-testid="sidebar-amap-choice"
           data-review-only={choice.reviewOnly || undefined} aria-pressed={selected === choice.id}
           onClick={() => select(legId, choice.id)}
           className={`flex w-full items-center justify-between rounded border px-2 py-1 text-left ${choice.reviewOnly
             ? 'border-amber-700/60 text-amber-300' : 'border-sky-700/60 text-sky-300'}`}>
-          <span>高德骑行 · {(choice.path.distanceM / 1000).toFixed(2)} km</span>
+          <span>{choice.providerTrip ? <>高德原报 {(choice.providerTrip.reportedDistanceM / 1000).toFixed(2)} km
+            <span className="block">{choice.providerTrip.connectedDistanceM == null ? '接驳后里程待核'
+              : '接驳后 ' + (choice.providerTrip.connectedDistanceM / 1000).toFixed(2) + ' km'}</span></>
+            : <>高德骑行 · {(choice.path.distanceM / 1000).toFixed(2)} km</>}</span>
           <span>{choice.reviewOnly ? '待核 · 查看原因' : selected === choice.id ? '已选中' : '切换路线'}</span>
         </button>)}
         {selected && <button type="button" className="text-sky-300" onClick={() => select(legId)}>恢复原路线</button>}
         <div className="flex items-center gap-3">
-          {link && <a href={link} target="_blank" rel="noopener noreferrer" title="在高德打开局部核查位置" className="inline-flex items-center gap-1 text-sky-300">
-            高德自行车 <ExternalLink className="h-3 w-3" aria-hidden="true" />
+          {link && <a href={link} target="_blank" rel="noopener noreferrer" title={trip ? '在高德打开本段起终点' : '在高德打开局部核查位置'} className="inline-flex items-center gap-1 text-sky-300">
+            高德自行车{trip ? ' · 整段' : ''} <ExternalLink className="h-3 w-3" aria-hidden="true" />
           </a>}
           <button type="button" data-testid="retry-amap-review" disabled={busy} aria-busy={busy}
             onClick={() => void retry(legId)} className="text-sky-300 disabled:opacity-50">

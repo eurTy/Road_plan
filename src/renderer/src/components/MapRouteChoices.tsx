@@ -56,9 +56,12 @@ function ChoiceBadge({ map, badge, slot, opened, setDetail }: {
     ? 0 : Math.round(choice.path.distanceM - refM)
   const distanceChange = Math.abs(difference) < 100 ? Math.abs(difference) + ' m' : (Math.abs(difference) / 1000).toFixed(2) + ' km'
   const water = ferryStatus(choice.path)
-  const details = [choice.reviewOnly && (choice.path.warning || '通行待核'), water && FERRY_LABELS[water],
+  const trip = choice.providerTrip
+  const details = [trip && '高德原报 ' + (trip.reportedDistanceM / 1000).toFixed(2) + ' km',
+    trip && (trip.connectedDistanceM == null ? '接驳后里程待核' : '接驳后 ' + (trip.connectedDistanceM / 1000).toFixed(2) + ' km'),
+    choice.reviewOnly && (choice.path.warning || '通行待核'), water && FERRY_LABELS[water],
     choice.roadRef && '沿 ' + choice.roadRef, choice.bypass && '绕开待核桥隧',
-    Math.abs(difference) >= 10 && '比原路线' + (difference > 0 ? '多 ' : '少 ') + distanceChange].filter(Boolean).join(' · ')
+    !choice.reviewOnly && Math.abs(difference) >= 10 && '比原路线' + (difference > 0 ? '多 ' : '少 ') + distanceChange].filter(Boolean).join(' · ')
   const diameter = badgeDiameter(number)
   const radius = diameter / 2
   const away = Math.abs(offset[0]) > Math.abs(offset[1])

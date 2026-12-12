@@ -27,6 +27,33 @@ describe('signed provider roads', () => {
     expect(solve).not.toHaveBeenCalled()
   })
 
+  it('reuses the matching ends of a long original trip without any new graph requests', async () => {
+    const start = pt(0, 60), end = pt(65_000, 75)
+    const head = [pt(150), pt(300), pt(450)], tail = [pt(64_500), pt(64_700), pt(64_850)]
+    const original = graph([start, ...head, pt(30_000, -300), ...tail, end])
+    const road = provider([pt(0, -80), ...head, pt(30_000, 900), ...tail, pt(65_000, -90)])
+    const solve = vi.fn(async () => graph([]))
+    const result = await connectProviderRoad(road, [start, end], 0, solve, call, original)
+    expect(solve).not.toHaveBeenCalled()
+    expect(result?.coordinates[0]).toEqual(start)
+    expect(result?.coordinates.at(-1)).toEqual(end)
+    expect(result?.coordinates).toContainEqual(pt(30_000, 900))
+    expect(result?.parts?.map(p => p.source)).toEqual(['online-brouter', 'amap-cycling', 'online-brouter'])
+    expect(result?.auditIncomplete).toBe(true)
+  })
+
+  it.each(['start', 'end', 'both', 'timeout', 'direction'] as const)('explains a failed %s join without a straight shortcut', async reason => {
+    const line = [pt(0), pt(600), pt(900), pt(1500)]
+    const start = ['start','both'].includes(reason) ? pt(0, 70) : line[0]
+    const end = reason === 'start' ? line.at(-1)! : pt(1500, 70)
+    const failure = vi.fn()
+    const token = reason === 'timeout' ? AbortSignal.abort() : call
+    const solve = async () => reason === 'direction' ? graph([pt(900, -80), pt(900), pt(900, 50), end])
+      : graph([start, end], 'highway=secondary bicycle=no')
+    expect(await connectProviderRoad(provider(line), [start, end], 0, solve, token, undefined, failure)).toBeUndefined()
+    expect(failure).toHaveBeenCalledExactlyOnceWith(reason)
+  })
+
   it('requires a co-directed road join and bicycle access on a displaced last stop', async () => {
     const start = pt(0), end = pt(1460, 80), line = [start, pt(100), pt(500), pt(700), pt(800), pt(1000), pt(1300), pt(1500)]
     const road = provider(line)
@@ -69,6 +96,22 @@ describe('signed provider roads', () => {
     expect(unresolvedCarriageway(crossing, full, [], false, [{ ...evidence, requiresWalking: true }])).toBe(true)
     expect(unresolvedCarriageway(crossing, full, [], false, [local([...evidence.coordinates].reverse())])).toBe(true)
     expect(unresolvedCarriageway(crossing, full, [], false, [local([pt(680,18),pt(850,18)])])).toBe(true)
+  })
+
+  it('requires a second precise, ordered full trace when only one original bridge approach overlaps', () => {
+    const crossing = [pt(300, 310),pt(700, 50),pt(1050, 15)]
+    const full = [pt(0),pt(200),pt(400),pt(700),pt(1080),pt(1360)]
+    const local = (line: Coord[]): RouteReviewOption => ({
+      id:'amap-1',mode:'cycle-main',coordinates:line,distanceM:computeGeodesicLengthMeters(line),
+      parts:[{ source:'amap-cycling',startIndex:0,endIndex:line.length-1 }]
+    })
+    const signed = [pt(120),pt(350),pt(670),pt(970),pt(1250)]
+    expect(unresolvedCarriageway(crossing, full, [], false)).toBe(true)
+    expect(unresolvedCarriageway(crossing, full, [], false, [local(signed)])).toBe(false)
+    expect(unresolvedCarriageway(crossing, full, [], true, [local(signed)])).toBe(true)
+    for (const road of [signed.slice(1), [...signed].reverse(), signed.map(([x,y]) => [x,y+0.00003] as Coord)]) {
+      expect(unresolvedCarriageway(crossing, full, [], false, [local(road)])).toBe(true)
+    }
   })
 
   it('checks the surface street through a turn above a restricted tunnel across adjacent graph rows', async () => {

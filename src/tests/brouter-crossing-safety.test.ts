@@ -48,6 +48,33 @@ afterEach(() => {
 })
 
 describe('BRouter structure review', () => {
+  it('keeps an unchanged bridge on the winning low-climb corridor when both profiles avoid the same tunnel', async () => {
+    const service = new BRouterService(os.tmpdir(), path.resolve('resources', 'profiles'))
+    const pins: [number,number][] = [[110,30.5],[112.2,30.5]]
+    const shapes: string[] = []
+    vi.spyOn(netFetch,'fetchWithProxy').mockImplementation(async (address, init) => {
+      if (init?.method === 'POST') return Response.json({ profileid:'custom_distance' })
+      const params = new URL(address).searchParams
+      const low = params.get('profile:roadplan_strategy') === '2'
+      const avoid = params.has('nogos')
+      shapes.push((low ? 'low' : 'short') + (avoid ? '-bypass' : ''))
+      const h = low ? 50 : 900, y = low ? 30.655 : 30.5
+      const coords: Coord[] = [[...pins[0],20],[110.5,y,h],[110.52,y,h],[111.08,30.5,20],
+        [111.09,avoid ? 30.503 : 30.5,20],[111.10,avoid ? 30.503 : 30.5,20],[111.11,30.5,20],[...pins[1],20]]
+      const messages = [[], ...coords.slice(1).map(([x,y,z],i) => [Math.round(x*1e6),Math.round(y*1e6),z,1000,1000,0,0,0,0,
+        i === 1 && low ? 'highway=trunk bridge=yes oneway=yes lanes=3 estimated_river_class=6' :
+          i === 4 && !avoid ? 'highway=primary tunnel=yes lanes=2 oneway=yes' : 'highway=secondary'])]
+      return Response.json({features:[{geometry:{type:'LineString',coordinates:coords},properties:{messages}}]})
+    })
+    const result = await service.route(pins,'cycle-low-climb',{},undefined,[])
+    expect(shapes.sort()).toEqual(['low','low-bypass','short','short-bypass'])
+    expect(result.distanceM - result.strategyEvaluation!.baselineDistanceM).toBeGreaterThan(5000)
+    expect(result.strategyEvaluation?.climbBenefitM).toBeGreaterThan(0)
+    expect(result.ascentM).toBeLessThan(100)
+    expect(result.risks?.filter(r => r.access).map(r => r.kind)).toEqual(['bridge'])
+    expect(result.needsManualVerify).toBe(true)
+  })
+
   // Two fixed road junctions, a divided tunnel and an independent surface street.
   // A custom profile or a targeted exclusion can produce the surface geometry.
   const stops: [number, number][] = [[111.200, 30.5], [111.221, 30.5]]

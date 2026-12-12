@@ -57,7 +57,10 @@ describe('Cycling strategy decisions relative to the shortest legal road', () =>
 
   it.each([
     [20_000, 1_600, 1], [20_000, 1_601, 0],
-    [200_000, 8_000, 1], [200_000, 8_001, 0]
+    [10_000, 800, 1], [10_000, 801, 0], [50_000, 4000, 1], [50_000, 4001, 0],
+    [100_000, 8_000, 1], [100_000, 8_001, 0],
+    [200_000, 12_000, 1], [200_000, 12_001, 0],
+    [242_000, 8_000, 1], [242_000, 8_001, 0]
   ])('caps a main-road detour of %i + %i metres', (shortest, extra, selected) => {
     const d = shortest + extra
     expect(chooseCyclingStrategy('cycle-main', road(shortest), [road(d, { mainRoadM: d })])).toBe(selected)
@@ -121,7 +124,10 @@ describe('Cycling strategy decisions relative to the shortest legal road', () =>
 
   it.each([
     [20_000, 1_000, 1], [20_000, 1_001, 0],
-    [200_000, 5_000, 1], [200_000, 5_001, 0]
+    [10_000, 500, 1], [10_000, 501, 0], [50_000, 2500, 1], [50_000, 2501, 0],
+    [100_000, 5_000, 1], [100_000, 5_001, 0],
+    [200_000, 8_000, 1], [200_000, 8_001, 0],
+    [241_700, 8_300, 1], [241_700, 8_301, 0]
   ])('caps a low-climb detour of %i + %i metres despite high savings', (shortest, extra, selected) => {
     expect(chooseCyclingStrategy('cycle-low-climb', road(shortest),
       [road(shortest + extra, { ascentM: 200 })])).toBe(selected)

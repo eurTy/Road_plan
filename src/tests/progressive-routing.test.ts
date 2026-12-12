@@ -152,6 +152,13 @@ describe('first line and independent review', () => {
 })
 
 describe('safety upgrades and shared queries', () => {
+  it.each([[200_000,208_000,true], [200_000,208_001,false], [244_000,250_001,false],
+    [20_000,25_001,false], [1_000,2_501,false]] as const)('uses the same safety ceiling for %i to %i', (from,to,accepted) => {
+    const risk: RouteResult = { ...first, distanceM:from, risks:[{ kind:'tunnel', highMotorExposure:true,
+      access:'unverified', label:'待核',distanceM:800,coordinates:line }] }
+    expect(mergeReviewedRoute(risk,graph(bypass,to)).coordinates).toEqual(accepted ? bypass : line)
+  })
+
   it('keeps a preference change optional, prioritises 3D safety and never promotes a comparison', () => {
     const detour = graph(bypass,1600)
     const stable = mergeReviewedRoute(first,detour)

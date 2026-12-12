@@ -123,7 +123,7 @@ function doubledEdges(line: Coord[]): Set<string> {
 
 export function addRouteAlternative(
   alternatives: RouteAlternative[], base: AuditedGeometry, result: AuditedGeometry,
-  meta: Pick<RouteAlternative, 'id' | 'section' | 'source' | 'roadRef' | 'bypass'>, crossing?: Coord[]
+  meta: Omit<RouteAlternative, 'path' | 'anchor'>, crossing?: Coord[]
 ): RouteAlternative | undefined {
   const line = result.coordinates, original = base.coordinates
   if (line.length < 2 || original.length < 2 || !commonEndpoint(original, line, false) ||
@@ -152,7 +152,7 @@ export function addRouteAlternative(
   path.distanceM = Math.round(computeGeodesicLengthMeters(path.coordinates))
   const alternative = { ...meta, anchor: xy(anchor), path }
   if (duplicate) {
-    Object.assign(duplicate, alternative, { id: duplicate.id, bypass: meta.bypass, roadRef: meta.roadRef })
+    Object.assign(duplicate, alternative, { id: duplicate.id, bypass: meta.bypass, roadRef: meta.roadRef, providerTrip: meta.providerTrip })
     return duplicate
   }
   alternatives.push(alternative)

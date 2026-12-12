@@ -74,6 +74,23 @@ it('rechecks the displayed leg directly and disables its button only while that 
   expect(render().disabled).toBe(true)
 })
 
+it('uses the whole-trip link instead of the crossing link and labels both distances', async () => {
+  const module = '../renderer/src/components/RouteChoicePrompt.tsx'
+  const { PendingChoiceCard } = await import(module)
+  const choice = alternative('amap', true)
+  const amapUrl = 'https://www.amap.com/ssr/embed/dir?from=whole-trip'
+  choice.providerTrip = { amapUrl, reportedDistanceM: 1450 }
+  const pending = renderToStaticMarkup(PendingChoiceCard({choice, link: 'https://www.amap.com/local', busy: false, retry: vi.fn()}))
+  expect(pending).toContain(amapUrl)
+  expect(pending).not.toContain('/local')
+  expect(pending).toContain('原报 1.45 km')
+  expect(pending).toContain('接驳后里程尚未确定')
+  choice.reviewOnly = false
+  choice.providerTrip.connectedDistanceM = 1500
+  const sidebar = renderToStaticMarkup(card({ legId:'middle', review:{...section(), alternatives:[choice]} }))
+  for (const text of [amapUrl, '高德原报 1.45 km', '接驳后 1.50 km', '切换路线']) expect(sidebar).toContain(text)
+})
+
 it('renders a standalone pending card without a marker or a map slot', async () => {
   const module = '../renderer/src/components/RouteChoicePrompt.tsx'
   const { PendingChoiceCard } = await import(module)

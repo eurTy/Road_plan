@@ -5,6 +5,10 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BRouterService } from '../main/routing/brouter-service'
 import { BRouterTileCache } from '../main/routing/brouter-tiles'
+import { amapCyclingReviewUrl } from '../main/routing/local-route-review'
+import { computeGeodesicLengthMeters } from '../shared/geo'
+import { gcj02ToWgs84Coord, wgs84ToGcj02Coord } from '../shared/coords'
+import type { Coord } from '../shared/types'
 import * as localRuntime from '../main/routing/brouter-local-runtime'
 import * as net from '../main/routing/net-fetch'
 
@@ -121,6 +125,63 @@ describe('online BRouter and bundled fallback', () => {
     expect((await service.route(points, 'cycle-frontage')).source).toBe('online-brouter')
     expect(fetch).toHaveBeenCalledTimes(3)
     expect(download).not.toHaveBeenCalled()
+  })
+
+  it.each(['available', 'exhausted', 'cached'] as const)('prioritizes whole-trip connections with %s public slots', async scenario => {
+    type Point = [number, number]
+    const pt = (x: number, y = 0): Point => [114 + x / 100000, 30 + y / 100000]
+    const stops: [Point, Point] = [pt(0), pt(20000)]
+    const line = [pt(0), pt(4900), pt(5500), pt(14500), pt(15100), pt(20000)]
+    const base = {
+      source: 'online-brouter' as const, coordinates: line, distanceM: Math.round(computeGeodesicLengthMeters(line)),
+      parts: [{ source:'online-brouter' as const, startIndex:0, endIndex:line.length-1 }], ascentM:0, descentM:0,
+      auditRows: line.slice(1).map((_,i) => ({ slice:line.slice(i,i+2),distM:500,
+        tags: i % 2 ? 'highway=secondary bridge=yes estimated_river_class=6' : 'highway=secondary' }))
+    }
+    const request = new AbortController()
+    const spent = scenario === 'available' ? 4 : 6
+    const publicGraphs = { remaining:6-spent, signal:request.signal, limited:false, replies:new Map() }
+    vi.spyOn(BRouterTileCache.prototype,'has').mockResolvedValue(scenario === 'cached')
+    const calls: string[] = []
+    const connector = (url: URL) => {
+      const [a,b] = url.searchParams.get('lonlats')!.split('|').map(p => p.split(',').map(Number))
+      const start = a[0] === stops[0][0]
+      calls.push((url.port === '17883' ? 'web' : 'local') + (start ? '-start' : '-end'))
+      const join = start ? [a[0]+0.001,b[1]] : [b[0]-0.001,a[1]]
+      const coordinates = [a,join,b].map(([x,y])=>[x,y,10])
+      const messages = [[], ...coordinates.slice(1).map(([x,y]) => [Math.round(x*1e6), Math.round(y*1e6), 10, 200, 1000, 0,0,0,0,'highway=secondary bicycle=yes'])]
+      return Response.json({ features:[{geometry:{type:'LineString',coordinates},properties:{messages}}] })
+    }
+    vi.spyOn(localRuntime,'localHttp').mockImplementation(async address => connector(new URL(address)))
+    vi.spyOn(net,'fetchWithProxy').mockImplementation(async (address, init) => {
+      if (init?.method === 'POST') return receipt(address,init)
+      const url = new URL(address)
+      if (url.hostname !== 'restapi.amap.com') return connector(url)
+      const [a,b] = ['origin','destination'].map(k => gcj02ToWgs84Coord(url.searchParams.get(k)!.split(',').map(Number) as Point))
+      const full = b[0]-a[0] > 0.1
+      calls.push(full ? 'whole' : 'section')
+      const coords: Coord[] = full ? [pt(0,40),pt(1000,40),pt(5000,300),pt(15000,300),pt(19000,40),pt(20000,40)]
+        : [a, [a[0]+0.005,30.0004], [b[0]-0.005,30.0004], b]
+      const polyline = coords.map(p=>wgs84ToGcj02Coord(p).slice(0,2).join(',')).join(';')
+      return Response.json({status:'1',route:{paths:[{distance:Math.round(computeGeodesicLengthMeters(coords)),steps:[{polyline}]}]}})
+    })
+    const result = await service['applyLocalReviews'](stops,'cycle-shortest',base,base,
+      {onlineBase:publicUrl,publicGraphs,phase:'review',amapReviewKey:'fixture'},[],request.signal)
+    const choice = result.review?.alternatives?.find(a => a.providerTrip)
+    expect(calls.slice(0,3)).toEqual(['section','section','whole'])
+    expect(spent + calls.filter(c=>c.startsWith('web')).length).toBeLessThanOrEqual(6)
+    expect(choice?.providerTrip?.amapUrl).toBe(amapCyclingReviewUrl(stops))
+    expect(choice?.providerTrip?.amapUrl).not.toBe(result.review?.amapUrl)
+    if (scenario === 'exhausted') {
+      expect(choice?.reviewOnly).toBe(true)
+      expect(choice?.path.warning).toContain('额度已用完')
+    } else {
+      const via = scenario === 'cached' ? 'local' : 'web'
+      expect(calls.slice(3).sort()).toEqual([via+'-end',via+'-start'])
+      expect(choice?.reviewOnly).toBeFalsy()
+      expect(choice?.providerTrip?.connectedDistanceM).toBe(choice?.path.distanceM)
+      expect(choice?.path.auditIncomplete).toBe(true)
+    }
   })
 
   it('shares six public GETs across chunks and the backup, then completes the whole route locally', async () => {

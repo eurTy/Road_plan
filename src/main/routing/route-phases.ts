@@ -3,6 +3,7 @@ import { routeGeometry } from '../../shared/route-choices'
 import { usesRestrictedCarriageway } from '../../shared/route-alignment'
 import type { RouteResult, RouteReview, RouteTimings, RouteGeometry } from '../../shared/types'
 import { addRouteAlternative } from './route-alternatives'
+import { safetyDetourLimit } from './cycling-strategy'
 
 export const REVIEW_TIMEOUT_MS = 19_000
 
@@ -49,7 +50,7 @@ export function mergeReviewedRoute(first: RouteResult, checked: RouteResult): Ro
     const upgrades = [checked, ...(checked.review?.alternatives ?? []).filter(a => !a.reviewOnly).map(a => a.path)]
       .filter(r => admissible(r) && !unknownFerry(r) && !r.risks?.some(k => k.access) &&
         (graph3D(r) || r.parts?.some(p => p.source === 'amap-cycling')) &&
-        (!exposed.length || r.distanceM <= Math.min(first.distanceM + 5000, first.distanceM * 2.5)) &&
+        (!exposed.length || r.distanceM <= safetyDetourLimit(first.distanceM)) &&
         exposed.every(k => !usesRestrictedCarriageway(k.coordinates, r.coordinates) &&
           !usesRestrictedCarriageway([...k.coordinates].reverse(), r.coordinates)))
       .sort((a, b) => Number(!!graph3D(b)) - Number(!!graph3D(a)) || a.distanceM - b.distanceM)

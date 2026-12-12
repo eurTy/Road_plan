@@ -10,16 +10,20 @@ const close = () => {
 export function PendingChoiceCard({ choice, link, busy, retry }: {
   choice: RouteAlternative; link?: string; busy: boolean; retry: () => void
 }) {
+  const trip = choice.providerTrip
+  const href = trip?.amapUrl ?? link
   return <div data-testid="route-choice-info">
     <div className="flex items-center gap-2"><b>{choice.source === 'amap' ? '高德骑行' : '路网备选'}</b>
-      <span>{(choice.path.distanceM / 1000).toFixed(2)} km</span></div>
+      <span>{trip && '原报 '}{((trip?.reportedDistanceM ?? choice.path.distanceM) / 1000).toFixed(2)} km</span></div>
+    {trip && <p className="mt-1 text-slate-600">{trip.connectedDistanceM == null
+      ? '接驳后里程尚未确定' : '接驳后 ' + (trip.connectedDistanceM / 1000).toFixed(2) + ' km'}</p>}
     <p className="mt-2 font-medium text-amber-900">{choice.path.warning || '通行条件待核对'}</p>
     <p className="mt-1 text-slate-600">仅供对比，暂不能切换为主线。</p>
     <div className="mt-3 flex items-center gap-4 text-sky-800">
       <button type="button" disabled={busy} onClick={retry} className="font-semibold disabled:opacity-50">
         {busy ? '核对中…' : '重新核对'}
       </button>
-      {link && <a href={link} target="_blank" rel="noopener noreferrer">在高德打开 ↗</a>}
+      {href && <a href={href} target="_blank" rel="noopener noreferrer">在高德打开{trip ? '整段' : ''} ↗</a>}
     </div>
   </div>
 }
@@ -68,7 +72,7 @@ export function RouteChoicePrompt({ map }: { map: RoadMap | null }) {
     <button type="button" className="float-right px-1 text-sm" aria-label="关闭路线方案" onClick={close}>×</button>
     {prompt.hits.length === 1 && choice?.reviewOnly
       ? <PendingChoiceCard choice={choice} busy={busy}
-          link={sections[choice.section]?.amapUrl || sections.find((s) => s.amapUrl)?.amapUrl}
+          link={sections[choice.section]?.amapUrl}
           retry={() => { close(); void useAppStore.getState().retryLeg(leg.id) }} />
       : <><b>选择重叠路线</b>
         {items.map(({ leg, choice, active }) => <button type="button" key={leg.id + '/' + (choice?.id ?? '')}
@@ -76,7 +80,7 @@ export function RouteChoicePrompt({ map }: { map: RoadMap | null }) {
           onClick={() => active ? close() : useAppStore.getState().selectRouteAlternative(leg.id, choice?.id, prompt.at)}>
           <span>{active ? '当前路线' : !choice ? '原路线' : choice.source === 'amap' ? '高德骑行' : '路网备选'}
             {choice?.reviewOnly && <span className="text-amber-800"> · 待核</span>}</span>
-          <span>{((choice?.path ?? leg.originalPath ?? leg).distanceM / 1000).toFixed(2)} km</span>
+          <span>{choice?.providerTrip && (choice.reviewOnly ? '原报 ' : '接驳后 ')}{((choice?.path ?? leg.originalPath ?? leg).distanceM / 1000).toFixed(2)} km</span>
         </button>)}</>}
   </div>
 }

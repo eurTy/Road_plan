@@ -295,6 +295,8 @@ export interface RouteAlternative {
   section: number
   source: 'local-go' | 'brouter' | 'amap'
   reviewOnly?: boolean
+  /** Whole stop-to-stop AMap query, independent of the local crossing that prompted it. */
+  providerTrip?: { amapUrl: string; reportedDistanceM: number; connectedDistanceM?: number }
   bypass?: boolean
   roadRef?: string
   anchor: [number, number]
@@ -302,6 +304,7 @@ export interface RouteAlternative {
 }
 
 export interface RouteReview extends RouteReviewSection {
+  providerWarning?: string
   otherSections?: RouteReviewSection[]
   alternatives?: RouteAlternative[]
 }

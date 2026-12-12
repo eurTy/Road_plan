@@ -140,12 +140,27 @@ export function climbBenefit(baseline: CyclingRouteMetrics, route: CyclingRouteM
 }
 
 const scoreEpsilon = 0.000001
+
+// Distance budgets are relative to the same legal baseline, never to a previous detour.
+function absoluteAllowance(distanceM: number, main = false): number {
+  return (main ? 8000 : 5000) + Math.max(0, distanceM - 100_000) * (main ? 0.04 : 0.03)
+}
+
+function detourBudget(distanceM: number, main = false): number {
+  return Math.min(distanceM * (main ? 0.08 : 0.05), absoluteAllowance(distanceM, main), ROUTE_LEG_LIMIT_M - distanceM)
+}
+
+// Short tunnels can require a substantial relative detour even on a short trip.
+export function safetyDetourLimit(distanceM: number): number {
+  return Math.min(ROUTE_LEG_LIMIT_M, distanceM * 2.5, distanceM + absoluteAllowance(distanceM))
+}
+
 export function mainRoadSelection(baseline: CyclingRouteMetrics, candidates: CyclingRouteMetrics[]): { index: number; elevationComparable: boolean } {
   const pool = [baseline, ...candidates]
   if (baseline.distanceM > ROUTE_LEG_LIMIT_M) {
     return { index: chooseCyclingStrategy('cycle-shortest', baseline, candidates), elevationComparable: false }
   }
-  const cap = Math.min(baseline.distanceM * 0.08, 8000)
+  const cap = detourBudget(baseline.distanceM, true)
   const eligible = candidates.flatMap((route, i) => route.distanceM > 0 && route.distanceM <= ROUTE_LEG_LIMIT_M &&
     route.distanceM - baseline.distanceM <= cap + scoreEpsilon && route.classifiedM + 2 >= route.distanceM &&
     baseline.classifiedM + 2 >= baseline.distanceM ? [i + 1] : [])
@@ -178,7 +193,7 @@ export function chooseCyclingStrategy(mode: CyclingStrategy, baseline: CyclingRo
       continue
     }
     const extra = candidate.distanceM - baseline.distanceM
-    if (extra > Math.min(baseline.distanceM * 0.05, 5000) + scoreEpsilon) continue
+    if (extra > detourBudget(baseline.distanceM) + scoreEpsilon) continue
     const benefit = climbBenefit(baseline, candidate)
     if (benefit === undefined || benefit <= scoreEpsilon) continue
     if (benefit > bestBenefit + scoreEpsilon || Math.abs(benefit - bestBenefit) <= scoreEpsilon && candidate.distanceM < current.distanceM) {
