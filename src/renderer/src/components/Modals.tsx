@@ -106,7 +106,7 @@ export const Modals: React.FC = () => {
 
   return (
     <dialog ref={dialog} aria-labelledby="studio-dialog-title" onCancel={() => setActiveModal('none')}
-      className="ui-glass m-auto w-full max-w-xl overflow-hidden rounded-2xl text-xs">
+      className={`ui-glass m-auto w-full max-w-xl overflow-hidden rounded-2xl text-xs${activeModal === 'local-routing' ? ' routing-dialog' : ''}`}>
       <div data-move-handle="" className="flex items-center justify-between px-4 py-2 border-b border-line">
         <h2 id="studio-dialog-title" className="font-semibold text-sm flex items-center gap-2">
           {activeModal === 'privacy' && (

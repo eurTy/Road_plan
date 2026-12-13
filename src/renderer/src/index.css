@@ -354,6 +354,22 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
   .basemap-tool { max-width: 165px; }
   .basemap-tool select { position: absolute; inset: 0; width: 100%; opacity: 0; }
   .basemap-tool:focus-within { outline: 2px solid var(--color-accent); }
+  .basemap-tool:has(.basemap-options) { z-index: 1; }
+  .basemap-options {
+    position: absolute;
+    inset: calc(100% + 8px) 0 auto auto;
+    width: max-content;
+    max-width: min(330px, 100vw - 64px);
+    max-height: calc(100vh - var(--tools-start) - 20px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 5px;
+  }
+  .basemap-options [role=option] {
+    @apply flex w-full items-center justify-between gap-3 rounded-md px-2.5 py-2 text-left text-xs whitespace-normal;
+  }
+  .basemap-options [aria-selected=true] { font-weight: 600; background: var(--color-panel); }
+  .basemap-options [data-active=true], .basemap-options [role=option]:hover { background: var(--color-hover); }
   .custom-map-url { position: absolute; top: 50px; right: 56px; width: 260px; padding: 9px 12px; font-size: 12px; }
   .search-island {
     position: relative;
@@ -431,8 +447,9 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
   --color-muted: var(--map-ink);
 }
 
-:where(.search-bar, .project-action, .theme-toggle, .fullscreen-tools,
-  .maplibregl-ctrl-top-right .maplibregl-ctrl-group, .layer-tools > .ui-map-tool, .map-fullscreen, .elevation-island) {
+:where(.search-island > .ui-glass, .project-tools .ui-glass, .fullscreen-tools, .layer-tools > .ui-glass,
+  .maplibregl-ctrl-top-right .maplibregl-ctrl-group, .map-fullscreen, .routing-dialog,
+  .map-notices > .ui-glass, .legend-island, .elevation-island) {
   --glass: rgb(var(--tool-glass-rgb) / 35%);
   --glass-blur: blur(0px) saturate(130%);
   --rim: rgb(255 255 255 / 35%);
@@ -441,17 +458,24 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
 .elevation-island { --glass: rgb(var(--tool-glass-rgb) / 50%); }
 html[data-theme="dark"] .elevation-island[data-open=true] { --tool-glass-rgb: 22 24 28; }
 
-html[data-theme="dark"] :where(.search-bar, .project-action, .fullscreen-tools, .top-down-control) {
+:where(.search-island > .ui-glass, .basemap-options, .custom-map-url, .layer-menu, .routing-dialog,
+  .map-notices > .ui-glass, .legend-island) {
+  --color-muted: var(--map-ink);
+}
+html[data-theme="dark"] :where(.search-island > .ui-glass, .project-tools .ui-glass, .fullscreen-tools,
+  .layer-menu, .top-down-control, .routing-dialog, .map-notices > .ui-glass, .legend-island) {
   text-shadow: 0 0 1px rgb(0 0 0 / 38%), 0 1px 2px rgb(0 0 0 / 56%);
 }
-html[data-theme="dark"] :where(.search-bar input, .search-bar button, .fullscreen-tools button, .top-down-control button),
-html[data-theme="dark"] .search-bar input::placeholder {
+html[data-theme="dark"] :where(.search-island, .layer-menu, .basemap-options, .routing-dialog, .fullscreen-tools, .top-down-control)
+  :is(input, button, select),
+html[data-theme="dark"] :where(.search-island, .layer-menu, .project-tools, .routing-dialog) input::placeholder {
   text-shadow: inherit;
 }
-html[data-theme="dark"] :where(.search-bar svg, .project-action svg, .theme-toggle svg, .fullscreen-tools svg,
-  .layer-tools > .ui-map-tool svg, .map-fullscreen svg, .maplibregl-ctrl-top-right button:has(.maplibregl-ctrl-icon)) {
+html[data-theme="dark"] :where(.search-island, .project-tools, .layer-tools, .map-fullscreen, .fullscreen-tools, .routing-dialog) svg,
+html[data-theme="dark"] .maplibregl-ctrl-top-right button:has(.maplibregl-ctrl-icon) {
   filter: drop-shadow(0 1px 1px rgb(0 0 0 / 65%));
 }
+html[data-theme="dark"] .search-island .text-workspace { text-shadow: none; }
 
 /* Only the handle captures dragging. Inputs, links and the compass keep their gestures. */
 [data-move-handle]:not(:disabled) {

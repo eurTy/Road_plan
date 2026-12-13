@@ -115,7 +115,7 @@ function FullscreenActions({ exit, expand, onEdgeTools }: { exit: () => void; ex
       if (!side || retract !== undefined) return
       retract = window.setTimeout(() => {
         retract = undefined
-        if (engaged.current || document.querySelector('.layer-menu, [data-moving], .project-tools input:focus, .project-tools select:open')) return
+        if (engaged.current || document.querySelector('.layer-menu, .basemap-options, [data-moving], .project-tools input:focus, .project-tools select:open')) return
         dismiss()
       }, 1100)
     }

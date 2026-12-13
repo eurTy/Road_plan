@@ -1,11 +1,10 @@
 import React, { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
-  ChevronDown, ChevronUp, Compass, Eye, EyeOff, FilePlus, FolderOpen, Globe,
+  ChevronDown, ChevronUp, Compass, Eye, EyeOff, FilePlus, FolderOpen,
   Layers, Moon, PanelLeftClose, PanelLeftOpen, SlidersHorizontal, Sun
 } from 'lucide-react'
 import { gcj02ToWgs84Coord } from '@shared/coords'
-import { BASEMAPS } from '@shared/opacity'
-import type { BasemapId } from '@shared/types'
+import { BasemapPicker } from './components/BasemapPicker'
 import { ElevationChart, ElevationHeading, ElevationHeaderBadges } from './components/ElevationChart'
 import { MapCanvas } from './components/MapCanvas'
 import { MapFullscreen } from './components/MapFullscreen'
@@ -212,16 +211,7 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
             <FilePlus size={16} /><span className="project-label">新建</span>
           </button>
 
-          <div className="ui-glass project-action basemap-tool" title={BASEMAPS[basemapId].name}>
-            <Globe size={16} aria-hidden="true" />
-            <span className="truncate">{basemapId === 'osm' ? 'OSM 标准地图' : BASEMAPS[basemapId].name.split(' (')[0]}</span>
-            <select aria-label="底图" value={basemapId} title={BASEMAPS[basemapId].name}
-              onChange={(e) => setBasemapId(e.target.value as BasemapId)}>
-              {(Object.keys(BASEMAPS) as BasemapId[]).map((id) => (
-                <option key={id} value={id}>{BASEMAPS[id].name}</option>
-              ))}
-            </select>
-          </div>
+          <BasemapPicker key={mapFullscreen ? 'immersive' : 'workspace'} value={basemapId} onChange={setBasemapId} />
           {basemapId === 'custom' && (
             <input
               aria-label="自定义底图瓦片 URL"
