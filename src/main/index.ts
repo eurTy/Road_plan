@@ -35,6 +35,7 @@ function createWindow(): void {
     minWidth: 1024,
     minHeight: 700,
     title: 'Meridian · 子午线',
+    icon: path.join(app.isPackaged ? process.resourcesPath : path.join(app.getAppPath(), 'build'), 'icon.ico'),
     backgroundColor: '#1e1f22',
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),

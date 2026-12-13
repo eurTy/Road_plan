@@ -329,6 +329,16 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
     pointer-events: none;
   }
   .layer-tools > * { pointer-events: auto; }
+  .map-fullscreen {
+    position: absolute;
+    top: calc(var(--tools-start) + 5 * var(--tool) + 3 * var(--gap));
+    right: 12px;
+    z-index: 20;
+  }
+  .fullscreen-actions {
+    @apply absolute top-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 p-1;
+  }
+  .fullscreen-actions kbd { @apply text-[11px] text-muted; }
   .layer-menu {
     @apply w-64 space-y-1.5 overflow-y-auto overscroll-contain p-3 text-xs;
     max-height: calc(100vh - 270px);
@@ -363,6 +373,10 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
     .project-action:has(.project-label) { width: var(--tool); padding: 0; }
   }
 }
+
+.atlas[data-map-fullscreen=true] { --map-left: 12px; }
+.atlas[data-map-fullscreen=true] :is(#workbench, [data-map-toolbar], .map-bar, .legend-island,
+  .maplibregl-ctrl-group, .maplibregl-ctrl-scale) { display: none; }
 
 /* Only the handle captures dragging. Inputs, links and the compass keep their gestures. */
 [data-move-handle]:not(:disabled) {

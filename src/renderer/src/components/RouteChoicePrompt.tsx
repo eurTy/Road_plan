@@ -46,7 +46,9 @@ export function RouteChoicePrompt({ map }: { map: RoadMap | null }) {
   useEffect(() => {
     if (!prompt || !map) return
     const release = movablePanel(ref.current)
-    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') close() }
+    const key = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { e.preventDefault(); close() }
+    }
     const outside = (e: PointerEvent) => {
       // MapCanvas handles its own clicks so dismissal doesn't add a waypoint.
       if (e.target !== map.getCanvas() && !ref.current?.contains(e.target as Node)) close()

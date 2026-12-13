@@ -1,0 +1,136 @@
+@property --mi-reveal {
+  syntax: '<percentage>';
+  inherits: false;
+  initial-value: 0%;
+}
+
+.meridian-intro {
+  --mi-sky: #deeeeb;
+  --mi-mist: #f7fbef;
+  --mi-glow: #ffe4af;
+  --mi-sun: #fffcdf;
+  --mi-ink: #122e31;
+  --mi-sub: #3d6662;
+  --mi-dim: #558e83;
+  --mi-color0: #c1dcd2;
+  --mi-color1: #a2cbc1;
+  --mi-color2: #84b8ae;
+  --mi-color3: #5d9c94;
+  --mi-color4: #35827c;
+  --mi-color5: #1a6260;
+  --mi-color6: #094645;
+  --mi-path: #fff6ce;
+  --mi-road: #ffcf82;
+  position: fixed;
+  inset: 0;
+  z-index: 2147483646;
+  isolation: isolate;
+  overflow: hidden;
+  cursor: pointer;
+  contain: paint;
+  user-select: none;
+  mask-image: radial-gradient(ellipse 74% 77% at 52.5% 63%, transparent calc(var(--mi-reveal) - 32%), #000 var(--mi-reveal));
+  background:
+    radial-gradient(ellipse 47% 38% at 52.5% 63%, color-mix(in srgb, var(--mi-glow) 78%, transparent), transparent),
+    linear-gradient(180deg, var(--mi-sky) 3%, var(--mi-mist) 64%);
+  color: var(--mi-ink);
+}
+
+html[data-theme="dark"] .meridian-intro {
+  --mi-sky: #05151c;
+  --mi-mist: #265352;
+  --mi-glow: #3b8a77;
+  --mi-sun: #cfefdd;
+  --mi-ink: #f1fcf8;
+  --mi-sub: #bee7da;
+  --mi-dim: #63ae9c;
+  --mi-color0: #2d635f;
+  --mi-color1: #225451;
+  --mi-color2: #1a4849;
+  --mi-color3: #123c40;
+  --mi-color4: #0e3037;
+  --mi-color5: #0a262e;
+  --mi-color6: #051a21;
+  --mi-path: #bdffe0;
+  --mi-road: #45efab;
+}
+
+.meridian-intro .mi-art,
+.meridian-intro .mi-stars,
+.meridian-intro .mi-route {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.meridian-intro .mi-stars { display: none; }
+html[data-theme="dark"] .meridian-intro .mi-stars { display: block; }
+
+.meridian-intro .mi-sun {
+  position: absolute;
+  left: 52.5%;
+  top: 64.5%;
+  width: 10.25vh;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  translate: -50% -50%;
+  background: var(--mi-sun);
+}
+
+.meridian-intro .mi-ridge {
+  position: absolute;
+  left: 0;
+  top: 35%;
+  width: 100%;
+  height: 65%;
+  transform-origin: 52.5% 45%;
+  overflow: visible;
+}
+
+.meridian-intro .mi-route { transform-origin: 52.5% 64.75%; }
+
+.meridian-intro .mi-brand {
+  position: absolute;
+  top: 34.5%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  font-size: min(8.2vh, 7.5vw);
+  white-space: nowrap;
+  text-align: center;
+  line-height: 1;
+  pointer-events: none;
+}
+
+.meridian-intro .mi-name {
+  font: 650 1em/1.08 "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  letter-spacing: -.055em;
+  padding-right: .055em;
+}
+
+.meridian-intro .mi-zh {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: .95em;
+  font-size: .305em;
+  line-height: 1.4;
+  margin-top: .93em;
+  color: var(--mi-sub);
+  font-weight: 500;
+}
+
+.meridian-intro .mi-zh span {
+  letter-spacing: .54em;
+  margin-right: -.54em;
+}
+
+.meridian-intro .mi-zh::before,
+.meridian-intro .mi-zh::after {
+  content: "";
+  width: 1.8em;
+  height: 1px;
+  background: var(--mi-dim);
+  opacity: .58;
+}

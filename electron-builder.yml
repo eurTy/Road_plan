@@ -8,6 +8,8 @@ files:
   - "package.json"
   - "!personal-track-reconstruction-prompt.zh-CN.md"
 extraResources:
+  - from: "build/icon.ico"
+    to: "icon.ico"
   - from: "dist/brouter-core"
     to: "routing-core"
     filter:
@@ -27,7 +29,8 @@ win:
     - target: nsis
       arch:
         - x64
-  signAndEditExecutable: false
+  icon: build/icon.ico
+  signExecutable: false
 portable:
   artifactName: "RoadPlan-Studio-${version}-Portable.${ext}"
   unpackDirName: true

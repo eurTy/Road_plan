@@ -383,6 +383,72 @@ async function main() {
 
     await win.waitForSelector(stressBaseline ? 'text=RoadPlan Studio' : '.brand-lockup strong', { timeout: 15000 })
     await win.waitForSelector('.maplibregl-canvas', { timeout: 15000 })
+    const intro = win.getByTestId('meridian-intro')
+    if (process.argv.includes('--intro')) {
+      await win.emulateMedia({ reducedMotion: 'no-preference' })
+      await win.addInitScript(() => {
+        const observer = new MutationObserver(() => {
+          const panel = document.querySelector('.meridian-intro[inert]')
+          if (!panel) return
+          window.openingReady = {
+            at: performance.now(),
+            capturesInput: panel.contains(document.elementFromPoint(innerWidth / 2, innerHeight / 2))
+          }
+          observer.disconnect()
+        })
+        observer.observe(document, { subtree: true, attributeFilter: ['inert'] })
+      })
+      const project = await win.evaluate(() => window.roadplan.openDefaultProject())
+      await app.evaluate(({ ipcMain }, value) => {
+        ipcMain.removeHandler('project:open-default')
+        ipcMain.handle('project:open-default', async () => {
+          if (globalThis.introWait) await globalThis.introWait
+          return value
+        })
+      }, project)
+      for (const action of ['auto', 'Escape', 'click']) {
+        const start = Date.now()
+        await win.reload({ waitUntil: 'domcontentloaded' })
+        await intro.waitFor({ state: 'visible' })
+        await win.locator('.maplibregl-canvas').waitFor({ state: 'attached' })
+        assert.equal(await intro.locator('img, image, .brand-icon').count(), 0)
+        assert.equal(await intro.locator('.mi-name').textContent(), 'Meridian')
+        assert.equal(await intro.locator('.mi-zh').textContent(), '子午线')
+        if (action === 'click') await win.mouse.click(120, 310)
+        if (action === 'Escape') await win.keyboard.press('Escape')
+        await intro.waitFor({ state: 'detached', timeout: action === 'auto' ? 5000 : 1000 })
+        if (action === 'auto') {
+          const ready = await win.evaluate(() => window.openingReady)
+          assert.equal(ready.capturesInput, false)
+          console.log('Opening interactive at', Math.round(ready.at), 'ms')
+        }
+        console.log('Opening', action, Date.now() - start, 'ms')
+        await win.getByTestId('map-fullscreen').waitFor()
+        assert.equal(await win.locator('[data-stop-coordinates]').count(), 0)
+      }
+      await app.evaluate(() => {
+        globalThis.introWait = new Promise(resolve => { globalThis.releaseIntroProject = resolve })
+      })
+      await win.reload({ waitUntil: 'domcontentloaded' })
+      await win.waitForSelector('.maplibregl-canvas')
+      await win.waitForTimeout(3650)
+      assert.equal(await intro.isVisible(), true, 'The original fixed-duration intro would have ended early')
+      assert.equal(await intro.evaluate(el => el.inert), false)
+      const resume = await win.evaluate(() => performance.now())
+      await app.evaluate(() => globalThis.releaseIntroProject())
+      await intro.waitFor({ state: 'detached', timeout: 1500 })
+      const ready = await win.evaluate(() => window.openingReady)
+      assert.equal(ready.capturesInput, false)
+      console.log('Delayed project released after 3650 ms, interactive in', Math.round(ready.at - resume), 'ms')
+      await win.emulateMedia({ reducedMotion: 'reduce' })
+      await win.reload({ waitUntil: 'domcontentloaded' })
+      await win.waitForSelector('.maplibregl-canvas')
+      assert.equal(await intro.count(), 0)
+      assert.deepEqual(runtimeErrors, [])
+      console.log('E2E PASS: intro without icon, parallel map startup, automatic finish, Esc, click, reduced motion')
+      return
+    }
+    await intro.waitFor({ state: 'detached' })
     // Let MapLibre initialize and complete first idle/style.load cycle
     await win.waitForTimeout(800)
 
@@ -407,6 +473,79 @@ async function main() {
         else await win.mouse.click(pixel.x, pixel.y)
         await win.locator('[data-waypoint-index="' + index + '"]').waitFor()
       }
+    }
+    if (process.argv.includes('--map-fullscreen')) {
+      const enter = win.getByTestId('map-fullscreen')
+      const inMode = on => win.locator('main[data-map-fullscreen="' + on + '"]').waitFor({ state: 'attached' })
+      const workspace = win.locator('#workbench')
+      const toolbar = win.locator('[aria-label="项目与地图"]')
+      const panels = [workspace, toolbar, win.getByTestId('elevation-island'),
+        win.locator('[data-map-widget="search"]'), win.locator('.maplibregl-ctrl-zoom-in')]
+      const roads = () => win.evaluate(async () => (await window.__roadplanMap.getSource('planner-route').getData()).features)
+      await enter.click()
+      await inMode(true)
+      for (const panel of panels) await panel.waitFor({ state: 'hidden' })
+      await win.waitForFunction(() => !window.__roadplanMap.isMoving())
+      const rect = await canvas.boundingBox()
+      await win.mouse.dblclick(90, rect.height * .55)
+      await win.locator('[data-waypoint-index="0"]').waitFor()
+      await win.mouse.click(rect.width * .65, rect.height * .55)
+      await win.locator('[data-waypoint-index="1"]').waitFor()
+      await win.waitForFunction(async () => {
+        const map = window.__roadplanMap
+        const path = (await map.getSource('planner-route').getData()).features[0]?.geometry.coordinates
+        return path?.length > 2 && map.queryRenderedFeatures(map.project(path[Math.floor(path.length / 2)]),
+          { layers: ['planner-route-line'] }).length > 0
+      })
+      const before = await roads()
+      const hit = await win.evaluate(path => {
+        const m = window.__roadplanMap
+        const point = m.project(path[Math.floor(path.length / 2)])
+        const r = m.getCanvas().getBoundingClientRect()
+        return [point.x + r.left, point.y + r.top]
+      }, before[0].geometry.coordinates)
+      await win.mouse.move(...hit)
+      await win.mouse.down()
+      await win.mouse.move(hit[0] + 15, hit[1] - 65, { steps: 5 })
+      await win.mouse.up()
+      await win.waitForFunction(async count =>
+        (await window.__roadplanMap.getSource('planner-route').getData()).features
+          .some(f => f.geometry.coordinates.length > count), before[0].geometry.coordinates.length)
+      await inMode(true)
+      const changed = await roads()
+      await win.keyboard.press('Escape')
+      await inMode(false)
+      for (const panel of panels) await panel.waitFor({ state: 'visible' })
+      assert.equal(await win.locator('[data-stop-coordinates]').count(), 2)
+      assert.deepEqual(await roads(), changed)
+      const input = win.locator('[data-map-widget="search"] input').first()
+      await input.focus()
+      await win.keyboard.press('f')
+      assert.equal(await input.inputValue(), 'f')
+      await inMode(false)
+      await canvas.focus()
+      await win.keyboard.press('f')
+      await inMode(true)
+      const revealActions = async () => {
+        const center = await win.evaluate(() => window.innerWidth / 2)
+        await win.mouse.move(center, 90)
+        await win.mouse.move(center, 8, { steps: 6 })
+        await win.getByTestId('map-fullscreen-exit').waitFor()
+      }
+      await revealActions()
+      await win.getByRole('button', { name: '手绘', exact: true }).click()
+      await revealActions()
+      await win.getByRole('button', { name: '取消手绘', exact: true }).waitFor()
+      await win.keyboard.press('Escape')
+      await inMode(true)
+      await win.getByRole('group', { name: '全屏操作' }).getByRole('button', { name: '手绘', exact: true }).waitFor()
+      await win.getByTestId('map-fullscreen-exit').click()
+      await inMode(false)
+      assert.equal(await input.inputValue(), 'f')
+      assert.deepEqual(await roads(), changed)
+      assert.deepEqual(runtimeErrors, [])
+      console.log('E2E PASS: fullscreen editing, hidden panels, road reshape, input focus and state restoration')
+      return
     }
     if (process.argv.includes('--bend-geometry')) {
       const pins = [[9, 49.6], [9.005, 49.601], [9.01, 49.6]]

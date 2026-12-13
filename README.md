@@ -2,9 +2,9 @@
 
 Windows 桌面端 **二合一骑行路线规划与个人历史足迹重建工作台**，基于 Electron 35 + React 19 + TypeScript + Tailwind CSS v4 + MapLibre GL 构建。
 
-Windows x64 提供便携版和安装版。[已发布版本](https://github.com/eurTy/Road_plan/releases/latest) · [v1.1.0 更新说明](release-notes.zh-CN.md)
+Windows x64 提供便携版和安装版。[已发布版本](https://github.com/eurTy/Road_plan/releases/latest) · [v1.1.1 更新说明](release-notes.zh-CN.md)
 
-## v1.1.0 快速上手
+## v1.1.1 快速上手
 
 - **双主题工作台**　左上角的 Meridian 与「子午线」分两行显示，旁边切换路书规划与历史足迹。点击品牌可收起侧栏。右上角的月亮或太阳可切换日间白玻璃和深色磨砂玻璃，应用会记住选择。
 - **算路与缓存**　每次启动默认在线优先，联网时自动检测并预热 BRouter，失败时回退本地。引擎、耗时和回退原因集中在独立的「算路明细日志」，侧栏只保留路线信息。
@@ -51,6 +51,8 @@ Windows x64 提供便携版和安装版。[已发布版本](https://github.com/e
 
 #### 调整工作台布局
 
+- **地图全屏**　按 `F` 或点击图层按钮下方的全屏图标，隐藏工作台。仍可双击设起点、单击加点、拖线改道或切换备选。鼠标移至屏幕顶部中央可唤出「手绘」和「退出全屏」。按 `F` 恢复工作台，按 `Esc` 会先取消当前编辑或关闭菜单。
+- **开屏动画**　山谷与道路随深浅主题切换。地图首帧和本机草稿就绪时自动收尾，收尾期间已可操作地图。单击或按 `Esc` 可跳过，系统开启「减少动态效果」时直接进入工作台。
 - 侧栏的快捷操作依次为撤销、重做、返程、清空路线和手绘。分隔线区分各途经点，点位右侧显示到达该点的分段里程。展开下方摘要可切换备选、查看陡坡等风险。
 - 在右侧图层菜单中显示或隐藏备选路线。可拖动图层按钮、搜索栏和备选编号。已有搜索文字时拖左侧放大镜。拖加减号可移动视角工具组，指南针仍可旋转地图。`2D` 按钮可独立移动。
 - 拖标题移动路线询问框、分段菜单和路点编辑框。移动备选编号不会切换路线，平移或缩放地图后编号会重新排布。常驻控件的位置在当前窗口内保留，可在图层菜单选择「恢复地图控件位置」。
@@ -139,7 +141,7 @@ npm run test:e2e -- --corridor
 node e2e/app.e2e.mjs
 node e2e/app.e2e.mjs --progressive-stress
 
-# 打包 Windows 单文件便携版（dist/RoadPlan-Studio-1.1.0-Portable.exe）
+# 打包 Windows 单文件便携版（dist/RoadPlan-Studio-1.1.1-Portable.exe）
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win:portable
 
@@ -147,7 +149,7 @@ npm run build:win:portable
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win:dir
 
-# 打包 Windows NSIS 安装程序（dist/RoadPlan-Studio-Setup-1.1.0.exe）和便携版
+# 打包 Windows NSIS 安装程序（dist/RoadPlan-Studio-Setup-1.1.1.exe）和便携版
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win -- --publish never
 ```

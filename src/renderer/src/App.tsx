@@ -8,6 +8,7 @@ import { BASEMAPS } from '@shared/opacity'
 import type { BasemapId } from '@shared/types'
 import { ElevationChart, ElevationHeading, ElevationHeaderBadges } from './components/ElevationChart'
 import { MapCanvas } from './components/MapCanvas'
+import { MapFullscreen } from './components/MapFullscreen'
 import { PlannerSidebar } from './components/PlannerSidebar'
 import { SearchBox } from './components/SearchBox'
 import { controlsMoved, movablePanel, resetMapTools } from './components/movable-panel'
@@ -20,7 +21,7 @@ const FootprintSidebar = lazy(() =>
 )
 const Modals = lazy(() => import('./components/Modals').then((m) => ({ default: m.Modals })))
 
-export const App: React.FC = () => {
+export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
   const mode = useAppStore((s) => s.mode)
   const setMode = useAppStore((s) => s.setMode)
   const theme = useAppStore((s) => s.theme)
@@ -59,12 +60,26 @@ export const App: React.FC = () => {
   const [showLayerMenu, setShowLayerMenu] = useState(false)
 
   const [collapsed, setCollapsed] = useState(false)
+  const [mapFullscreen, setMapFullscreen] = useState(false)
+  const [projectLoaded, setProjectLoaded] = useState(false)
+  const [mapRendered, setMapRendered] = useState(false)
+  const firstFrame = React.useCallback(() => setMapRendered(true), [])
+  useEffect(() => {
+    if (projectLoaded && mapRendered) onReady?.()
+  }, [projectLoaded, mapRendered, onReady])
   const surface = useRef<HTMLElement>(null)
   const layerButton = useRef<HTMLButtonElement>(null)
 
   useLayoutEffect(() => {
+    if (mapFullscreen) {
+      setShowLayerMenu(false)
+      surface.current?.querySelector<HTMLElement>('.maplibregl-canvas')?.focus({ preventScroll: true })
+    }
+  }, [mapFullscreen])
+
+  useLayoutEffect(() => {
     surface.current?.dispatchEvent(new Event(controlsMoved))
-  }, [collapsed, showElevationDrawer, showLayerMenu, mode])
+  }, [collapsed, showElevationDrawer, showLayerMenu, mode, mapFullscreen])
 
   useEffect(() => {
     if (!showLayerMenu) return
@@ -84,12 +99,15 @@ export const App: React.FC = () => {
 
   // Open default footprints.gpkg on startup
   useEffect(() => {
+    let active = true
     void window.roadplan
       .openDefaultProject()
-      .then(proj => openPlannerProject(proj))
+      .then(proj => active ? openPlannerProject(proj) : undefined)
       .catch((err) => {
-        pushToast(`加载默认主档失败: ${(err as Error).message}`, 'error')
+        if (active) pushToast(`加载默认主档失败: ${(err as Error).message}`, 'error')
       })
+      .finally(() => { if (active) setProjectLoaded(true) })
+    return () => { active = false }
   }, [])
 
   useEffect(() => {
@@ -120,8 +138,8 @@ export const App: React.FC = () => {
   const isDark = theme === 'dark'
 
   return (
-    <main ref={surface} data-map-surface="" className="atlas" data-collapsed={collapsed}>
-      <MapCanvas />
+    <main ref={surface} data-map-surface="" className="atlas" data-collapsed={collapsed} data-map-fullscreen={mapFullscreen}>
+      <MapCanvas onInitialFrame={onReady && !mapRendered ? firstFrame : undefined} />
 
       <aside id="workbench" className="ui-glass workbench" data-map-toolbar={collapsed ? undefined : ''} inert={collapsed}
         onTransitionEnd={e => {
@@ -319,6 +337,8 @@ export const App: React.FC = () => {
           </div>
         )}
       </div>
+
+      <MapFullscreen active={mapFullscreen} setActive={setMapFullscreen} />
 
       {showLegend && (hasFootprints || hasDrafts) && (
         <div ref={movablePanel} data-map-widget="legend" data-move-handle="" className="ui-glass legend-island absolute z-10 space-y-1 p-2.5 text-[11px]">

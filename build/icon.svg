@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="Meridian · 子午线">
+<defs>
+<linearGradient id="jade" x1="0.16" y1="0" x2="0.77" y2="1">
+<stop stop-color="#29d6a7"/><stop offset=".47" stop-color="#059b75"/><stop offset="1" stop-color="#00574b"/>
+</linearGradient>
+<linearGradient id="edge" x2=".2" y2="1">
+<stop stop-color="#cefff0" stop-opacity=".6"/><stop offset=".38" stop-color="#5fe9c3" stop-opacity=".12"/><stop offset="1" stop-color="#003e35" stop-opacity=".65"/>
+</linearGradient>
+<linearGradient id="ring" x1=".18" y1="0" x2=".84" y2="1">
+<stop stop-color="#f0fff7"/><stop offset="1" stop-color="#8af0cb"/>
+</linearGradient>
+<linearGradient id="route" x1=".2" y1="1" x2=".8" y2="0">
+<stop stop-color="#95ffcb"/><stop offset=".7" stop-color="#ffffff"/>
+</linearGradient>
+<path id="tile" d="M512 14C214 14 167 19 86 100C18 168 14 237 14 512C14 787 18 856 86 924C167 1005 214 1010 512 1010C810 1010 857 1005 938 924C1006 856 1010 787 1010 512C1010 237 1006 168 938 100C857 19 810 14 512 14Z"/>
+<clipPath id="clip"><use href="#tile"/></clipPath>
+<path id="contour" d="M-70 615Q-24 260 138 224C251 199 184 65 501 7L572 -30"/>
+</defs>
+<g id="surface">
+<use href="#tile" fill="url(#jade)" stroke="url(#edge)" stroke-width="10"/>
+<g clip-path="url(#clip)" stroke="#8dffda" stroke-width="3.7" fill="none" opacity=".19">
+<g id="contours">
+<use href="#contour" x="-134" y="-113"/><use href="#contour" x="-107" y="-94"/><use href="#contour" x="-80" y="-75"/><use href="#contour" x="-53" y="-56"/><use href="#contour" x="-26" y="-37"/><use href="#contour" x="1" y="-18"/><use href="#contour" x="28" y="1"/><use href="#contour" x="55" y="20"/><use href="#contour" x="82" y="39"/>
+</g><use href="#contours" transform="rotate(180 512 512)"/>
+</g>
+</g>
+<g id="dial" stroke="url(#ring)" fill="none" stroke-width="62" stroke-linecap="round">
+<path d="M207 635A329 329 0 0 1 600 195M829 424A329 329 0 0 1 430 831"/>
+</g>
+<g id="track" stroke="url(#route)" fill="none" stroke-width="79" stroke-linecap="round">
+<path id="ribbon" d="M299 766C298 608 354 562 459 599Q548 631 613 446"/>
+</g>
+<circle id="start" cx="299" cy="772" r="73" fill="#a3ffda"/>
+<circle id="center" cx="299" cy="772" r="29" fill="#04745a"/>
+<g id="needle">
+<path d="M826 188Q847 180 839 203L687 609Q677 634 664 610L589 438L418 365Q390 352 421 340Z" fill="white"/>
+<path d="M837 191L589 438L664 610Q677 634 687 609L839 203Q842 194 837 191Z" fill="#d1fde9"/>
+</g>
+</svg>

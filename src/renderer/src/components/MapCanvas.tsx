@@ -131,7 +131,7 @@ function ensureMapLibreWorker(): void {
   workerInitialized = true
 }
 
-export const MapCanvas: React.FC = () => {
+export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitialFrame }) => {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const mapRef = useRef<maplibregl.Map | null>(null)
   const waypointMarkersRef = useRef<Map<string, WaypointMarkerEntry>>(new Map())
@@ -148,6 +148,18 @@ export const MapCanvas: React.FC = () => {
   const [styleEpoch, setStyleEpoch] = useState(0)
   const [cueEditor, setCueEditor] = useState<CueEditorState | null>(null)
   const [routeMenu, setRouteMenu] = useState<RouteMenuState | null>(null)
+  const mapMenuOpen = Boolean(routeMenu || cueEditor)
+  useEffect(() => {
+    if (!mapMenuOpen) return
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return
+      event.preventDefault()
+      setRouteMenu(null)
+      setCueEditor(null)
+    }
+    document.addEventListener('keydown', dismiss)
+    return () => document.removeEventListener('keydown', dismiss)
+  }, [mapMenuOpen])
   const [isBending, setIsBending] = useState(false)
   const lineDragRef = useRef<LineDrag | null>(null)
   const [previewHint, setPreviewHint] = useState('')
@@ -1523,6 +1535,14 @@ export const MapCanvas: React.FC = () => {
     }
   }, [focusedRisk, mode, activeCrs, styleEpoch])
 
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || !onInitialFrame) return
+    map.once('render', onInitialFrame)
+    map.triggerRepaint()
+    return () => { map.off('render', onInitialFrame) }
+  }, [onInitialFrame])
+
   // Expose map bounds helper via window for inspecting road candidates
   useEffect(() => {
     ;(window as unknown as { __roadplanMap?: maplibregl.Map }).__roadplanMap = mapRef.current ?? undefined
@@ -1638,9 +1658,6 @@ export const MapCanvas: React.FC = () => {
             top: Math.max(12, Math.min(cueEditor.y, (containerRef.current?.clientHeight ?? 400) - 180))
           }}
           onClick={(e) => e.stopPropagation()}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') setCueEditor(null)
-          }}
           onSubmit={(e) => {
             e.preventDefault()
             const st = useAppStore.getState()
