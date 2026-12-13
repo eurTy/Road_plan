@@ -9,6 +9,7 @@ import type { BasemapId } from '@shared/types'
 import { ElevationChart, ElevationHeading, ElevationHeaderBadges } from './components/ElevationChart'
 import { MapCanvas } from './components/MapCanvas'
 import { MapFullscreen } from './components/MapFullscreen'
+import { WindowControls } from './components/WindowControls'
 import { PlannerSidebar } from './components/PlannerSidebar'
 import { SearchBox } from './components/SearchBox'
 import { controlsMoved, movablePanel, resetMapTools } from './components/movable-panel'
@@ -61,6 +62,7 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
 
   const [collapsed, setCollapsed] = useState(false)
   const [mapFullscreen, setMapFullscreen] = useState(false)
+  const [edgeTools, setEdgeTools] = useState(false)
   const [projectLoaded, setProjectLoaded] = useState(false)
   const [mapRendered, setMapRendered] = useState(false)
   const firstFrame = React.useCallback(() => setMapRendered(true), [])
@@ -79,14 +81,22 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
 
   useLayoutEffect(() => {
     surface.current?.dispatchEvent(new Event(controlsMoved))
-  }, [collapsed, showElevationDrawer, showLayerMenu, mode, mapFullscreen])
+  }, [collapsed, showElevationDrawer, showLayerMenu, mode, mapFullscreen, edgeTools])
+
+  useLayoutEffect(() => {
+    if (mapFullscreen && !edgeTools) setShowLayerMenu(false)
+  }, [mapFullscreen, edgeTools])
 
   useEffect(() => {
     if (!showLayerMenu) return
     const outside = (e: PointerEvent) => {
       if (!layerButton.current?.parentElement?.contains(e.target as Node)) setShowLayerMenu(false)
     }
-    const dismiss = (e: KeyboardEvent) => { if (e.key === 'Escape') setShowLayerMenu(false) }
+    const dismiss = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      setShowLayerMenu(false)
+    }
     document.addEventListener('pointerdown', outside, true)
     document.addEventListener('keydown', dismiss)
     return () => {
@@ -123,6 +133,7 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
   // Keyboard shortcuts Ctrl+Z / Ctrl+Y
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof Element && e.target.closest('.search-island')) return
       if (e.ctrlKey && e.key.toLowerCase() === 'z' && !e.shiftKey) {
         e.preventDefault()
         undoPlanner()
@@ -138,8 +149,10 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
   const isDark = theme === 'dark'
 
   return (
-    <main ref={surface} data-map-surface="" className="atlas" data-collapsed={collapsed} data-map-fullscreen={mapFullscreen}>
+    <main ref={surface} data-map-surface="" className="atlas" data-collapsed={collapsed} data-map-fullscreen={mapFullscreen}
+      data-edge-tools={mapFullscreen && edgeTools || undefined}>
       <MapCanvas onInitialFrame={onReady && !mapRendered ? firstFrame : undefined} />
+      {window.roadplan.windowAction && <WindowControls />}
 
       <aside id="workbench" className="ui-glass workbench" data-map-toolbar={collapsed ? undefined : ''} inert={collapsed}
         onTransitionEnd={e => {
@@ -164,12 +177,12 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
           )}
         </div>
       </aside>
-      {collapsed && <button className="ui-glass ui-map-tool absolute left-3 top-3 z-20" data-map-toolbar=""
+      {collapsed && <button className="ui-glass ui-map-tool absolute left-3 top-[var(--map-top)] z-20" data-map-toolbar=""
         title="展开侧栏" aria-label="展开侧栏" aria-expanded="false" aria-controls="workbench"
         onClick={() => setCollapsed(false)}><PanelLeftOpen size={18} /></button>}
 
       <div className="map-bar">
-        <SearchBox />
+        <SearchBox suspended={mapFullscreen} />
         <div className="project-tools" data-map-toolbar="" role="group" aria-label="项目与地图">
           {/* GPKG Project Actions */}
           <button
@@ -338,7 +351,7 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
         )}
       </div>
 
-      <MapFullscreen active={mapFullscreen} setActive={setMapFullscreen} />
+      <MapFullscreen active={mapFullscreen} setActive={setMapFullscreen} onEdgeTools={setEdgeTools} />
 
       {showLegend && (hasFootprints || hasDrafts) && (
         <div ref={movablePanel} data-map-widget="legend" data-move-handle="" className="ui-glass legend-island absolute z-10 space-y-1 p-2.5 text-[11px]">

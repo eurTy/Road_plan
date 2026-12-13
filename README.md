@@ -2,11 +2,11 @@
 
 Windows 桌面端 **二合一骑行路线规划与个人历史足迹重建工作台**，基于 Electron 35 + React 19 + TypeScript + Tailwind CSS v4 + MapLibre GL 构建。
 
-Windows x64 提供便携版和安装版。[已发布版本](https://github.com/eurTy/Road_plan/releases/latest) · [v1.1.1 更新说明](release-notes.zh-CN.md)
+Windows x64 提供便携版和安装版。[已发布版本](https://github.com/eurTy/Road_plan/releases/latest) · [v1.1.2 更新说明](release-notes.zh-CN.md)
 
-## v1.1.1 快速上手
+## v1.1.2 快速上手
 
-- **双主题工作台**　左上角的 Meridian 与「子午线」分两行显示，旁边切换路书规划与历史足迹。点击品牌可收起侧栏。右上角的月亮或太阳可切换日间白玻璃和深色磨砂玻璃，应用会记住选择。
+- **双主题工作台**　点击左上角的 Meridian 字标可收起侧栏。右上角的月亮或太阳可切换日间与深色主题，应用会记住选择。顶部和右侧工具栏、底部海拔卡片采用透明玻璃样式，深色模式下工具栏文字和图标带轻微黑色描影。
 - **算路与缓存**　每次启动默认在线优先，联网时自动检测并预热 BRouter，失败时回退本地。引擎、耗时和回退原因集中在独立的「算路明细日志」，侧栏只保留路线信息。
 - **边规划边复核**　先显示主线，再在后台复核并补齐备选。拖线时用本机路网快速预览，停稳后按当前策略精算。遇到疑似同路折返时，地图会标出重合路段及预估往返里程。
 - **长途骑行**　超过 100 公里后逐步放宽绕行预算。单次骑行算路限 250 公里，已接通的同策略骑行段可合并为超过 250 公里的路线并导出。符合条件的高德备选可点击「按此走向试算 3D 路网」重建带高程的路线。
@@ -51,7 +51,8 @@ Windows x64 提供便携版和安装版。[已发布版本](https://github.com/e
 
 #### 调整工作台布局
 
-- **地图全屏**　按 `F` 或点击图层按钮下方的全屏图标，隐藏工作台。仍可双击设起点、单击加点、拖线改道或切换备选。鼠标移至屏幕顶部中央可唤出「手绘」和「退出全屏」。按 `F` 恢复工作台，按 `Esc` 会先取消当前编辑或关闭菜单。
+- **全屏与半全屏**　单击右侧全屏图标，在当前窗口内隐藏工作台。鼠标留在原位再点一次进入全屏。快捷键 `Shift+F` 进入半全屏，`F` 直接全屏。两种模式都能标点、拖线改道和切换备选，触顶即可搜索、手绘或退出。`Esc` 优先取消当前操作，再按一次恢复工作台。
+- **贴边唤醒**　半全屏下，鼠标靠到右边缘可临时调出顶部和右侧工具，移回地图后自动收起。Windows 用户在窗口顶边稍作停留，可显示最小化、最大化和关闭按钮。普通模式下仍可拖动顶部透明区域移动窗口。
 - **开屏动画**　山谷与道路随深浅主题切换。地图首帧和本机草稿就绪时自动收尾，收尾期间已可操作地图。单击或按 `Esc` 可跳过，系统开启「减少动态效果」时直接进入工作台。
 - 侧栏的快捷操作依次为撤销、重做、返程、清空路线和手绘。分隔线区分各途经点，点位右侧显示到达该点的分段里程。展开下方摘要可切换备选、查看陡坡等风险。
 - 在右侧图层菜单中显示或隐藏备选路线。可拖动图层按钮、搜索栏和备选编号。已有搜索文字时拖左侧放大镜。拖加减号可移动视角工具组，指南针仍可旋转地图。`2D` 按钮可独立移动。
@@ -141,7 +142,7 @@ npm run test:e2e -- --corridor
 node e2e/app.e2e.mjs
 node e2e/app.e2e.mjs --progressive-stress
 
-# 打包 Windows 单文件便携版（dist/RoadPlan-Studio-1.1.1-Portable.exe）
+# 打包 Windows 单文件便携版（dist/RoadPlan-Studio-1.1.2-Portable.exe）
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win:portable
 
@@ -149,7 +150,7 @@ npm run build:win:portable
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win:dir
 
-# 打包 Windows NSIS 安装程序（dist/RoadPlan-Studio-Setup-1.1.1.exe）和便携版
+# 打包 Windows NSIS 安装程序（dist/RoadPlan-Studio-Setup-1.1.2.exe）和便携版
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win -- --publish never
 ```

@@ -3,7 +3,7 @@
  * @description 顶部多功能地名与坐标检索框。
  * 支持输入地名/经纬度坐标、检索历史记录管理、高德 Key 配置，以及一键设为起点、途经点或插入指定分段。
  */
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useLayoutEffect, useRef, useState } from 'react'
 import { Clock, Loader2, MapPin, Navigation, Plus, Search, SlidersHorizontal, Trash2, X } from 'lucide-react'
 import { gcj02ToWgs84Coord, wgs84ToGcj02Coord } from '@shared/coords'
 import type { SearchPlaceResult } from '@shared/types'
@@ -19,11 +19,12 @@ const SOURCE_LABELS: Record<SearchPlaceResult['source'], string> = {
 
 const placeActionClass = 'flex h-7 items-center justify-center gap-1 rounded-md bg-panel hover:bg-hover'
 
-export const SearchBox: React.FC = () => {
+type SearchBoxProps = { suspended?: boolean; onDismiss?: () => void }
+
+export const SearchBox: React.FC<SearchBoxProps> = ({ suspended = false, onDismiss }) => {
   const searchResults = useAppStore((s) => s.searchResults)
   const selectedSearchId = useAppStore((s) => s.selectedSearchId)
   const amapKey = useAppStore((s) => s.amapKey)
-  const basemapId = useAppStore((s) => s.basemapId)
   const searchHistory = useAppStore((s) => s.searchHistory)
   const pendingInsertLegIndex = useAppStore((s) => s.pendingInsertLegIndex)
   const getActiveBasemap = useAppStore((s) => s.getActiveBasemap)
@@ -46,11 +47,21 @@ export const SearchBox: React.FC = () => {
   const [showSettings, setShowSettings] = useState(false)
   const [showDropdown, setShowDropdown] = useState(false)
   const containerRef = useRef<HTMLDivElement | null>(null)
+  const request = useRef(0)
+  const transient = Boolean(onDismiss)
 
   const selectedPlace = searchResults.find((r) => r.id === selectedSearchId) ?? null
 
-  // Close dropdown when clicking outside SearchBox
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (suspended) {
+      const { searchResults, selectedSearchId } = useAppStore.getState()
+      setSearching(false)
+      setShowDropdown(false)
+      setShowSettings(false)
+      if (searchResults.length) clearSearch()
+      return () => useAppStore.setState({ searchResults, selectedSearchId })
+    }
+    if (transient) return () => { request.current++ }
     const release = movablePanel(containerRef.current)
     const onDocMouseDown = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
@@ -59,10 +70,31 @@ export const SearchBox: React.FC = () => {
     }
     document.addEventListener('mousedown', onDocMouseDown)
     return () => {
+      request.current++
       release?.()
       document.removeEventListener('mousedown', onDocMouseDown)
     }
-  }, [])
+  }, [suspended, transient, clearSearch])
+
+  // After choosing a location, keep the waypoint actions available until the pointer returns to the map.
+  useLayoutEffect(() => {
+    const panel = containerRef.current
+    if (!onDismiss || !panel || !selectedPlace || showDropdown || showSettings) return
+    let timer: number | undefined
+    const track = (event: PointerEvent) => {
+      if (panel.contains(event.target as Node)) {
+        window.clearTimeout(timer)
+        timer = undefined
+      } else {
+        timer ??= window.setTimeout(onDismiss, 700)
+      }
+    }
+    window.addEventListener('pointermove', track, true)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('pointermove', track, true)
+    }
+  }, [onDismiss, selectedPlace, showDropdown, showSettings])
 
   const flyToPlace = (place: SearchPlaceResult) => {
     const map = (
@@ -81,6 +113,7 @@ export const SearchBox: React.FC = () => {
   const runSearchQuery = async (rawQuery: string) => {
     const q = rawQuery.trim()
     if (!q) return
+    const id = ++request.current
     setSearching(true)
     setShowDropdown(true)
     try {
@@ -116,6 +149,7 @@ export const SearchBox: React.FC = () => {
         limit: 8,
         amapKey: amapKey.trim() || undefined
       })
+      if (id !== request.current) return
       setSearchResults(results)
       if (results.length === 0) {
         pushToast('未找到匹配地址，可尝试输入城市+地名或直接粘贴经纬度', 'warning')
@@ -124,9 +158,9 @@ export const SearchBox: React.FC = () => {
         flyToPlace(results[0])
       }
     } catch (err) {
-      pushToast(`地址搜索失败: ${(err as Error).message}`, 'error')
+      if (id === request.current) pushToast(`地址搜索失败: ${(err as Error).message}`, 'error')
     } finally {
-      setSearching(false)
+      if (id === request.current) setSearching(false)
     }
   }
 
@@ -136,9 +170,12 @@ export const SearchBox: React.FC = () => {
   }
 
   const handleClear = () => {
+    request.current++
+    setSearching(false)
     setQuery('')
     clearSearch()
     setShowDropdown(false)
+    onDismiss?.()
   }
 
   const filteredHistory = query.trim()
@@ -149,14 +186,12 @@ export const SearchBox: React.FC = () => {
       )
     : searchHistory
 
-  // Keep basemapId reactive for flyToPlace
-  void basemapId
-
   return (
     <div
       ref={containerRef}
-      data-map-toolbar=""
-      data-map-widget="search"
+      data-map-toolbar={transient ? undefined : ''}
+      data-map-widget={transient ? 'fullscreen-search' : 'search'}
+      data-testid={transient ? 'map-fullscreen-search' : undefined}
       className="search-island flex flex-col gap-1.5 text-xs text-ink"
     >
       {/* Search Input Bar */}
@@ -164,13 +199,16 @@ export const SearchBox: React.FC = () => {
         onSubmit={(e) => void handleSearch(e)}
         className="ui-glass search-bar flex shrink-0 items-center gap-0.5 pr-1.5"
       >
-        <span data-move-handle="" title="拖动搜索栏" className="grid h-full w-8 shrink-0 place-items-center pl-1 text-muted">
+        <span data-move-handle={transient ? undefined : ''} title={transient ? undefined : '拖动搜索栏'} className="grid h-full w-8 shrink-0 place-items-center pl-1 text-muted">
           {searching ? <Loader2 className="size-4 animate-spin" /> : <Search className="size-4" />}
         </span>
         <input
-          data-move-handle={query ? undefined : ''}
+          data-move-handle={query || transient ? undefined : ''}
           value={query}
           onChange={(e) => {
+            request.current++
+            setSearching(false)
+            if (searchResults.length) clearSearch()
             setQuery(e.target.value)
             setShowDropdown(true)
           }}
@@ -179,11 +217,11 @@ export const SearchBox: React.FC = () => {
           placeholder="搜索地址、地标或经纬度..."
           className="h-full min-w-0 flex-1 bg-transparent px-1 text-ink placeholder:text-muted focus:outline-none"
         />
-        {(query || searchResults.length > 0) && (
+        {(transient || query || searchResults.length > 0) && (
           <button
             type="button"
             onClick={handleClear}
-            title="清除搜索标记"
+            title={transient ? '收起搜索（Esc）' : '清除搜索标记'}
             className="ui-icon-btn"
           >
             <X className="w-3.5 h-3.5" />
@@ -210,7 +248,7 @@ export const SearchBox: React.FC = () => {
       {/* Optional Amap Key Settings */}
       {showSettings && (
         <div className="ui-glass shrink-0 space-y-2 p-3">
-          <div data-move-handle="" className="text-[11px] font-medium">
+          <div data-move-handle={transient ? undefined : ''} className="text-[11px] font-medium">
             高德 Web 服务 Key · 地点搜索与国内骑行复核
           </div>
           <input
@@ -228,7 +266,7 @@ export const SearchBox: React.FC = () => {
       {/* Selected Place Action Bar */}
       {selectedPlace && (
         <div className="ui-glass shrink-0 space-y-2.5 p-3">
-          <div data-move-handle="" className="flex items-start justify-between gap-2">
+          <div data-move-handle={transient ? undefined : ''} className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 font-semibold">
                 <MapPin className="w-3.5 h-3.5 shrink-0" />
@@ -240,7 +278,7 @@ export const SearchBox: React.FC = () => {
               </div>
             </div>
             <button
-              onClick={clearSearch}
+              onClick={transient ? handleClear : clearSearch}
               title="清除搜索标记"
               className="ui-icon-btn"
             >
@@ -254,6 +292,7 @@ export const SearchBox: React.FC = () => {
                 addSearchHistory(selectedPlace.name, selectedPlace)
                 void setStartWaypoint(selectedPlace.lon, selectedPlace.lat, selectedPlace.name)
                 pushToast(`已将「${selectedPlace.name}」设为起点`, 'success')
+                onDismiss?.()
               }}
             >
               <Navigation className="w-3 h-3" /> 设为起点
@@ -274,6 +313,7 @@ export const SearchBox: React.FC = () => {
                   void insertViaWaypoint(selectedPlace.lon, selectedPlace.lat, selectedPlace.name)
                   pushToast(`已添加途经点「${selectedPlace.name}」`, 'success')
                 }
+                onDismiss?.()
               }}
             >
               <Plus className="w-3 h-3" />
@@ -285,6 +325,7 @@ export const SearchBox: React.FC = () => {
                 addSearchHistory(selectedPlace.name, selectedPlace)
                 void setEndWaypoint(selectedPlace.lon, selectedPlace.lat, selectedPlace.name)
                 pushToast(`已将「${selectedPlace.name}」设为终点`, 'success')
+                onDismiss?.()
               }}
             >
               <MapPin className="w-3 h-3" /> 设为终点
@@ -305,6 +346,7 @@ export const SearchBox: React.FC = () => {
                   setSelectedSearchId(res.id)
                   addSearchHistory(res.name, res)
                   flyToPlace(res)
+                  if (transient) setShowDropdown(false)
                 }}
                 className={`flex cursor-pointer items-start gap-2.5 px-3 py-2 transition-colors ${
                   isSelected ? 'bg-hover' : 'hover:bg-hover'
@@ -353,10 +395,13 @@ export const SearchBox: React.FC = () => {
                 key={item.id}
                 onClick={() => {
                   if (item.place) {
+                    request.current++
+                    setSearching(false)
                     setQuery(item.place.name)
                     setSearchResults([item.place])
                     setSelectedSearchId(item.place.id)
                     flyToPlace(item.place)
+                    if (transient) setShowDropdown(false)
                   } else {
                     setQuery(item.query)
                     void runSearchQuery(item.query)

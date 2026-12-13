@@ -11,6 +11,7 @@ import { GeoPackageStore } from './db/geopackage'
 import { closeCompanionWindows, registerIpcHandlers } from './ipc-handlers'
 import { BRouterService } from './routing/brouter-service'
 import { NationalRoadTiles } from './routing/national-roads'
+import { IPC } from '../shared/ipc'
 
 let mainWindow: BrowserWindow | null = null
 const store = new GeoPackageStore()
@@ -24,12 +25,67 @@ const fixtureProfile = path.resolve(app.commandLine.getSwitchValue('user-data-di
 const hiddenFixture = fixtureFlag && process.env.ROADPLAN_HIDDEN_FIXTURE === '1' && !app.isPackaged && process.env.ROADPLAN_ALLOW_MULTI_INSTANCE === '1' &&
   path.dirname(fixtureProfile) === path.resolve(os.tmpdir()) && /^roadplan-e2e-ud-[\w-]+$/.test(path.basename(fixtureProfile))
 
+function registerWindowControls(win: BrowserWindow): void {
+  const contents = win.webContents
+  const sendState = () => {
+    if (!contents.isDestroyed()) contents.send(IPC.WINDOW_STATE, win.isMaximized())
+  }
+  contents.ipc.on(IPC.WINDOW_STATE, (event) => {
+    if (event.senderFrame === contents.mainFrame) sendState()
+  })
+  win.on('maximize', sendState)
+  win.on('unmaximize', sendState)
+  win.on('restore', sendState)
+  win.on('leave-full-screen', sendState)
+  contents.ipc.on(IPC.WINDOW_ACTION, (event, action: unknown) => {
+    if (event.senderFrame !== contents.mainFrame) return
+    if (action === 'close') {
+      win.close()
+      return
+    }
+    if (hiddenFixture) return
+    if (action === 'minimize') win.minimize()
+    if (action === 'toggle-maximize') {
+      if (win.isFullScreen()) win.setFullScreen(false)
+      else if (win.isMaximized()) win.unmaximize()
+      else win.maximize()
+    }
+  })
+}
+
+function registerMapFullscreen(win: BrowserWindow): void {
+  let fullscreen: 'map' | 'inherited' | null = null
+  win.webContents.ipc.handle(IPC.MAP_FULLSCREEN, (event, active: unknown) => {
+    if (hiddenFixture || event.senderFrame !== win.webContents.mainFrame || typeof active !== 'boolean') return false
+    if (!active) {
+      const restore = fullscreen === 'map'
+      fullscreen = null
+      if (restore) win.setFullScreen(false)
+      return false
+    }
+    if (!win.isFullScreen()) {
+      win.setFullScreen(true)
+      if (!win.isFullScreen()) return false
+      fullscreen = 'map'
+    } else {
+      fullscreen ??= 'inherited'
+    }
+    return true
+  })
+  win.on('leave-full-screen', () => {
+    if (!fullscreen) return
+    fullscreen = null
+    if (!win.webContents.isDestroyed()) win.webContents.send(IPC.MAP_FULLSCREEN_EXIT)
+  })
+}
+
 /**
  * 创建并配置主应用窗口；开启 contextIsolation 并禁用 nodeIntegration 以保证渲染进程隔离安全。
  */
 function createWindow(): void {
-  mainWindow = new BrowserWindow({
+  const win = new BrowserWindow({
     ...(hiddenFixture ? { show: false, focusable: false, skipTaskbar: true } : {}),
+    ...(process.platform === 'win32' ? { frame: false } : {}),
     width: 1440,
     height: 900,
     minWidth: 1024,
@@ -45,6 +101,9 @@ function createWindow(): void {
       sandbox: true
     }
   })
+  mainWindow = win
+  registerMapFullscreen(win)
+  if (process.platform === 'win32') registerWindowControls(win)
 
   mainWindow.webContents.setWindowOpenHandler((details) => {
     shell.openExternal(details.url)
@@ -76,6 +135,12 @@ if (fixtureRequested && !hiddenFixture) {
     const loopbackFixture = hiddenFixture && /^http:\/\/127\.0\.0\.1:\d{1,5}\/brouter$/.test(process.env.ROADPLAN_BROUTER_URL ?? '')
     routing = new BRouterService(app.getPath('userData'), path.join(runtimeDir, 'profiles2'),
       loopbackFixture ? undefined : new NationalRoadTiles(), undefined, loopbackFixture ? undefined : runtimeDir)
+    if (process.platform === 'win32') app.on('browser-window-created', (_event, window) => {
+      // Keep the menu accelerators registered without allowing Alt to show the bar.
+      window.setAutoHideMenuBar(false)
+      window.setMenuBarVisibility(false)
+      window.on('leave-full-screen', () => window.setMenuBarVisibility(false))
+    })
     if (hiddenFixture) app.on('browser-window-created', (_event, window) => {
       const unexpectedVisibility = () => { console.error('Fixture window became visible or focused'); app.exit(3) }
       window.on('show', unexpectedVisibility)

@@ -16,6 +16,12 @@
   :root {
     color-scheme: light;
     --glass: rgb(255 255 255 / 78%);
+    --map-glass: rgb(255 255 255 / 59%);
+    --map-rim: rgb(255 255 255 / 62%);
+    --map-ink: #182437;
+    --map-shadow: 0 3px 12px rgb(15 23 42 / 13%);
+    --tool-glass-rgb: 255 255 255;
+    --tool-glass-shadow: 0 3px 12px rgb(15 23 42 / 61%);
     --glass-blur: blur(24px) saturate(180%);
     --rim: rgb(255 255 255 / 85%);
     --lift: 0 12px 32px rgb(15 23 42 / 12%);
@@ -41,6 +47,12 @@
     --color-hint: #71717a;
     --color-accent: #10b981;
     --glass: rgb(22 24 28 / 80%);
+    --map-glass: rgb(12 17 24 / 65%);
+    --map-rim: rgb(255 255 255 / 19%);
+    --map-ink: #e9edf2;
+    --map-shadow: 0 4px 16px rgb(0 0 0 / 22%);
+    --tool-glass-rgb: 12 17 24;
+    --tool-glass-shadow: 0 4px 16px rgb(0 0 0 / 61%);
     --glass-blur: blur(24px) saturate(160%);
     --rim: rgb(255 255 255 / 14%);
     --lift: 0 16px 40px rgb(0 0 0 / 45%);
@@ -91,7 +103,9 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
     --map-left: 352px;
     --tool: 40px;
     --gap: 10px;
-    --tools-start: 62px;
+    --title-height: 0px;
+    --map-top: calc(12px + var(--title-height));
+    --tools-start: calc(var(--map-top) + var(--tool) + var(--gap));
     position: fixed;
     inset: 0;
     overflow: hidden;
@@ -99,6 +113,38 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
     background: var(--color-workspace);
   }
   .atlas[data-collapsed=true] { --map-left: 64px; }
+  .atlas:has(.window-grip) { --title-height: 32px; }
+  .window-grip {
+    position: absolute;
+    inset: 0 0 auto;
+    height: var(--title-height);
+    pointer-events: none;
+  }
+  .window-grip::before {
+    content: "";
+    position: absolute;
+    inset: 12px 144px 0 0;
+    pointer-events: auto;
+    -webkit-app-region: drag;
+  }
+  .window-controls {
+    position: absolute;
+    inset: 0 0 auto auto;
+    z-index: 41;
+    display: flex;
+    -webkit-app-region: no-drag;
+    animation: glass-in 120ms ease-out;
+  }
+  .window-controls button {
+    display: grid;
+    place-items: center;
+    width: 48px;
+    height: var(--title-height);
+    color: white;
+  }
+  .window-controls svg { filter: drop-shadow(0 0 1px #000) drop-shadow(0 1px 2px #000b); }
+  .window-controls button:hover { background: rgb(15 23 42 / 32%); }
+  .window-controls button:last-child:hover { background: #c72c3d; }
   .island-enter, details[open] > div, dialog[open] > div { animation: island-in var(--motion); }
 
   .ui-glass {
@@ -151,7 +197,7 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
   .workbench {
     position: absolute;
     z-index: 22;
-    inset: 12px auto 12px 12px;
+    inset: var(--map-top) auto 12px 12px;
     width: 328px;
     border-radius: 18px;
     display: flex;
@@ -280,7 +326,7 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
 
   .map-bar {
     position: absolute;
-    inset: 12px 12px auto var(--map-left);
+    inset: var(--map-top) 12px auto var(--map-left);
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: start;
@@ -312,7 +358,7 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
   .search-island {
     position: relative;
     width: min(324px, 100%);
-    max-height: calc(100vh - 24px);
+    max-height: calc(100vh - var(--map-top) - 12px);
     z-index: 26;
   }
   .search-bar { height: var(--tool); font-size: 13px; }
@@ -329,19 +375,9 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
     pointer-events: none;
   }
   .layer-tools > * { pointer-events: auto; }
-  .map-fullscreen {
-    position: absolute;
-    top: calc(var(--tools-start) + 5 * var(--tool) + 3 * var(--gap));
-    right: 12px;
-    z-index: 20;
-  }
-  .fullscreen-actions {
-    @apply absolute top-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 p-1;
-  }
-  .fullscreen-actions kbd { @apply text-[11px] text-muted; }
   .layer-menu {
     @apply w-64 space-y-1.5 overflow-y-auto overscroll-contain p-3 text-xs;
-    max-height: calc(100vh - 270px);
+    max-height: calc(100vh - var(--title-height) - 270px);
   }
   .layer-menu label { min-height: 24px; }
   .legend-island { left: var(--map-left); bottom: 16px; }
@@ -375,8 +411,47 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
 }
 
 .atlas[data-map-fullscreen=true] { --map-left: 12px; }
-.atlas[data-map-fullscreen=true] :is(#workbench, [data-map-toolbar], .map-bar, .legend-island,
+.atlas[data-map-fullscreen=true] :where(#workbench, [data-map-toolbar], .map-bar, .legend-island,
   .maplibregl-ctrl-group, .maplibregl-ctrl-scale) { display: none; }
+.atlas[data-edge-tools] .map-bar { display: flex; justify-content: flex-end; }
+.atlas[data-edge-tools] :is(.project-tools, .layer-tools) { display: flex; }
+.atlas[data-edge-tools] .maplibregl-ctrl-group { display: block; }
+.atlas[data-edge-tools] .map-fullscreen { display: grid; }
+.atlas[data-edge-tools] :is(.project-tools, .layer-tools, .maplibregl-ctrl-group, .map-fullscreen, .fullscreen-actions) {
+  animation: glass-in 140ms ease-out;
+}
+
+:where(.project-action, .ui-map-tool, .search-bar, .fullscreen-trigger, .fullscreen-actions > .ui-glass,
+  .maplibregl-ctrl-group, .maplibregl-ctrl-scale, .maplibregl-ctrl-attrib.maplibregl-compact:not(.maplibregl-compact-show),
+  .elevation-island[data-open=false]) {
+  --glass: var(--map-glass);
+  --glass-blur: blur(15px) saturate(130%);
+  --rim: var(--map-rim);
+  --lift: var(--map-shadow);
+  --color-muted: var(--map-ink);
+}
+
+:where(.search-bar, .project-action, .theme-toggle, .fullscreen-tools,
+  .maplibregl-ctrl-top-right .maplibregl-ctrl-group, .layer-tools > .ui-map-tool, .map-fullscreen, .elevation-island) {
+  --glass: rgb(var(--tool-glass-rgb) / 35%);
+  --glass-blur: blur(0px) saturate(130%);
+  --rim: rgb(255 255 255 / 35%);
+  --lift: var(--tool-glass-shadow);
+}
+.elevation-island { --glass: rgb(var(--tool-glass-rgb) / 50%); }
+html[data-theme="dark"] .elevation-island[data-open=true] { --tool-glass-rgb: 22 24 28; }
+
+html[data-theme="dark"] :where(.search-bar, .project-action, .fullscreen-tools, .top-down-control) {
+  text-shadow: 0 0 1px rgb(0 0 0 / 38%), 0 1px 2px rgb(0 0 0 / 56%);
+}
+html[data-theme="dark"] :where(.search-bar input, .search-bar button, .fullscreen-tools button, .top-down-control button),
+html[data-theme="dark"] .search-bar input::placeholder {
+  text-shadow: inherit;
+}
+html[data-theme="dark"] :where(.search-bar svg, .project-action svg, .theme-toggle svg, .fullscreen-tools svg,
+  .layer-tools > .ui-map-tool svg, .map-fullscreen svg, .maplibregl-ctrl-top-right button:has(.maplibregl-ctrl-icon)) {
+  filter: drop-shadow(0 1px 1px rgb(0 0 0 / 65%));
+}
 
 /* Only the handle captures dragging. Inputs, links and the compass keep their gestures. */
 [data-move-handle]:not(:disabled) {

@@ -34,6 +34,10 @@ import type {
 } from './types'
 
 export const IPC = {
+  WINDOW_ACTION: 'window:action',
+  WINDOW_STATE: 'window:state',
+  MAP_FULLSCREEN: 'window:map-fullscreen',
+  MAP_FULLSCREEN_EXIT: 'window:map-fullscreen-exit',
   PROJECT_OPEN_DEFAULT: 'project:open-default',
   PROJECT_OPEN_DIALOG: 'project:open-dialog',
   PROJECT_CREATE_DIALOG: 'project:create-dialog',
@@ -80,6 +84,10 @@ export const IPC = {
 } as const
 
 export interface RoadPlanAPI {
+  windowAction?: (action: 'minimize' | 'toggle-maximize' | 'close') => void
+  onWindowState?: (listener: (maximized: boolean) => void) => () => void
+  setMapFullscreen: (active: boolean) => Promise<boolean>
+  onMapFullscreenExit: (listener: () => void) => () => void
   openDefaultProject: () => Promise<ProjectStatePayload>
   openProjectDialog: () => Promise<ProjectStatePayload | null>
   createProjectDialog: () => Promise<ProjectStatePayload | null>

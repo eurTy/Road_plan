@@ -454,7 +454,8 @@ async function main() {
 
     const canvas = win.locator('.maplibregl-canvas')
     const surface = await canvas.boundingBox()
-    const box = stressBaseline ? surface : { x: 352, y: 62, width: surface.width - 416, height: surface.height - 242 }
+    const titleHeight = stressBaseline ? 0 : await win.evaluate(() => document.querySelector('.window-grip')?.offsetHeight ?? 0)
+    const box = stressBaseline ? surface : { x: 352, y: 62 + titleHeight, width: surface.width - 416, height: surface.height - 242 - titleHeight }
     assert(box && box.width > 300 && box.height > 200, 'Map canvas bounding box invalid')
     const enableFixtureAmap = () => app.evaluate(({ shell }) => {
       globalThis.reviewTestOpenedUrls = []
@@ -482,8 +483,40 @@ async function main() {
       const panels = [workspace, toolbar, win.getByTestId('elevation-island'),
         win.locator('[data-map-widget="search"]'), win.locator('.maplibregl-ctrl-zoom-in')]
       const roads = () => win.evaluate(async () => (await window.__roadplanMap.getSource('planner-route').getData()).features)
+      const renderedRoad = (minVertices) => win.evaluate(async count => {
+        const map = window.__roadplanMap
+        const source = map.getSource('planner-route')
+        const deadline = performance.now() + 15000
+        while (performance.now() < deadline) {
+          const { features } = await source.getData()
+          const path = features[0]?.geometry.coordinates
+          if (path?.length > count && features.length === 1 && !features[0].properties.isPending && source.loaded() &&
+              map.queryRenderedFeatures(map.project(path[Math.floor(path.length / 2)]), { layers: ['planner-route-line'] }).length) {
+            return features
+          }
+          await new Promise(resolve => requestAnimationFrame(resolve))
+        }
+        throw Error('The completed road geometry was not rendered')
+      }, minVertices)
+      const frame = () => app.evaluate(({ BrowserWindow }) => {
+        const w = BrowserWindow.getAllWindows()[0]
+        return { bounds: w.getBounds(), fullscreen: w.isFullScreen(), menu: w.isMenuBarVisible(), autoHide: w.isMenuBarAutoHide() }
+      })
+      const initial = await frame()
+      if (process.platform === 'win32') {
+        assert.equal(initial.menu, false)
+        assert.equal(initial.autoHide, false)
+        const grip = win.locator('.window-grip')
+        panels.push(grip)
+        assert.equal(await grip.evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)')
+        assert.equal(await win.locator('.window-titlebar').count(), 0)
+      }
+      const triggerBounds = await enter.boundingBox()
       await enter.click()
       await inMode(true)
+      assert.equal(await enter.getAttribute('data-mode'), 'windowed')
+      assert.deepEqual(await enter.boundingBox(), triggerBounds)
+      assert.deepEqual(await frame(), initial)
       for (const panel of panels) await panel.waitFor({ state: 'hidden' })
       await win.waitForFunction(() => !window.__roadplanMap.isMoving())
       const rect = await canvas.boundingBox()
@@ -491,13 +524,7 @@ async function main() {
       await win.locator('[data-waypoint-index="0"]').waitFor()
       await win.mouse.click(rect.width * .65, rect.height * .55)
       await win.locator('[data-waypoint-index="1"]').waitFor()
-      await win.waitForFunction(async () => {
-        const map = window.__roadplanMap
-        const path = (await map.getSource('planner-route').getData()).features[0]?.geometry.coordinates
-        return path?.length > 2 && map.queryRenderedFeatures(map.project(path[Math.floor(path.length / 2)]),
-          { layers: ['planner-route-line'] }).length > 0
-      })
-      const before = await roads()
+      const before = await renderedRoad(2)
       const hit = await win.evaluate(path => {
         const m = window.__roadplanMap
         const point = m.project(path[Math.floor(path.length / 2)])
@@ -508,11 +535,8 @@ async function main() {
       await win.mouse.down()
       await win.mouse.move(hit[0] + 15, hit[1] - 65, { steps: 5 })
       await win.mouse.up()
-      await win.waitForFunction(async count =>
-        (await window.__roadplanMap.getSource('planner-route').getData()).features
-          .some(f => f.geometry.coordinates.length > count), before[0].geometry.coordinates.length)
+      const changed = await renderedRoad(before[0].geometry.coordinates.length)
       await inMode(true)
-      const changed = await roads()
       await win.keyboard.press('Escape')
       await inMode(false)
       for (const panel of panels) await panel.waitFor({ state: 'visible' })
@@ -543,8 +567,68 @@ async function main() {
       await inMode(false)
       assert.equal(await input.inputValue(), 'f')
       assert.deepEqual(await roads(), changed)
+      const search = win.getByTestId('map-fullscreen-search')
+      const topInput = search.locator('input').first()
+      const edge = async () => {
+        await win.mouse.move(90, 160)
+        await win.mouse.move(90, 6)
+        await search.waitFor()
+      }
+      await enter.click()
+      await inMode(true)
+      assert.deepEqual(await frame(), initial)
+      for (const panel of panels) await panel.waitFor({ state: 'hidden' })
+      await win.mouse.move(rect.width - 5, 320)
+      await toolbar.waitFor()
+      assert(await workspace.isHidden())
+      await win.mouse.move(410, 260)
+      await toolbar.waitFor({ state: 'hidden' })
+      await edge()
+      await win.mouse.move(90, 160)
+      await search.waitFor({ state: 'hidden' })
+      await edge()
+      await topInput.fill('f')
+      await topInput.press('x')
+      await topInput.press('Control+z')
+      await win.mouse.move(120, 280)
+      assert.equal(await topInput.inputValue(), 'f')
+      await win.keyboard.press('Escape')
+      await search.waitFor({ state: 'hidden' })
+      await inMode(true)
+      await edge()
+      await topInput.fill('28.680500, 115.840100')
+      await topInput.press('Enter')
+      await search.getByRole('button', { name: '设为起点' }).waitFor()
+      await win.waitForFunction(() => !window.__roadplanMap.isMoving())
+      await win.mouse.click(120, 270)
+      await search.waitFor({ state: 'hidden' })
+      assert.deepEqual(await roads(), changed)
+      assert.equal(await win.locator('[data-waypoint-index]').count(), 2)
+      await win.keyboard.press('Escape')
+      await inMode(false)
+      await win.keyboard.press('Shift+f')
+      await inMode(true)
+      assert.deepEqual(await frame(), initial)
+      await edge()
+      await topInput.fill('28.680500, 115.840100')
+      await topInput.press('Enter')
+      await search.getByText('坐标', { exact: true }).click()
+      await win.mouse.move(80, 375)
+      await search.waitFor({ state: 'hidden' })
+      assert.deepEqual(await roads(), changed)
+      await edge()
+      await topInput.fill('28.680500, 115.840100')
+      await topInput.press('Enter')
+      await search.getByRole('button', { name: '设为起点' }).click()
+      await search.waitFor({ state: 'hidden' })
+      await inMode(true)
+      await win.keyboard.press('Escape')
+      await inMode(false)
+      assert.equal(await input.inputValue(), 'f')
+      assert.match(await win.locator('[data-stop-coordinates]').first().getAttribute('data-stop-coordinates'), /28\.6805.*115\.8401/)
+      assert.deepEqual(await frame(), initial)
       assert.deepEqual(runtimeErrors, [])
-      console.log('E2E PASS: fullscreen editing, hidden panels, road reshape, input focus and state restoration')
+      console.log('E2E PASS: window chrome, fullscreen editing, windowed focus, top-edge search, cancel, waypoint selection and restoration')
       return
     }
     if (process.argv.includes('--bend-geometry')) {
@@ -827,19 +911,32 @@ async function main() {
       const sidebar = document.querySelector('aside')
       const style = getComputedStyle(sidebar)
       const search = document.querySelector('[data-map-widget="search"]').getBoundingClientRect()
+      const controls = ['.search-bar', '.project-action', '.theme-toggle', '.maplibregl-ctrl-group', '.fullscreen-trigger']
+      const ctx = document.createElement('canvas').getContext('2d')
+      const alpha = el => {
+        ctx.clearRect(0, 0, 1, 1)
+        ctx.fillStyle = getComputedStyle(el).backgroundColor
+        ctx.fillRect(0, 0, 1, 1)
+        return ctx.getImageData(0, 0, 1, 1).data[3]
+      }
       const right = document.querySelector('[aria-label="项目与地图"]').getBoundingClientRect()
       const bounds = sidebar.getBoundingClientRect()
       const elevation = document.querySelector('[data-testid="elevation-island"]').getBoundingClientRect()
       return { glass: style.backgroundColor, ink: style.color, filter: style.backdropFilter,
         sidebar: [bounds.left, bounds.top, bounds.width, innerHeight - bounds.bottom].map(Math.round),
-        clear: search.left > bounds.right && search.right < right.left && elevation.left > bounds.right,
+        opaqueTools: controls.filter(selector => alpha(document.querySelector(selector)) >= alpha(sidebar)),
+        clear: search.top === bounds.top && right.top === bounds.top &&
+          search.left > bounds.right && search.right < right.left && elevation.left > bounds.right,
         stored: localStorage.getItem('meridian_theme') }
     })
     const light = await palette()
-    assert.deepEqual(light.sidebar, [12, 12, 328, 12])
+    assert.deepEqual(light.sidebar, [12, 12 + titleHeight, 328, 12])
+    assert.deepEqual(light.opaqueTools, [])
     assert(light.clear && light.filter.includes('blur(24px)'))
     await themeButton.click()
     const dark = await palette()
+    assert.deepEqual(dark.opaqueTools, [])
+    assert(dark.clear)
     assert.equal(dark.stored, 'dark')
     assert.equal(await root.getAttribute('data-theme'), 'dark')
     assert.notEqual(dark.glass, light.glass)

@@ -14,6 +14,21 @@ ipcRenderer.on(IPC.ROUTE_PROGRESS, (_event, payload: { requestKey: string; stage
 })
 
 const api: RoadPlanAPI = {
+  ...(process.platform === 'win32' ? {
+    windowAction: (action) => ipcRenderer.send(IPC.WINDOW_ACTION, action),
+    onWindowState: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, maximized: boolean) => listener(maximized)
+      ipcRenderer.on(IPC.WINDOW_STATE, handler)
+      ipcRenderer.send(IPC.WINDOW_STATE)
+      return () => { ipcRenderer.removeListener(IPC.WINDOW_STATE, handler) }
+    }
+  } : {}),
+  setMapFullscreen: (active) => ipcRenderer.invoke(IPC.MAP_FULLSCREEN, active),
+  onMapFullscreenExit: (listener) => {
+    const handler = () => listener()
+    ipcRenderer.on(IPC.MAP_FULLSCREEN_EXIT, handler)
+    return () => { ipcRenderer.removeListener(IPC.MAP_FULLSCREEN_EXIT, handler) }
+  },
   openDefaultProject: () => ipcRenderer.invoke(IPC.PROJECT_OPEN_DEFAULT),
   openProjectDialog: () => ipcRenderer.invoke(IPC.PROJECT_OPEN_DIALOG),
   createProjectDialog: () => ipcRenderer.invoke(IPC.PROJECT_CREATE_DIALOG),

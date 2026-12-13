@@ -31,11 +31,12 @@ export function movablePanel(panel: HTMLElement | null, onShift?: (offset: Offse
   const place = (wanted: Offset) => {
     const frame = surface.getBoundingClientRect()
     const box = panel.getBoundingClientRect()
+    const titleHeight = surface.querySelector<HTMLElement>('.window-grip')?.offsetHeight ?? 0
     const clamp = (v: number, start: number, size: number, limit: number) =>
       Math.max(6 - start, Math.min(v, limit - size - 6 - start))
     offset = {
       x: clamp(wanted.x, box.left - frame.left - offset.x, box.width, frame.width),
-      y: clamp(wanted.y, box.top - frame.top - offset.y, box.height, frame.height)
+      y: clamp(wanted.y, box.top - frame.top - offset.y - titleHeight, box.height, frame.height - titleHeight)
     }
     panel.style.translate = offset.x || offset.y ? offset.x + 'px ' + offset.y + 'px' : ''
     onShift?.(offset)

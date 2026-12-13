@@ -1429,6 +1429,7 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
       const isSelected = res.id === selectedSearchId
 
       const wrapper = document.createElement('div')
+      wrapper.dataset.searchMarker = ''
       wrapper.style.zIndex = isSelected ? '20' : '10'
 
       const badge = document.createElement('div')
@@ -1554,7 +1555,7 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
         enabled={mode === 'planner' && showRouteAlternatives} interactive={!isDrawingFreehand && !isDrawingPrivacyPolygon && !isBending && pendingInsertLegIndex === null} />
 
       {previewHint && <div data-testid="route-preview-hint" role="status"
-        className="ui-glass pointer-events-none absolute top-[70px] left-[var(--map-left)] right-3 mx-auto z-20 flex w-max max-w-[50%] items-center gap-2 px-3 py-1.5 text-xs text-ink">
+        className="ui-glass pointer-events-none absolute top-[calc(var(--tools-start)+8px)] left-[var(--map-left)] right-3 mx-auto z-20 flex w-max max-w-[50%] items-center gap-2 px-3 py-1.5 text-xs text-ink">
         <span className="ui-dot is-warning" aria-hidden="true" />
         {previewHint}
       </div>}
