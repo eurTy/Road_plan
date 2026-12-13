@@ -36,6 +36,84 @@ afterEach(() => {
 })
 
 describe('shared preview and commit plan', () => {
+  it('retains a slow long-distance bend across a new stop and an unrelated leg reindex', async () => {
+    for (const point of [[4.9, 45] as Point, a, end]) await state().addWaypoint(...point)
+    const original = state().legs[1]
+    let release!: () => void
+    solve.mockImplementationOnce(points => new Promise(resolve => { release = () => resolve(graph(points)) }))
+    const edit = state().reshapeLeg(original, 0, false, target)
+    await state().addWaypoint(8.1, 45)
+    await state().removeWaypoint(0)
+    expect(state().legs[0].id).toBe(original.id)
+    expect(state().legs[0]).not.toBe(original)
+    const other = state().legs[1]
+    release()
+    await edit
+    expect(state().legs[0]).toMatchObject({ id: original.id, fromIndex: 0, toIndex: 1,
+      viaCoords: [target], coordinates: [a, target, end] })
+    expect(state().legs[1]).toBe(other)
+    state().undoPlanner()
+    expect(state().legs[0].viaCoords).toBeUndefined()
+    expect(state().waypoints).toHaveLength(3)
+  })
+
+  it('never overwrites a newer explicit waypoint move with an older bend result', async () => {
+    const leg = fixture()
+    let release!: () => void
+    solve.mockImplementationOnce(points => new Promise(resolve => { release = () => resolve(graph(points)) }))
+    const edit = state().reshapeLeg(leg, 1, false, target)
+    await state().moveWaypoint(1, 7.95, 45)
+    const newer = state().legs[0]
+    release()
+    await edit
+    expect(state().legs[0]).toBe(newer)
+    expect(state().legs[0].coordinates.at(-1)?.[0]).toBeCloseTo(7.95)
+    expect(state().legs[0].viaCoords).toEqual([mid])
+  })
+
+  it('does not reuse the old road when a cached non-drag solve snapped far from the new bend', async () => {
+    const original = fixture()
+    useAppStore.setState({ legs: [{ ...original, viaCoords: [target] }] })
+    solve.mockResolvedValueOnce(graph([[a[0] - .0001, 45], mid, [end[0] + .0001, 45]]))
+    await state().retryLeg(original.id)
+    await state().clearLegBends(state().legs[0])
+    await state().reshapeLeg(state().legs[0], 0, false, target)
+    expect(solve).toHaveBeenCalledTimes(3)
+    expect(state().legs[0].coordinates).toContainEqual(target)
+  })
+
+  it('preserves the two-metre endpoint connection rule and explains a failed join', async () => {
+    const leg = fixture()
+    solve.mockResolvedValueOnce(graph([[5.00004, 45], mid, target, end]))
+    await state().reshapeLeg(leg, 1, false, target)
+    expect(state().legs[0]).toBe(leg)
+    expect(state().toasts.at(-1)?.message).toContain('端点未接通')
+    await state().reshapeLeg(leg, 1, false, target)
+    expect(solve).toHaveBeenCalledTimes(2)
+    expect(state().legs[0].coordinates).toContainEqual(target)
+  })
+
+  it('accepts a long drag solve when another same-phase graph attempt starts before the first timeout', async () => {
+    vi.useFakeTimers()
+    try {
+      const leg = fixture()
+      let progress!: (stage: string) => void
+      vi.stubGlobal('window', { roadplan: { computeRoute: solve, onRouteProgress(_key: string, cb: typeof progress) {
+        progress = cb
+        return () => {}
+      } } })
+      solve.mockImplementationOnce(points => new Promise(resolve => setTimeout(() => resolve(graph(points)), 35_000)))
+      const edit = state().reshapeLeg(leg, 1, false, target)
+      progress('routing-online')
+      await vi.advanceTimersByTimeAsync(15_000)
+      progress('routing-online')
+      await vi.advanceTimersByTimeAsync(20_000)
+      await edit
+      expect(state().legs[0].viaCoords).toEqual([mid, target])
+      expect(state().isRouting).toBe(false)
+    } finally { vi.useRealTimers() }
+  })
+
   it('uses the same road endpoints, reordered controls and shape indices on release', async () => {
     const leg = fixture()
     const bend = prepareLegBend(leg, [6, 45])!
@@ -165,6 +243,7 @@ describe('preserving a route on unsuccessful edits', () => {
     [{ routingIssue: { code: 'blocked-ferry' } }, '禁止携车'],
     [{ routingIssue: { code: 'outside-coverage' } }, '离线路网不完整'],
     [{ routingIssue: { code: 'no-route' } }, '未找到可骑连接'],
+    [{ routingIssue: { code: 'no-nearby-road', stop: 3 } }, '第 3 个算路点附近未找到可骑道路'],
     [{ routingIssue: { code: 'timeout' } }, '算路暂未完成']
   ] as const)('reports the actual failed solve %o', async (reason, hint) => {
     const leg = fixture()

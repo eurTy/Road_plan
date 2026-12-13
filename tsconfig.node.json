@@ -23,8 +23,10 @@
     "src/preload/**/*",
     "src/shared/**/*",
     "src/renderer/src/store/useAppStore.ts",
+    "src/renderer/src/store/planner-draft.ts",
     "src/renderer/src/store/routing-log.ts",
     "src/renderer/src/components/route-hit.ts",
+    "src/renderer/src/components/map-activity.ts",
     "src/renderer/src/components/preview-context.ts",
     "src/renderer/src/components/elevation-profile.ts",
     "src/tests/**/*"

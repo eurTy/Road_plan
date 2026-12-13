@@ -13,6 +13,7 @@ import type {
   FootprintSegment,
   ImportReport,
   NogoPoint,
+  PassagePreferences,
   ParsedTrack,
   PrivacyZone,
   ProjectStatePayload,
@@ -122,7 +123,7 @@ export interface RoadPlanAPI {
   rollbackSnapshot: (releaseId: string) => Promise<ProjectStatePayload>
 
   exportSanitizedFootprints: () => Promise<AuditReportSummary | null>
-  exportRoute: (plan: RoutePlan, format: 'gpx' | 'fit' | 'geojson') => Promise<{ savedPath: string } | null>
+  exportRoute: (plan: RoutePlan, format: 'gpx' | 'fit' | 'geojson') => Promise<{ savedPath: string; savedPaths?: string[] } | null>
 
   computeRoute: (
     waypoints: [number, number][],
@@ -135,7 +136,7 @@ export interface RoadPlanAPI {
   reconstructCorridor: (request: CorridorRequest) => Promise<CorridorResult>
   previewRoute: (
     legs: PreviewLegRequest[],
-    options?: { nogos?: NogoPoint[] }
+    options?: { nogos?: NogoPoint[]; passagePreferences?: PassagePreferences }
   ) => Promise<RoutePreview>
   cancelPreviewRoute: () => Promise<void>
   fetchRoadCandidates: (bbox: [number, number, number, number]) => Promise<RoadCandidate[]>

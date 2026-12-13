@@ -15,6 +15,7 @@ import {
   computeElevationStats,
   computeGeodesicLengthMeters,
   computeRiskKey,
+  completedRouteParts,
   detectSteepGradeRisks,
   unknownGradeEdges,
   exceedsSegmentLimit,
@@ -34,6 +35,7 @@ import { ferryStatus } from '@shared/route-ferry'
 import { projectBends } from '@shared/route-bends'
 import { bendSolvePoints, measureCompletedRoutes, normalizeRouteElevations, planLegBend, projectOnCompletedRoute,
   type BendEdit } from '@shared/route-measurements'
+import { DEFAULT_PASSAGE_PREFERENCES, normalizePassagePreferences, type PassagePreferences } from '@shared/types'
 import type {
   AppMode,
   AuditReportSummary,
@@ -113,6 +115,16 @@ function loadHeatmapTileUrl(): string {
   }
 }
 
+const PASSAGE_PREFS_KEY = 'meridian_passage_preferences'
+
+function loadPassagePreferences(): PassagePreferences {
+  try {
+    return normalizePassagePreferences(JSON.parse(getStorage()?.getItem(PASSAGE_PREFS_KEY) ?? 'null'))
+  } catch {
+    return DEFAULT_PASSAGE_PREFERENCES
+  }
+}
+
 function loadNogoPoints(): NogoPoint[] {
   try {
     const raw = getStorage()?.getItem('roadplan_nogo_points')
@@ -181,11 +193,11 @@ interface ToastItem {
 }
 
 interface PlannerSnapshot {
+  passagePreferences?: PassagePreferences
   waypoints: RouteWaypoint[]
   legs: RouteLeg[]
   cuePoints: CuePoint[]
   routeName: string
-  defaultRoutingMode: RoutingMode
 }
 
 export interface RouteHit { legId: string; choiceId?: string; active?: boolean }
@@ -244,6 +256,8 @@ interface AppState {
   activeModal: 'none' | 'privacy' | 'snapshots' | 'local-routing' | 'audit'
   coverageLegId?: string
   preferLocal: boolean
+  passagePreferences: PassagePreferences
+  setPassagePreferences: (value: PassagePreferences) => Promise<void>
   routingLogs: RoutingLog[]
   clearRoutingLogs: () => void
   localRoutingStatus: LocalRoutingStatus | null
@@ -311,6 +325,7 @@ interface AppState {
   insertViaWaypoint: (lon: number, lat: number, label?: string) => Promise<void>
   setEndWaypoint: (lon: number, lat: number, label?: string) => Promise<void>
   removeWaypoint: (index: number) => Promise<void>
+  setTransfer: (index: number, endpoints?: [BendPoint, BendPoint]) => Promise<void>
   setLegMode: (legIndex: number, mode: RoutingMode) => Promise<void>
   retryLeg: (legId: string) => Promise<void>
   cancelLegDownload: (legId: string) => void
@@ -349,6 +364,25 @@ export function hasEditableBends(leg: Pick<RouteLeg, 'viaCoords'>) {
   return !!leg.viaCoords?.some(point => bendOrigins.get(point) !== 'stop')
 }
 
+export function canSetTransfer(leg: RouteLeg): boolean {
+  return isCyclingMode(leg.mode) && !leg.isPending && !leg.reviewPending && !leg.requestedMode &&
+    !leg.viaCoords?.length && !leg.mergedBreaks?.length && !leg.limitExceededM && !exceedsSegmentLimit(leg) &&
+    !leg.risks?.some(r => r.access === 'prohibited') && !(leg as ComputedLeg).blockedByProhibition &&
+    (leg.routingIssue?.code === 'no-route' || leg.routingIssue?.code === 'disconnected') &&
+    !completedRouteParts(leg).length
+}
+
+const transferEditWarning = '请先将非骑行接续改回骑行，再调整分段'
+
+/** Reindexing other legs copies the wrapper, but leaves this road and its controls intact. */
+export function currentBendLeg(legs: RouteLeg[], original: RouteLeg): RouteLeg | undefined {
+  const current = legs.find(leg => leg.id === original.id)
+  if (current && current.fromWaypointId === original.fromWaypointId && current.toWaypointId === original.toWaypointId &&
+      current.mode === original.mode && current.requestedMode === original.requestedMode &&
+      current.selectedAlternativeId === original.selectedAlternativeId && !current.isPending &&
+      current.viaCoords === original.viaCoords && current.coordinates === original.coordinates) return current
+}
+
 export function restoreMergedStops(leg: RouteLeg, indices?: number[]) {
   for (const i of indices ?? []) if (leg.viaCoords?.[i]) bendOrigins.set(leg.viaCoords[i], 'stop')
 }
@@ -378,11 +412,13 @@ export function planStoreBend(leg: RouteLeg, bend: BendEdit, target: BendPoint, 
 }
 
 const LEG_CACHE_MAX = 500
+const MAX_BEND_SNAP_M = 250
 const legCache = new Map<string, RouteLeg>()
 // Coordinates are weak keys only. Retiring a leg or cancelling a frame needs no
 // retained track, timer or observer per request.
 export const firstFrameStarts = new WeakMap<Coord[], number>()
 let projectRevision = 0
+let providerRevision = 0
 const activeLegTokens = new Map<string, number>()
 const pendingLegReplies = new Map<number, () => void>()
 // Allow the engine's long-route deadline and cancellation response to arrive.
@@ -420,7 +456,7 @@ function pinSignature(state: AppState, leg: RouteLeg, mode = leg.mode, via = leg
     const point = state.waypoints.find(w => w.id === id)
     return [id, point?.lon, point?.lat]
   })
-  return JSON.stringify([pins, via ?? [], mode, state.nogoPoints])
+  return JSON.stringify([pins, via ?? [], mode, state.nogoPoints, state.passagePreferences])
 }
 
 function inputHash(value: string) {
@@ -465,20 +501,18 @@ function applyReview(packet: RouteReviewUpdate) {
   forgetReview(leg.id)
   const r = packet.result
   const risks = filterDismissedRisks(r.risks, currentDismissedRiskSet)
-  const updated: ComputedLeg = {
+  const updated = checkTransferJoin(state.legs, leg.fromIndex, {
     ...leg, ...routeGeometry(r), risks, review: r.review, reviewPending: undefined, diagnostics: r.diagnostics,
     isDirectFallback: r.source === 'direct' || !!r.parts?.some(p => p.source === 'direct') || undefined,
     blockedByProhibition: r.blockedByProhibition, accessRerouted: r.accessRerouted,
     needsManualVerify: needsVerification(r, leg.mode, risks)
-  }
-  if (packet.status === 'reviewed' && !updated.isDirectFallback && !updated.auditIncomplete &&
-      !updated.warning && !updated.routingIssue && !r.risks?.some(k => k.access)) {
-    setCachedLeg(job.cacheKey, { ...updated, risks: r.risks, needsManualVerify: r.needsManualVerify }, updated.viaCoords)
-  } else legCache.delete(job.cacheKey)
+  })
+  if (packet.status === 'reviewed') cacheFinalLeg(job.cacheKey, updated, r)
+  else legCache.delete(job.cacheKey)
   const started = firstFrameStarts.get(leg.coordinates)
   if (started !== undefined && !updated.isDirectFallback) firstFrameStarts.set(updated.coordinates, started)
   const legs = state.legs.map(l => l === leg ? updated : l)
-  const routingLogs = appendLog(state.routingLogs, routeLog(packet.requestKey, updated, 0), true)
+  const routingLogs = appendLog(state.routingLogs, routeLog(packet.requestKey, updated, 0, state.passagePreferences), true)
   useAppStore.setState({ legs, routingLogs, cuePoints: syncCueDistances(state.cuePoints, legs) })
 }
 
@@ -604,7 +638,9 @@ function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: s
     startTimer(routeTimeout)
     unsubscribe = api.onRouteProgress?.(key, (stage, tile) => {
       if (!isLegJobActive(legId, token)) return
-      if (stage !== lastStage) {
+      // A second graph attempt or strategy comparison can start in the same phase.
+      // Repeated tile byte updates must never extend the absolute download deadline.
+      if (stage !== lastStage || (options.dragEdit && stage !== 'preparing-coverage')) {
         lastStage = stage
         const now = Date.now()
         if (stage === 'preparing-coverage') coverageDeadline ??= now + COVERAGE_REPLY_TIMEOUT_MS
@@ -625,7 +661,7 @@ function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: s
         })
       }
     })
-    let arg = buildComputeRouteArg(key, options)
+    const arg = buildComputeRouteArg(key, options)
     const s = useAppStore.getState()
     const leg = s.legs.find(l => l.id === legId)
     if (!options.mergedPart && leg && isCyclingMode(mode) && typeof api.onRouteReviewUpdate === 'function') {
@@ -633,11 +669,11 @@ function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: s
       const pins = pinSignature(s, leg, mode, points.slice(1, -1))
       const reviewContext = { projectRevision, legId, legRevision: token, inputHash: inputHash(JSON.stringify([points, pins])) }
       reviews.set(legId, { id: { ...reviewContext, requestKey: key }, pins, cacheKey })
-      arg = { ...(typeof arg === 'string' ? { requestKey: key } : arg), reviewContext }
+      arg.reviewContext = reviewContext
     }
     if (points.length > 2 && isCyclingMode(mode)) {
       const shapeIndices = points.slice(1, -1).flatMap((p, i) => bendOrigins.get(p) === 'stop' ? [] : [i])
-      if (shapeIndices.length) arg = { ...(typeof arg === 'string' ? { requestKey: key } : arg), shapeIndices }
+      if (shapeIndices.length) arg.shapeIndices = shapeIndices
     }
     api.computeRoute(points, mode, arg).then(resolve, reject)
   }).finally(() => {
@@ -647,18 +683,15 @@ function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: s
   })
 }
 
-function buildComputeRouteArg(requestKey: string, { strategyChange, dragEdit }: RouteJobOptions): string | RouteComputeOptions {
-  const amapReviewKey = useAppStore.getState().amapKey.trim() || undefined
-  const preferLocal = useAppStore.getState().preferLocal || undefined
-  if (!preferLocal && !strategyChange && !dragEdit && !amapReviewKey && currentNogoPoints.length === 0) {
-    return requestKey
-  }
+function buildComputeRouteArg(requestKey: string, { strategyChange, dragEdit }: RouteJobOptions): RouteComputeOptions {
+  const { amapKey, preferLocal, passagePreferences } = useAppStore.getState()
   return {
     requestKey,
     strategyChange,
     dragEdit,
-    preferLocal,
-    amapReviewKey,
+    preferLocal: preferLocal || undefined,
+    passagePreferences,
+    amapReviewKey: amapKey.trim() || undefined,
     nogos: currentNogoPoints.length > 0 ? currentNogoPoints : undefined
   }
 }
@@ -708,6 +741,11 @@ function syncCueDistances(cuePoints: CuePoint[], legs: RouteLeg[]): CuePoint[] {
     .sort((a, b) => a.distanceM - b.distanceM)
 }
 
+function transferLeg(id: string, from: RouteWaypoint, to: RouteWaypoint, fromIndex: number): RouteLeg {
+  return { id, mode: 'transfer', fromIndex, toIndex: fromIndex + 1, fromWaypointId: from.id,
+    toWaypointId: to.id, coordinates: [], distanceM: 0, ascentM: 0, descentM: 0 }
+}
+
 function buildPendingLeg(
   legId: string,
   from: RouteWaypoint,
@@ -717,6 +755,7 @@ function buildPendingLeg(
   mode: RoutingMode,
   viaCoords?: [number, number][]
 ): RouteLeg {
+  if (mode === 'transfer') return transferLeg(legId, from, to, fromIndex)
   const coords: Coord[] =
     viaCoords && viaCoords.length > 0
       ? [[from.lon, from.lat], ...viaCoords, [to.lon, to.lat]]
@@ -757,8 +796,8 @@ function buildLegCacheKey(
           .map((n) => `${n.lon},${n.lat},${n.radiusM}`)
           .join(';')
       : ''
-  const mapRevision = useAppStore.getState().localRoutingStatus?.revision ?? ''
-  return `${projectRevision}|${from.lon},${from.lat}->${to.lon},${to.lat}|${mode}|${viaStr}|${nogoStr}|${mapRevision}|${useAppStore.getState().preferLocal}`
+  const { localRoutingStatus, preferLocal, passagePreferences: { river, mountain } } = useAppStore.getState()
+  return `${projectRevision}|${providerRevision}|${from.lon},${from.lat}->${to.lon},${to.lat}|${mode}|${viaStr}|${nogoStr}|${localRoutingStatus?.revision ?? ''}|${preferLocal}|${river}|${mountain}`
 }
 
 function cloneCoords(coords: Coord[]): Coord[] {
@@ -790,9 +829,9 @@ function getCachedLeg(
   toIndex: number,
   mode: RoutingMode,
   viaCoords?: [number, number][],
-  preserveId?: string
+  preserveId?: string,
+  key = buildLegCacheKey(from, to, mode, viaCoords)
 ): RouteLeg | null {
-  const key = buildLegCacheKey(from, to, mode, viaCoords)
   const hit = legCache.get(key)
   if (!hit || (isCyclingMode(mode) && hit.distanceM > ROUTE_LEG_LIMIT_M)) return null
   // Refresh LRU order & clone coordinates so downstream edits never mutate cache (D26)
@@ -814,16 +853,30 @@ function getCachedLeg(
   }
 }
 
-function setCachedLeg(
-  key: string,
-  leg: RouteLeg,
-  viaCoords?: [number, number][]
-): void {
+function cacheFinalLeg(key: string, leg: ComputedLeg, result: RouteResult, risks = result.risks,
+  pendingWrites?: Array<() => void>): void {
+  // A completed review or a non-blocking notice is part of the result, not a reason to repeat the solve.
+  if (result.reviewPending || result.aborted || result.transientFailure || result.blockedByProhibition ||
+      (result.diagnostics?.reviewStatus && result.diagnostics.reviewStatus !== 'reviewed') ||
+      leg.routingIssue || leg.auditIncomplete || leg.isDirectFallback || !Number.isFinite(leg.distanceM) ||
+      leg.distanceM <= 0 || navigationExportIssue([{ ...leg, risks }])) {
+    legCache.delete(key)
+    return
+  }
   const stored: RouteLeg = {
     ...leg,
+    risks,
+    needsManualVerify: result.needsManualVerify,
     coordinates: cloneCoords(leg.coordinates),
-    viaCoords: viaCoords && viaCoords.length > 0 ? viaCoords.map(copyBend) : undefined
+    viaCoords: leg.viaCoords?.map(copyBend)
   }
+  // A snapped road can still be rejected by the caller's join check. Only
+  // publish accepted replacements, including the sublegs of a merged route.
+  if (pendingWrites) pendingWrites.push(() => storeFinalLeg(key, stored))
+  else storeFinalLeg(key, stored)
+}
+
+function storeFinalLeg(key: string, stored: RouteLeg): void {
   if (legCache.has(key)) legCache.delete(key)
   legCache.set(key, stored)
   if (legCache.size > LEG_CACHE_MAX) {
@@ -832,21 +885,56 @@ function setCachedLeg(
   }
 }
 
-function createSnapshot(
-  s: Pick<AppState, 'waypoints' | 'legs' | 'cuePoints' | 'routeName' | 'defaultRoutingMode'>
-): PlannerSnapshot {
+function createSnapshot(s: AppState, passageChange = false): PlannerSnapshot {
   return {
+    ...(passageChange ? { passagePreferences: s.passagePreferences } : {}),
     waypoints: s.waypoints.map((w) => ({ ...w })),
     legs: s.legs.map((l) => ({
       ...l,
-      ...(l.reviewPending ? { reviewPending: undefined, isPending: true } : {}),
+      ...(l.reviewPending || (passageChange && activeLegTokens.has(l.id)) ? { reviewPending: undefined, isPending: true } : {}),
       viaCoords: l.viaCoords ? l.viaCoords.map(copyBend) : undefined,
       coordinates: cloneCoords(l.coordinates)
     })),
     cuePoints: s.cuePoints.map((c) => ({ ...c })),
-    routeName: s.routeName,
-    defaultRoutingMode: s.defaultRoutingMode
+    routeName: s.routeName
   }
+}
+
+function updateStrategyHistory(s: AppState, update: (snapshot: PlannerSnapshot) => PlannerSnapshot) {
+  return { undoStack: s.undoStack.map(update), redoStack: s.redoStack.map(update) }
+}
+
+function nextModeHistory(s: AppState, id: string, nextMode?: RoutingMode) {
+  return updateStrategyHistory(s, snapshot => {
+    const last = snapshot.waypoints.at(-1)
+    if (last?.id !== id || last.nextMode === nextMode) return snapshot
+    return { ...snapshot, waypoints: [...snapshot.waypoints.slice(0, -1), { ...last, nextMode }] }
+  })
+}
+
+// Keep the solved geometry's actual mode. On restoration resumePendingLegs will
+// validate the cache and re-solve only the sections that need a different road.
+function cyclingHistory(s: AppState, mode: CyclingStrategy, index?: number) {
+  const route = new Set(s.waypoints.map(w => w.id))
+  return updateStrategyHistory(s, snapshot => {
+    if (!snapshot.waypoints.some(w => route.has(w.id))) return snapshot
+    let first = 0, end = snapshot.legs.length
+    if (index !== undefined) {
+      first = snapshot.waypoints.findIndex(w => w.id === s.waypoints[index]?.id)
+      if (first < 0) return snapshot
+      end = first + 1
+      if (s.legs[index].mergedBreaks?.length) {
+        const stop = snapshot.waypoints.findIndex(w => w.id === s.waypoints[index + 1]?.id)
+        if (stop > end) end = stop
+      }
+    }
+    const legs = snapshot.legs.map((leg, i) => {
+      if (i < first || i >= end || !isCyclingMode(leg.mode)) return leg
+      if (leg.mode === mode && !leg.requestedMode) return leg
+      return { ...leg, requestedMode: leg.mode === mode ? undefined : mode, strategyIssue: undefined }
+    })
+    return { ...snapshot, legs }
+  })
 }
 
 function reindexLegs(legs: RouteLeg[], waypoints: RouteWaypoint[]): RouteLeg[] {
@@ -878,6 +966,10 @@ function bendFailure(leg: ComputedLeg): string {
     return '该走向存在明确禁骑路段，已保留原路线'
   }
   if (issue === 'missing-map' || issue === 'outside-coverage') return '附近离线路网不完整，已保留原路线'
+  if (issue === 'no-nearby-road') {
+    const stop = leg.routingIssue?.stop
+    return `${stop ? '第 ' + stop + ' 个算路点' : '目标点'}附近未找到可骑道路，请拖近道路，已保留原路线`
+  }
   if (leg.limitExceededM) {
     if (leg.limitKind === 'mandatory') return '正式必经点间距超过 250 km，请增加途经点'
     const km = (leg.limitExceededM / 1000).toFixed(leg.limitExceededM < ROUTE_LEG_LIMIT_M + 5 ? 3 : 2)
@@ -896,8 +988,10 @@ async function computeLeg(
   viaCoords: [number, number][] | undefined,
   preserveId: string,
   jobToken: number,
-  options?: RouteJobOptions & { bypassCache?: boolean; keepOnTransientFailure?: boolean; onRetrace?: (extraM: number) => void }
+  options?: RouteJobOptions & { bypassCache?: boolean; keepOnTransientFailure?: boolean; onRetrace?: (extraM: number) => void
+    originalStops?: [RouteWaypoint, RouteWaypoint]; pendingWrites?: Array<() => void> }
 ): Promise<ComputedLeg> {
+  if (mode === 'transfer') return transferLeg(preserveId, from, to, fromIndex)
   const routePts: [number, number][] = [[from.lon, from.lat], ...(viaCoords ?? []), [to.lon, to.lat]]
   const cycling = isCyclingMode(mode)
   const overLimit = (distanceM: number, limitKind: RouteResult['limitKind'] = 'routed'): RouteLeg => ({
@@ -908,7 +1002,7 @@ async function computeLeg(
   const started = performance.now()
   const record = (leg: ComputedLeg) => {
     if (cycling && !options?.mergedPart && isLegJobActive(preserveId, jobToken)) {
-      const log = routeLog(routeJobKey(jobToken), leg, performance.now() - started)
+      const log = routeLog(routeJobKey(jobToken), leg, performance.now() - started, useAppStore.getState().passagePreferences)
       useAppStore.setState(s => ({ routingLogs: appendLog(s.routingLogs, log) }))
     }
     return leg
@@ -931,7 +1025,7 @@ async function computeLeg(
       const stop = via[end]
       const target = stop ? { id: preserveId + ':' + end, lon: stop[0], lat: stop[1] } : to
       const part = await computeLeg(start, target, fromIndex, toIndex, mode, via.slice(offset, end),
-        preserveId, jobToken, { ...options, mergedPart: true })
+        preserveId, jobToken, { ...options, mergedPart: true, originalStops: undefined })
       if (part.aborted || !isLegJobActive(preserveId, jobToken)) return { ...part, aborted: true }
       const issue = navigationExportIssue([part])
       if (issue) return record(failed(part.warning || issue, part))
@@ -954,12 +1048,27 @@ async function computeLeg(
     const mandatoryM = computeGeodesicLengthMeters([routePts[0], routePts.at(-1)!])
     if (mandatoryM > ROUTE_LEG_LIMIT_M) return record(overLimit(mandatoryM, 'mandatory'))
   }
-  if (!options?.bypassCache) {
-    const cached = getCachedLeg(from, to, fromIndex, toIndex, mode, viaCoords, preserveId)
-    // An explicit strategy switch must re-check dynamic crossing evidence.
-    if (cached && !(options?.strategyChange && cached.review)) return record(cached)
+  // Strategy changes can submit snapped neighbours instead of the original stops.
+  // Reuse only when the cached road actually meets those anchors and privacy scope is unchanged.
+  const zones = useAppStore.getState().project?.privacyZones ?? null
+  const logicalStop = (stop: RouteWaypoint, original?: RouteWaypoint) =>
+    !original || (stop.lon === original.lon && stop.lat === original.lat) ||
+    canResolvePlace([original.lon, original.lat], zones) !== canResolvePlace([stop.lon, stop.lat], zones) ? stop : original
+  const cacheFrom = logicalStop(from, options?.originalStops?.[0])
+  const cacheTo = logicalStop(to, options?.originalStops?.[1])
+  let cacheKey = buildLegCacheKey(cacheFrom, cacheTo, mode, viaCoords)
+  if (options?.bypassCache) legCache.delete(cacheKey)
+  else {
+    const cached = getCachedLeg(from, to, fromIndex, toIndex, mode, viaCoords, preserveId, cacheKey)
+    const matches = (point: RouteWaypoint, anchor: Coord) => fastHaversineMeters(point.lon, point.lat, anchor[0], anchor[1]) <= 2
+    const draggingBend = options?.dragEdit && viaCoords?.length
+    if (cached && ((!draggingBend && cacheFrom === from) || matches(from, cached.coordinates[0])) &&
+        ((!draggingBend && cacheTo === to) || matches(to, cached.coordinates.at(-1)!))) {
+      // A previous non-drag solve can have a much larger dynamic snap radius.
+      if (!draggingBend || projectBends(cached.coordinates, viaCoords!)?.every((p, i) =>
+        stops?.includes(i) || p.distanceM <= MAX_BEND_SNAP_M)) return record(cached)
+    }
   }
-  let cacheKey = buildLegCacheKey(from, to, mode, viaCoords)
   const routingProjectRevision = projectRevision
 
   let res: RouteResult | undefined
@@ -973,7 +1082,7 @@ async function computeLeg(
       viaCoords = viaCoords.filter((_, i) => !removed.has(i))
       stops = mergedStopIndices({ viaCoords })
       legCache.delete(cacheKey)
-      cacheKey = buildLegCacheKey(from, to, mode, viaCoords)
+      cacheKey = buildLegCacheKey(cacheFrom, cacheTo, mode, viaCoords)
       const state = useAppStore.getState()
       const current = state.legs.find(l => l.id === preserveId)
       if (job && current) {
@@ -1051,13 +1160,9 @@ async function computeLeg(
     throw new Error('本段算路未完成，可重算')
   }
   if (res.diagnostics?.timings && !isDirectFallback) firstFrameStarts.set(leg.coordinates, started)
-  if (leg.reviewPending) legCache.delete(cacheKey)
-  if (!res.reviewPending && !isDirectFallback && !leg.review && !leg.warning && !leg.auditIncomplete &&
-      routingProjectRevision === projectRevision) {
-    // Store unfiltered risks in cache so restoreDismissedRisks or cache hits filter dynamically
-    setCachedLeg(cacheKey, { ...leg, risks: rawRisks, needsManualVerify: res.needsManualVerify }, viaCoords)
-  } else if (isDirectFallback && rawRisks?.some((risk) => risk.access)) {
-    legCache.delete(cacheKey)
+  if (routingProjectRevision === projectRevision &&
+      (!options?.dragEdit || !viaCoords?.length || keepsRoadEndpoints(routePts, leg.coordinates))) {
+    cacheFinalLeg(cacheKey, leg, res, rawRisks, options?.pendingWrites)
   }
   return record(leg)
 }
@@ -1206,10 +1311,24 @@ function routedAnchor(leg: RouteLeg | undefined, end: boolean): Coord | undefine
   return end ? leg.coordinates.at(-1) : leg.coordinates[0]
 }
 
+function checkTransferJoin(legs: RouteLeg[], i: number, result: ComputedLeg): ComputedLeg {
+  if (!isCyclingMode(result.mode) || result.isDirectFallback || result.routingIssue || result.blockedByProhibition) return result
+  const before = legs[i - 1], after = legs[i + 1]
+  if (before?.mode !== 'transfer' && after?.mode !== 'transfer') return result
+  const gap = (a?: Coord, b?: Coord) => a && b && fastHaversineMeters(a[0], a[1], b[0], b[1]) > 2
+  if (!gap(routedAnchor(before, true), result.coordinates[0]) &&
+      !gap(routedAnchor(after, false), result.coordinates.at(-1))) return result
+  if (result.reviewPending) forgetReview(result.id, true)
+  return { ...result, coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, parts: undefined,
+    isDirectFallback: true, review: undefined, reviewPending: undefined, routingIssue: { code: 'disconnected' },
+    warning: '与接续外侧的相邻骑行分段未接通，请调整路点或重算' }
+}
+
 type SetAppState = (partial: Partial<AppState> | ((curr: AppState) => Partial<AppState> | AppState)) => void
 
-async function changeCyclingStrategy(get: () => AppState, set: SetAppState, indices: number[], mode: CyclingStrategy): Promise<void> {
+async function changeCyclingStrategy(get: () => AppState, set: SetAppState, mode: CyclingStrategy, legIndex?: number): Promise<void> {
   const s = get()
+  const indices = legIndex === undefined ? s.legs.flatMap((leg, i) => isCyclingMode(leg.mode) ? [i] : []) : [legIndex]
   const legs = [...s.legs]
   const jobs: number[] = []
   let changed = false
@@ -1230,8 +1349,7 @@ async function changeCyclingStrategy(get: () => AppState, set: SetAppState, indi
     jobs.push(index)
   }
   if (!changed) return
-  set({ legs, isRouting: activeLegTokens.size > 0, undoStack: [...s.undoStack.slice(-24), createSnapshot(s)],
-    redoStack: [], focusedRisk: null })
+  set({ legs, isRouting: activeLegTokens.size > 0, ...cyclingHistory(s, mode, legIndex), focusedRisk: null })
   await recomputeLegsBatch(get, set, jobs, { strategyChange: true, refreshInPlace: true,
     keepSolvedOnFailure: true, surfaceWarningToast: false })
 }
@@ -1265,7 +1383,7 @@ async function recomputeLegsBatch(
 
   for (const i of batchIndices) {
     const leg = s.legs[i]
-    if (!leg) continue
+    if (!leg || leg.mode === 'transfer') continue
     const mode = overrideMode ?? leg.requestedMode ?? leg.mode
     if (onlyCycling && !isCyclingMode(leg.mode)) continue
     if (skipLockedLongVia && leg.lockedGeometry && leg.viaCoords && leg.viaCoords.length > 4) {
@@ -1296,6 +1414,7 @@ async function recomputeLegsBatch(
     jobs.push(
       (async () => {
         try {
+          const pendingWrites: Array<() => void> = []
           let resolved = await computeLeg(
             routeFrom,
             routeTo,
@@ -1305,13 +1424,14 @@ async function recomputeLegsBatch(
             viaCoords,
             legId,
             token,
-            { bypassCache, strategyChange, keepOnTransientFailure: opts.refreshInPlace && !leg.isPending &&
+            { bypassCache, strategyChange, pendingWrites, originalStops: [fromWp, toWp], keepOnTransientFailure: opts.refreshInPlace && !leg.isPending &&
               (!leg.isDirectFallback || leg.parts?.some((part) => part.source !== 'direct') ||
                 leg.risks?.some((risk) => risk.access)) }
           )
           if (resolved.aborted || !isLegJobActive(legId, token)) {
             return
           }
+          resolved = checkTransferJoin(s.legs, i, resolved)
           const matches = (expected: Coord | undefined, actual: Coord | undefined) =>
             !expected || (actual && fastHaversineMeters(expected[0], expected[1], actual[0], actual[1]) <= 2)
           const connected = matches(resolved.accessRerouted ? previousEnd : start, resolved.coordinates[0]) &&
@@ -1356,6 +1476,7 @@ async function recomputeLegsBatch(
             const current = curr.legs[li]
             if (opts.refreshInPlace && (current.mode !== leg.mode || current.fromWaypointId !== fromWpId ||
                 current.toWaypointId !== toWpId || current.selectedAlternativeId !== leg.selectedAlternativeId)) return curr
+            if (connected && !resolved.isDirectFallback) pendingWrites.forEach(write => write())
             const updated = [...curr.legs]
             updated[li] = {
               ...resolved,
@@ -1448,6 +1569,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   activeModal: 'none',
   preferLocal: false,
+  passagePreferences: loadPassagePreferences(),
   routingLogs: [],
   clearRoutingLogs: () => set({ routingLogs: [] }),
   localRoutingStatus: null,
@@ -1521,7 +1643,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const logTrial = (path?: RouteLeg['originalPath'], diagnostics?: RouteLeg['diagnostics']) => {
       const route = { ...leg, ...path, distanceM: path?.distanceM ?? 0, parts: path?.parts, risks: path?.risks,
         diagnostics, review: undefined, isDirectFallback: !path }
-      const item = routeLog(job.key, route, performance.now() - started, true)
+      const item = routeLog(job.key, route, performance.now() - started, s.passagePreferences, true)
       set(state => ({ routingLogs: appendLog(state.routingLogs, item) }))
     }
     const job = { key: 'corridor:' + ++legJobTokenSeq, choiceId, leg, revision: projectRevision, pins: pinSignature(s, leg) }
@@ -1532,6 +1654,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         .flatMap(path => path.risks ?? []).filter(r => r.access === 'prohibited')
       const result = await getRoadPlanApi().reconstructCorridor({
         requestKey: job.key, reference, choice, prohibitions, nogos: s.nogoPoints,
+        passagePreferences: s.passagePreferences,
         waypoints: [[from.lon, from.lat], ...leg.viaCoords ?? [], [to.lon, to.lat]]
       })
       const state = get()
@@ -1727,7 +1850,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   setSelectedSearchId: (selectedSearchId) => set({ selectedSearchId }),
   clearSearch: () => set({ searchResults: [], selectedSearchId: null }),
   setAmapKey: (amapKey) => {
+    if (get().amapKey === amapKey) return
     getStorage()?.setItem('roadplan_amap_key', amapKey)
+    providerRevision++
     legCache.clear()
     set({ amapKey })
   },
@@ -1762,11 +1887,12 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setRouteName: (routeName) => set({ routeName }),
   setDefaultRoutingMode: (defaultRoutingMode) => set((s) => {
+    if (defaultRoutingMode === 'transfer') return s
     const terminal = s.waypoints.at(-1)
     if (terminal?.nextMode === undefined) return { defaultRoutingMode }
     const waypoints = [...s.waypoints]
     consumeWaypointMode(waypoints, waypoints.length - 1)
-    return { defaultRoutingMode, waypoints }
+    return { defaultRoutingMode, waypoints, ...nextModeHistory(s, terminal.id) }
   }),
   setCyclingStrategy: async (mode) => {
     const s = get()
@@ -1774,8 +1900,24 @@ export const useAppStore = create<AppState>((set, get) => ({
       s.setDefaultRoutingMode(mode)
       return
     }
-    const indices = s.legs.flatMap((leg, index) => isCyclingMode(leg.mode) ? [index] : [])
-    await changeCyclingStrategy(get, set, indices, mode)
+    await changeCyclingStrategy(get, set, mode)
+  },
+
+  setPassagePreferences: async (value) => {
+    const s = get()
+    const passagePreferences = normalizePassagePreferences(value)
+    if (passagePreferences.river === s.passagePreferences.river &&
+        passagePreferences.mountain === s.passagePreferences.mountain) return
+    if (!s.legs.some(l => isCyclingMode(l.mode))) {
+      set({ passagePreferences })
+      return
+    }
+    const before = createSnapshot(s, true)
+    set({ passagePreferences, choicePrompt: null, focusedRisk: null,
+      undoStack: [...s.undoStack.slice(-24), before], redoStack: [] })
+    await recomputeLegsBatch(get, set, 'all', {
+      refreshInPlace: true, keepSolvedOnFailure: true, toastOnErrorPrefix: '通行偏好重算未完成'
+    })
   },
 
   addNogoPoint: async (lon, lat, label = '禁行绕开', radiusM = 120) => {
@@ -1915,7 +2057,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         token
       )
       if (resolved.aborted || !isLegJobActive(legId, token)) return
-      if (resolved.isDirectFallback && resolved.warning) get().pushToast(resolved.warning, 'warning')
+      const port = canSetTransfer(resolved) && resolved.routingIssue?.port
+      if (!port && resolved.isDirectFallback && resolved.warning) get().pushToast(resolved.warning, 'warning')
       set((curr) => {
         const idx = curr.legs.findIndex((l) => l.id === legId)
         if (idx === -1) return curr
@@ -1926,6 +2069,13 @@ export const useAppStore = create<AppState>((set, get) => ({
           cuePoints: syncCueDistances(curr.cuePoints, nextLegs)
         }
       })
+      if (port && isLegJobActive(legId, token)) {
+        finishLegJob(legId, token)
+        const index = get().legs.findIndex(l => l.id === legId)
+        if (index < 0) return
+        get().pushToast(`经${port.name}接续。口岸内请下车并按现场指示通行，导航分段导出`, 'info')
+        await get().setTransfer(index, port.endpoints)
+      }
     } catch (err) {
       get().pushToast(`算路失败: ${(err as Error).message}`, 'error')
     } finally {
@@ -1939,7 +2089,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const snap = createSnapshot(s)
     const nextWps = s.waypoints.map((w, i) => (i === index ? { ...w, lon, lat, place: undefined, label: undefined } : w))
     const nextLegs = [...s.legs]
-    const jobs = [index - 1, index].filter((i) => i >= 0 && i + 1 < nextWps.length).map((i) => {
+    const jobs = [index - 1, index].filter((i) => i >= 0 && i + 1 < nextWps.length && s.legs[i]?.mode !== 'transfer').map((i) => {
       const [from, to] = [nextWps[i], nextWps[i + 1]]
       const existing = s.legs[i]
       if (existing) cancelLegJob(existing.id)
@@ -1981,12 +2131,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     await Promise.all(jobs.map(async ({ i, id, token, from, to, mode, via, moveEnd, fixed }) => {
       const active = () => isLegJobActive(id, token)
       try {
+        const pendingWrites: Array<() => void> = []
         let resolved: (RouteLeg & { aborted?: boolean }) | undefined
         if (fixed && typeof plannerApi()?.onRouteReviewUpdate !== 'function') {
           const [x, y] = moveEnd ? fixed.coordinates.at(-1)! : fixed.coordinates[0]
           const viaWp = { ...(moveEnd ? from : to), lon: x, lat: y }
           const changed = await computeLeg(moveEnd ? viaWp : from, moveEnd ? to : viaWp,
-            i, i + 1, mode, undefined, id, token, { dragEdit: true })
+            i, i + 1, mode, undefined, id, token, { dragEdit: true, pendingWrites })
           if (changed.aborted || !active()) return
           const joined = joinLegGeometry(moveEnd ? [fixed, changed] : [changed, fixed], mode)
           if (changed.coordinates.length >= 2 && !changed.limitExceededM && !changed.routingIssue &&
@@ -1995,12 +2146,15 @@ export const useAppStore = create<AppState>((set, get) => ({
             if (!isCyclingMode(mode) || combined.distanceM <= ROUTE_LEG_LIMIT_M) resolved = combined
           }
         }
-        const result = resolved ?? await computeLeg(from, to, i, i + 1, mode, via, id, token, { dragEdit: true })
+        if (!resolved) pendingWrites.length = 0
+        const result = checkTransferJoin(nextLegs, i, resolved ??
+          await computeLeg(from, to, i, i + 1, mode, via, id, token, { dragEdit: true, pendingWrites }))
         if (result.aborted || !active()) return
         if (result.isDirectFallback && result.warning) get().pushToast(result.warning, 'warning')
         set((curr) => {
           const li = curr.legs.findIndex((l) => l.id === id)
           if (li === -1) return curr
+          if (!result.isDirectFallback) pendingWrites.forEach(write => write())
           const updated = [...curr.legs]
           updated[li] = { ...result, isPending: undefined, fromIndex: li, toIndex: li + 1 }
           return { legs: updated, cuePoints: syncCueDistances(curr.cuePoints, updated) }
@@ -2028,6 +2182,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     const nextWps = [...s.waypoints]
     const [moved] = nextWps.splice(fromIndex, 1)
     nextWps.splice(toIndex, 0, moved)
+    if (s.legs.some(l => l.mode === 'transfer' && !nextWps.some((w, i) =>
+      w.id === l.fromWaypointId && nextWps[i + 1]?.id === l.toWaypointId))) {
+      s.pushToast(transferEditWarning, 'warning')
+      return
+    }
 
     if (nextWps.length < 2) {
       set({
@@ -2131,6 +2290,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   insertWaypointAtLeg: async (legIndex, lon, lat, label) => {
     const s = get()
     if (legIndex < 0 || legIndex >= s.legs.length) return null
+    if (s.legs[legIndex].mode === 'transfer') {
+      s.pushToast(transferEditWarning, 'warning')
+      return null
+    }
     const snap = createSnapshot(s)
     const existingLeg = s.legs[legIndex]
     const mode = existingLeg.requestedMode ?? existingLeg.mode
@@ -2197,7 +2360,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         isRouting: activeLegTokens.size > 0
       })
       if (isCyclingMode(mode) && typeof plannerApi()?.onRouteReviewUpdate === 'function') {
-        await recomputeLegsBatch(get, set, [legIndex, legIndex + 1], { bypassCache: true })
+        await recomputeLegsBatch(get, set, [legIndex, legIndex + 1])
       }
       return { waypointId: wp.id, index: legIndex + 1 }
     }
@@ -2338,6 +2501,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   removeWaypoint: async (index) => {
     const s = get()
     if (index < 0 || index >= s.waypoints.length) return
+    if (index > 0 && index < s.waypoints.length - 1 &&
+        (s.legs[index - 1].mode === 'transfer' || s.legs[index].mode === 'transfer')) {
+      s.pushToast(transferEditWarning, 'warning')
+      return
+    }
     const snap = createSnapshot(s)
     const nextWps = s.waypoints.filter((_, i) => i !== index)
 
@@ -2456,8 +2624,61 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
+  setTransfer: async (index, endpoints) => {
+    const s = get()
+    const leg = s.legs[index], from = s.waypoints[index], to = s.waypoints[index + 1]
+    if (!leg || !from || !to) return
+    if (leg.viaCoords?.length || leg.mergedBreaks?.length) {
+      s.pushToast('请先清除拖线改道或拆分合并路段，保留原有途经点', 'warning')
+      return
+    }
+    if (!canSetTransfer(leg) || activeLegTokens.has(leg.id)) {
+      s.pushToast('仅未接通且无明确禁行的骑行分段可设置非骑行接续', 'warning')
+      return
+    }
+    const near = (w: RouteWaypoint, p: BendPoint) => fastHaversineMeters(w.lon, w.lat, ...p) <= 2
+    if (endpoints && (endpoints.length !== 2 || endpoints.some(([lon, lat]) =>
+      !Number.isFinite(lon) || !Number.isFinite(lat) || Math.abs(lon) > 180 || Math.abs(lat) > 90) ||
+      near(to, endpoints[0]) || near(from, endpoints[1]) ||
+      fastHaversineMeters(...endpoints[0], ...endpoints[1]) <= 2)) {
+      s.pushToast('请按行进方向选择两个不同的有效接续位置', 'warning')
+      return
+    }
+    cancelLegJob(leg.id)
+    const waypoints = s.waypoints.slice(), legs = s.legs.slice()
+    const middleId = nextLegId('leg_transfer')
+    const point = ([lon, lat]: BendPoint) => ({ id: nextLegId('wp_transfer'), lon, lat })
+    const before = endpoints && !near(from, endpoints[0]) ? point(endpoints[0]) : from
+    const after = endpoints && !near(to, endpoints[1]) ? point(endpoints[1]) : to
+    const middleIndex = index + Number(before !== from)
+    const sides = [
+      ...(before === from ? [] : [buildPendingLeg(nextLegId(), from, before, index, index + 1, leg.mode)]),
+      transferLeg(middleId, before, after, middleIndex),
+      ...(after === to ? [] : [buildPendingLeg(nextLegId(), after, to, middleIndex + 1, middleIndex + 2, leg.mode)])
+    ]
+    waypoints.splice(index + 1, 0, ...[before, after].filter(w => w !== from && w !== to))
+    legs.splice(index, 1, ...sides)
+    const updated = reindexLegs(legs, waypoints)
+    set({ waypoints, legs: updated, cuePoints: syncCueDistances(s.cuePoints, updated),
+      undoStack: [...s.undoStack.slice(-24), createSnapshot(s)], redoStack: [],
+      pendingInsertLegIndex: null, choicePrompt: null, focusedRisk: null, isRouting: activeLegTokens.size > 0 })
+    const riding = sides.filter(l => l.mode !== 'transfer')
+    if (!riding.length) return
+    await recomputeLegsBatch(get, set, riding.map(l => l.fromIndex), { surfaceWarningToast: false })
+    const current = get().legs
+    const at = current.findIndex(l => l.id === middleId)
+    const solved = riding.map(l => current[at + l.fromIndex - middleIndex])
+    if (at < 0 || solved.some((l, i) => l?.id !== riding[i].id)) return
+    const failed = solved.filter(l => !l.isPending && navigationExportIssue([l]))
+    if (failed.length) {
+      const side = failed.length === 2 ? '两侧' : failed[0] === current[at - 1] ? '前段' : '后段'
+      get().pushToast(`接续${side}未接通，请调整路点、重算或撤销`, 'warning')
+    }
+  },
+
   setWaypointMode: async (index, mode) => {
     const s = get()
+    if (mode === 'transfer') return
     const wp = s.waypoints[index]
     if (!wp) return
     if (s.legs[index]) {
@@ -2466,6 +2687,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     if (index !== s.waypoints.length - 1 || wp.nextMode === mode) return
     const waypoints = s.waypoints.map((point, i) => i === index ? { ...point, nextMode: mode } : point)
+    const preference = mode ?? wp.nextMode
+    if (preference && isCyclingMode(preference)) {
+      set({ waypoints, ...nextModeHistory(s, wp.id, mode) })
+      return
+    }
     set({ waypoints, undoStack: [...s.undoStack.slice(-24), createSnapshot(s)], redoStack: [] })
   },
 
@@ -2483,8 +2709,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   updateLegBends: async (leg, via, clearing = false) => {
     const s = get()
-    const index = s.legs.indexOf(leg)
-    if (index < 0 || !isCyclingMode(leg.mode) || leg.isPending || activeLegTokens.has(leg.id)) return
+    const index = currentBendLeg(s.legs, leg)?.fromIndex
+    if (index === undefined || !isCyclingMode(leg.mode) || activeLegTokens.has(leg.id)) return
     if (leg.viaCoords?.some(point => bendOrigins.get(point) === 'stop' && !via.includes(point))) return
     const from = s.waypoints[index], to = s.waypoints[index + 1]
     if (!from || !to) return
@@ -2492,19 +2718,29 @@ export const useAppStore = create<AppState>((set, get) => ({
     const start = points[0], end = points.at(-1)!
 
     const token = beginLegJob(leg.id)
+    const pins = pinSignature(s, leg)
+    const revision = projectRevision
     set({ isRouting: true, activeBendLegId: leg.id })
     const preserveRoute = () => get().pushToast('改道未接通，已保留原路线', 'warning')
     try {
       let retraceM: number | undefined
+      const pendingWrites: Array<() => void> = []
       const result = await computeLeg({ ...from, lon: start[0], lat: start[1] }, { ...to, lon: end[0], lat: end[1] },
         index, index + 1, leg.requestedMode ?? leg.mode, via, leg.id, token, {
-          dragEdit: true, bypassCache: !via.length, onRetrace: meters => { retraceM = (retraceM ?? 0) + meters }
+          dragEdit: true, pendingWrites, originalStops: [from, to], onRetrace: meters => { retraceM = (retraceM ?? 0) + meters }
         })
       if (result.aborted || !isLegJobActive(leg.id, token)) return
+      const active = get()
+      const current = currentBendLeg(active.legs, leg)
+      if (!current || revision !== projectRevision || pins !== pinSignature(active, current)) return
       const roadEndsMatch = leg.isDirectFallback || !via.length || keepsRoadEndpoints(leg.coordinates, result.coordinates)
       const removesProhibitedRoad = result.blockedByProhibition &&
         result.risks?.some((risk) => risk.access === 'prohibited' && affectsPreviousRoad(leg, risk))
-      if (!removesProhibitedRoad && (result.isDirectFallback ? !clearing || !!result.limitExceededM : !roadEndsMatch)) {
+      if (!removesProhibitedRoad && !result.isDirectFallback && !roadEndsMatch) {
+        get().pushToast('改道与原路段端点未接通，已保留原路线', 'warning')
+        return
+      }
+      if (!removesProhibitedRoad && result.isDirectFallback && (!clearing || !!result.limitExceededM)) {
         get().pushToast(bendFailure(result), 'warning')
         return
       }
@@ -2513,8 +2749,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           result.accessRerouted !== 'prohibition' && !result.risks?.some(r => r.access === 'prohibited') &&
           previous.length === remaining.length && previous.every(([x, y], i) =>
             x === remaining[i][0] && y === remaining[i][1])) {
-        if (leg.reviewPending && result.reviewPending) {
-          set(curr => ({ legs: curr.legs.map(item => item === leg ? { ...leg, reviewPending: result.reviewPending } : item) }))
+        if (current.reviewPending && result.reviewPending) {
+          set(curr => ({ legs: curr.legs.map(item => item === current ? { ...current, reviewPending: result.reviewPending } : item) }))
         }
         get().pushToast(retraceM >= 100
           ? `该改道将额外往返约 ${(retraceM / 1000).toFixed(1)} km，已保留原路线`
@@ -2523,8 +2759,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
       if (result.isDirectFallback && result.warning) get().pushToast(result.warning, 'warning')
       set((curr) => {
-        const newIndex = curr.legs.indexOf(leg)
+        const newIndex = curr.legs.indexOf(current)
         if (newIndex < 0) return curr
+        if (!result.isDirectFallback) pendingWrites.forEach(write => write())
         const legs = [...curr.legs]
         legs[newIndex] = { ...result, fromIndex: newIndex, toIndex: newIndex + 1 }
         return { legs, cuePoints: syncCueDistances(curr.cuePoints, legs), focusedRisk: null,
@@ -2539,7 +2776,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   retryLeg: async (legId) => {
     const { legs } = get()
     const index = legs.findIndex((leg) => leg.id === legId)
-    if (index < 0 || activeLegTokens.has(legId)) return
+    if (index < 0 || legs[index].mode === 'transfer' || activeLegTokens.has(legId)) return
     const strategyChange = legs[index].requestedMode ? true : undefined
     if (strategyChange) set({ legs: legs.map((leg, i) => i === index ? { ...leg, strategyIssue: undefined } : leg) })
     await recomputeLegsBatch(get, set, [index], {
@@ -2564,9 +2801,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     const s = get()
     if (legIndex < 0 || legIndex >= s.legs.length) return
     const existing = s.legs[legIndex]
+    if (mode === 'transfer') return get().setTransfer(legIndex)
+    if (existing.mode === 'transfer' && !isCyclingMode(mode)) return
     if (isCyclingMode(existing.mode) && isCyclingMode(mode) && mode !== 'cycle-frontage') {
       if (existing.mode === mode && !existing.requestedMode) return get().retryLeg(existing.id)
-      await changeCyclingStrategy(get, set, [legIndex], mode)
+      await changeCyclingStrategy(get, set, mode, legIndex)
       return
     }
     if (existing.mode === mode) return get().retryLeg(existing.id)
@@ -2587,7 +2826,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     await recomputeLegsBatch(get, set, [legIndex], {
       onlyCycling: false,
       overrideMode: mode,
-      bypassCache: Boolean(existing.review || existing.isDirectFallback || existing.isPending || existing.auditIncomplete || existing.warning),
       toastOnErrorPrefix: '切换模式重算失败'
     })
   },
@@ -2602,6 +2840,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       return false
     }
     const slice = s.legs.slice(startLegIndex, endLegIndex + 1)
+    if (slice.some(leg => leg.mode === 'transfer')) {
+      s.pushToast('非骑行接续不能合并为连续道路', 'warning')
+      return false
+    }
     if (slice.some((leg) => leg.isPending || activeLegTokens.has(leg.id) || leg.isDirectFallback || leg.requestedMode)) {
       s.pushToast('请先完成所选分段的算路或重试直连段', 'warning')
       return false
@@ -2657,7 +2899,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       redoStack: []
     })
     if (isCyclingMode(mode) && !mergedLeg.mergedBreaks && typeof plannerApi()?.onRouteReviewUpdate === 'function') {
-      void recomputeLegsBatch(get, set, [startLegIndex], { bypassCache: true })
+      void recomputeLegsBatch(get, set, [startLegIndex])
     }
     return true
   },
@@ -2860,16 +3102,16 @@ export const useAppStore = create<AppState>((set, get) => ({
   undoPlanner: () => {
     const s = get()
     if (s.undoStack.length === 0) return
+    const prev = s.undoStack[s.undoStack.length - 1]
+    const currSnap = createSnapshot(s, !!prev.passagePreferences)
     clearAllLegJobs()
     void stopEngineRoute()
-    const prev = s.undoStack[s.undoStack.length - 1]
-    const currSnap = createSnapshot(s)
     set({
+      passagePreferences: prev.passagePreferences ?? s.passagePreferences,
       waypoints: prev.waypoints,
       legs: prev.legs,
       cuePoints: syncCueDistances(prev.cuePoints, prev.legs),
       routeName: prev.routeName,
-      defaultRoutingMode: prev.defaultRoutingMode,
       undoStack: s.undoStack.slice(0, -1),
       redoStack: [...s.redoStack, currSnap],
       focusedRisk: null,
@@ -2881,16 +3123,16 @@ export const useAppStore = create<AppState>((set, get) => ({
   redoPlanner: () => {
     const s = get()
     if (s.redoStack.length === 0) return
+    const next = s.redoStack[s.redoStack.length - 1]
+    const currSnap = createSnapshot(s, !!next.passagePreferences)
     clearAllLegJobs()
     void stopEngineRoute()
-    const next = s.redoStack[s.redoStack.length - 1]
-    const currSnap = createSnapshot(s)
     set({
+      passagePreferences: next.passagePreferences ?? s.passagePreferences,
       waypoints: next.waypoints,
       legs: next.legs,
       cuePoints: syncCueDistances(next.cuePoints, next.legs),
       routeName: next.routeName,
-      defaultRoutingMode: next.defaultRoutingMode,
       redoStack: s.redoStack.slice(0, -1),
       undoStack: [...s.undoStack, currSnap],
       focusedRisk: null,
@@ -2975,8 +3217,16 @@ function joinSelectedProviderStops(legs: RouteLeg[]) {
 // A single structural guard also covers undo/redo, reindex, project or privacy
 // changes, an alternative chosen by the rider and future editor entry points.
 useAppStore.subscribe((state, prev) => {
+  const preferencesChanged = state.passagePreferences !== prev.passagePreferences
+  if (preferencesChanged) {
+    try {
+      getStorage()?.setItem(PASSAGE_PREFS_KEY, JSON.stringify(state.passagePreferences))
+    } catch {
+      state.pushToast('通行偏好仅本次生效，未能写入本机设置', 'warning')
+    }
+  }
   if (state.legs === prev.legs && state.waypoints === prev.waypoints && state.nogoPoints === prev.nogoPoints &&
-      state.amapKey === prev.amapKey && state.project === prev.project) return
+      state.amapKey === prev.amapKey && state.project === prev.project && !preferencesChanged) return
   if (state.legs !== prev.legs) {
     const joined = joinSelectedProviderStops(state.legs)
     if (joined) useAppStore.setState({ legs: joined, cuePoints: syncCueDistances(state.cuePoints, joined) })
@@ -2987,11 +3237,11 @@ useAppStore.subscribe((state, prev) => {
   }
   for (const [id, job] of reviews) {
     if (isLegJobActive(id, job.id.legRevision)) {
-      if (job.id.projectRevision !== projectRevision || state.amapKey !== prev.amapKey || state.nogoPoints !== prev.nogoPoints) {
+      const inputChanged = preferencesChanged || state.amapKey !== prev.amapKey || state.nogoPoints !== prev.nogoPoints
+      if (job.id.projectRevision !== projectRevision || inputChanged) {
         // A footprint edit can advance the project revision while an unrelated
         // foreground solve is running. Drop its review, not its primary route.
         // Opening a project or changing privacy already cancels both in main.
-        const inputChanged = state.amapKey !== prev.amapKey || state.nogoPoints !== prev.nogoPoints
         forgetReview(id, inputChanged || job.handedOff)
       }
       continue

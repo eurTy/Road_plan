@@ -70,11 +70,14 @@ describe('online BRouter and bundled fallback', () => {
     const deliberate = await service.route(visits, 'cycle-shortest')
     expect(deliberate.coordinates).toHaveLength(5)
     expect(deliberate.removedShapeIndices).toBeUndefined()
+    expect(requests).toHaveLength(3)
+    requests.length = 0
     const cleaned = await service.route(visits, 'cycle-shortest', { shapeIndices: [0], dragEdit: true })
     expect(cleaned.removedShapeIndices).toEqual([0])
     expect(cleaned.coordinates).toEqual([[...points[0], 50], [9.005, 49.6, 50], [...points[1], 50]])
-    expect(requests).toHaveLength(3)
-    expect(requests[2]).not.toContain('49.602')
+    expect(requests).toHaveLength(4)
+    expect(requests.slice(0, 3).every(p => p.includes('49.602'))).toBe(true)
+    expect(requests[3]).not.toContain('49.602')
   })
 
   it.each([
@@ -108,6 +111,57 @@ describe('online BRouter and bundled fallback', () => {
       p.get('profile:roadplan_strategy') === '2')).toBe(true)
     expect(network).not.toHaveBeenCalled()
     expect(download).not.toHaveBeenCalled()
+  })
+
+  it.each(['online', 'local'])('reuses only matching %s graph replies between strategies and never repeats the BRF upload', async engine => {
+    const queries: URLSearchParams[] = []
+    const solve = (url: string) => {
+      const p = new URL(url).searchParams
+      queries.push(p)
+      return road(p.get('profile:roadplan_strategy') === '0' ? 80 : p.has('profile:roadplan_strategy') ? 70 : 60)
+    }
+    vi.spyOn(BRouterTileCache.prototype, 'has').mockResolvedValue(true)
+    vi.spyOn(net, 'onlineNetworkAvailable').mockReturnValue(engine === 'online')
+    vi.spyOn(localRuntime, 'localHttp').mockImplementation(async url => solve(url))
+    const graph = vi.spyOn(net, 'fetchWithProxy').mockImplementation(async (url, init) =>
+      init?.method === 'POST' ? receipt(url, init) : solve(url))
+    const args = { requestKey: 'seg', reviewContext: { projectRevision: 2, legRevision: 1, legId: 'a', inputHash: 'a' } }
+    const change = { ...args, strategyChange: true as const }
+    const route = (mode: 'cycle-main' | 'cycle-low-climb' | 'cycle-shortest', options: Parameters<typeof service.route>[2]) =>
+      service.route(points, mode, options, undefined, [], undefined, vi.fn())
+    await route('cycle-main', args)
+    expect(queries).toHaveLength(2)
+    expect((await route('cycle-low-climb', change)).ascentM).toBe(10)
+    expect(queries).toHaveLength(3)
+    expect(queries[2].get('profile:roadplan_strategy')).toBe('2')
+    await route('cycle-shortest', change)
+    await route('cycle-low-climb', change)
+    expect(queries).toHaveLength(3)
+    await route('cycle-low-climb', { ...change, passagePreferences: { river: 'ferry', mountain: 'tunnel' } })
+    expect(queries).toHaveLength(6)
+    for (const query of queries.slice(3)) {
+      expect(query.get('profile:roadplan_ferry_pref')).toBe('20')
+      expect(query.get('profile:roadplan_tunnel_pref')).toBe('100')
+    }
+    await route('cycle-low-climb', { ...change, reviewContext: { ...args.reviewContext, projectRevision: 3 } })
+    expect(queries).toHaveLength(9)
+    await route('cycle-main', args)
+    expect(queries).toHaveLength(11)
+    expect(graph.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(engine === 'online' ? 2 : 0)
+  })
+
+  it('never reports a cached baseline alone as a successful change when the required strategy fails', async () => {
+    const engine = new BRouterService(directory, 'resources/profiles')
+    let offline = false
+    vi.spyOn(net, 'fetchWithProxy').mockImplementation(async (url, init) => {
+      if (init?.method === 'POST') return receipt(url, init)
+      return offline ? new Response('overload', { status: 503 }) : road(77)
+    })
+    const args = { requestKey: 'switch', reviewContext: { projectRevision: 3, legRevision: 1, legId: 'leg', inputHash: 'a' } }
+    await engine.route(points, 'cycle-main', args, undefined, [], undefined, vi.fn())
+    offline = true
+    const result = await engine.route(points, 'cycle-low-climb', { ...args, strategyChange: true }, undefined, [], undefined, vi.fn())
+    expect(result.transientFailure).toBe(true)
   })
 
   it('uses the uploaded custom profile in an uncached region, reuses its SHA-256 and downloads zero tiles', async () => {

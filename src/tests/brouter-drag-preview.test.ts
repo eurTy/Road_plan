@@ -38,6 +38,55 @@ function local() {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers() })
 
 describe('local-only progressive route previews', () => {
+  it.each(['main','climb'] as const)('compares physical lengths even when the %s profile beats the distance script', async winner => {
+    const { service, http, external } = local()
+    const short: Coord = [115.14, 28.001, 30]
+    const other: Coord = [115.14, 28.003, 15]
+    http.mockImplementation(async url => {
+      const q = new URL(url).searchParams
+      const key = q.get('profile') === 'cycling-main-road' ? 'main' :
+        q.get('profile:roadplan_strategy') === '2' ? 'climb' : 'base'
+      return response([[...stops[0], 10], key === winner ? short : other, [...stops[1], 10]])
+    })
+    const routes = []
+    for (const mode of ['cycle-low-climb', 'cycle-shortest', 'cycle-main'] as const) {
+      routes.push(await service.route(stops, mode, { onlineFallback:'never' }, undefined, privateStart()))
+    }
+    const [low, nearest, main] = routes
+    expect(nearest.coordinates[1]).toEqual(short)
+    expect(nearest.distanceM).toBeLessThanOrEqual(Math.min(low.distanceM, main.distanceM))
+    expect(low.ascentM).toBeLessThanOrEqual(Math.min(nearest.ascentM, main.ascentM))
+    const precise = await service.previewLegs([{ mode:'cycle-shortest', waypoints:stops, precise:true }])
+    expect(precise.segments[0].coordinates).toEqual(nearest.coordinates)
+    expect(external).not.toHaveBeenCalled()
+  })
+
+  it('reuses a flatter main-road option for a private low-climb leg and passes preferences through both previews', async () => {
+    const { service, http, external, ensure, nationalRoads } = local()
+    const passagePreferences = { river: 'ferry', mountain: 'pass' } as const
+    http.mockImplementation(async url => {
+      const q = new URL(url).searchParams
+      const mid: Coord = q.get('profile') === 'cycling-main-road' ? [115.14, 28.0125, 75] :
+        q.get('profile:roadplan_strategy') === '2' ? [115.14, 28.002, 78] : [115.14, 28, 80]
+      return response([[...stops[0], 10], mid, [...stops[1], 10]])
+    })
+    const mode = 'cycle-low-climb'
+    const options = { passagePreferences, privacyZones: privateStart() }
+    await service.previewLegs([{ mode, waypoints: stops }], options)
+    const precise = await service.previewLegs([{ mode, waypoints: stops, precise: true }], options)
+    const formal = await service.route(stops, mode, { passagePreferences }, undefined, privateStart())
+    expect(formal.coordinates[1]).toEqual([115.14, 28.0125, 75])
+    expect(precise.segments[0].coordinates).toEqual(formal.coordinates)
+    for (const [url] of http.mock.calls) {
+      const q = new URL(url).searchParams
+      expect(q.get('profile:roadplan_ferry_pref')).toBe('20')
+      expect(q.get('profile:roadplan_tunnel_pref')).toBe('200')
+    }
+    expect(external).not.toHaveBeenCalled()
+    expect(ensure).not.toHaveBeenCalled()
+    expect(nationalRoads).not.toHaveBeenCalled()
+  })
+
   it.each(['cycle-main', 'cycle-low-climb', 'cycle-shortest'] as const)(
     'matches the selected formal route and its snaps for %s', async mode => {
       const { service, http, external, ensure, touch, nationalRoads } = local()
@@ -113,7 +162,11 @@ describe('local-only progressive route previews', () => {
     expect(fast.retrace?.extraM).toBeCloseTo(4448, -1)
     expect(precise.retrace?.extraM).toBeCloseTo(fast.retrace!.extraM)
     expect(precise.segments[0].coordinates).toHaveLength(5)
-    expect(http).toHaveBeenCalledTimes(3)
+    expect(http).toHaveBeenCalledTimes(5)
+    const preciseQueries = http.mock.calls.slice(2).map(([url]) => new URL(url).searchParams)
+    expect(new Set(preciseQueries.map(q => q.get('lonlats'))).size).toBe(1)
+    expect(preciseQueries.map(q => q.get('profile:roadplan_strategy') ?? q.get('profile')).sort())
+      .toEqual(['0', '2', 'cycling-main-road'])
   })
 
   it('cancels speculative work and leaves a slot for a new formal leg while Java finishes reading', async () => {

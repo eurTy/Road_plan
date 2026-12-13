@@ -238,7 +238,7 @@ function buildTerrainGroundLayers(hasDem: boolean, hasContours: boolean): maplib
       source: 'terrain-dem',
       minzoom: 6,
       paint: {
-        'hillshade-exaggeration': 0.42,
+        'hillshade-exaggeration': 0.30,
         'hillshade-shadow-color': '#3f3528',
         'hillshade-highlight-color': '#ffffff',
         'hillshade-accent-color': '#524434'
@@ -247,27 +247,25 @@ function buildTerrainGroundLayers(hasDem: boolean, hasContours: boolean): maplib
   }
 
   if (hasContours) {
+    const weight = (major: number, minor: number): maplibregl.ExpressionSpecification =>
+      ['case', ['>', ['get', 'level'], 0], major, minor]
     layers.push({
       id: 'contour-lines',
       type: 'line',
       source: 'contour-source',
       'source-layer': 'contours',
       minzoom: 10,
+      layout: { 'line-join': 'round' },
       paint: {
         'line-color': ['case', ['>', ['get', 'level'], 0], '#78552b', '#9a7b56'],
-        'line-width': ['case', ['>', ['get', 'level'], 0], 1.4, 0.8],
-        'line-opacity': ['case', ['>', ['get', 'level'], 0], 0.72, 0.48]
+        'line-width': ['interpolate', ['linear'], ['zoom'],
+          10, weight(0.85, 0.48), 14, weight(1, 0.6), 16, weight(1.3, 0.8)],
+        'line-opacity': ['interpolate', ['linear'], ['zoom'],
+          10, weight(0.42, 0.18), 14, weight(0.52, 0.26), 16, weight(0.68, 0.42)]
       }
     })
-  }
-
-  return layers
-}
-
-function buildContourLabelLayers(hasContours: boolean): maplibregl.LayerSpecification[] {
-  if (!hasContours) return []
-  return [
-    {
+    // Mask labels and lines together under water, preserving real zero and negative contours on land.
+    layers.push({
       id: 'contour-labels',
       type: 'symbol',
       source: 'contour-source',
@@ -276,8 +274,9 @@ function buildContourLabelLayers(hasContours: boolean): maplibregl.LayerSpecific
       filter: ['>', ['get', 'level'], 0],
       layout: {
         'symbol-placement': 'line',
+        'symbol-spacing': 420,
         'text-size': 10,
-        'text-field': ['concat', ['number-format', ['get', 'ele'], {}], 'm'],
+        'text-field': ['concat', ['to-string', ['get', 'ele']], ' m'],
         'text-font': ['Noto Sans Regular'],
         'text-padding': 16
       },
@@ -286,8 +285,9 @@ function buildContourLabelLayers(hasContours: boolean): maplibregl.LayerSpecific
         'text-halo-color': '#fffdf7',
         'text-halo-width': 1.5
       }
-    }
-  ]
+    })
+  }
+  return layers
 }
 
 function buildHeatmapLayers(
@@ -813,10 +813,7 @@ export function buildStyleForBasemap(opts: UnifiedStyleOptions): maplibregl.Styl
   if (initialBasemapId === 'cyclosm') {
     const bright = brightRaw as unknown as maplibregl.StyleSpecification
     const localizedBright = localizeStyleLayers(bright.layers)
-    const groundTerrainLayers = buildTerrainGroundLayers(hasDem, hasContours)
-    const withTerrainGround = insertLayersBeforeWater(localizedBright, groundTerrainLayers)
     const cyclosmLayers: maplibregl.LayerSpecification[] = [
-      ...buildContourLabelLayers(hasContours),
       {
         id: 'cyclosm-dedicated-cycleway',
         type: 'line',
@@ -843,6 +840,8 @@ export function buildStyleForBasemap(opts: UnifiedStyleOptions): maplibregl.Styl
       },
       ...heatmapLayers
     ]
+    const withCycleways = insertLayersBeforeFirstSymbol(localizedBright, cyclosmLayers)
+    const withTerrain = insertLayersBeforeWater(withCycleways, buildTerrainGroundLayers(hasDem, hasContours))
     return {
       version: 8,
       sprite: bright.sprite,
@@ -852,7 +851,7 @@ export function buildStyleForBasemap(opts: UnifiedStyleOptions): maplibregl.Styl
         ...terrainSources,
         ...wbSources
       },
-      layers: [...insertLayersBeforeFirstSymbol(withTerrainGround, cyclosmLayers), ...overlayLayers]
+      layers: [...withTerrain, ...overlayLayers]
     }
   }
 

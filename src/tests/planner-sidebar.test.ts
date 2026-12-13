@@ -5,7 +5,7 @@ import type { RouteLeg } from '../shared/types'
 
 const state = vi.hoisted(() => ({ legs: [] as RouteLeg[] }))
 vi.mock('../renderer/src/store/useAppStore', async (importOriginal) => {
-  const { useAppStore, selectMeasuredLegs, hasEditableBends } = await importOriginal<typeof import('../renderer/src/store/useAppStore')>()
+  const { useAppStore, ...actions } = await importOriginal<typeof import('../renderer/src/store/useAppStore')>()
   const store = {
     ...useAppStore.getInitialState(),
     project: { privacyZones: [] },
@@ -14,7 +14,7 @@ vi.mock('../renderer/src/store/useAppStore', async (importOriginal) => {
       { id: 'b', lat: 35.065, lon: 118.335, place: { title: '客家圍 Hak Ka Wai', subtitle: '中国 · 香港 Hong Kong 北區 North District' } }
     ]
   }
-  return { selectMeasuredLegs, hasEditableBends, useAppStore: Object.assign(
+  return { ...actions, useAppStore: Object.assign(
     (select: (s: unknown) => unknown) => select({ ...store, ...state }), { getState: () => store }) }
 })
 
@@ -34,6 +34,14 @@ it('labels a failed route with only endpoint placeholders as unconnected', async
   expect(html).toContain('无可骑路线')
   expect(html).toContain('未接通 1 段')
   expect(html).not.toContain('直连 1 段')
+  expect(html).toContain('两点间推行 / 换乘')
+})
+
+it('shows a transfer as an informational break without a failed-route notice or auto retry', async () => {
+  const html = await sidebar({ mode: 'transfer', coordinates: [], distanceM: 0 })
+  expect(html).toContain('非骑行接续')
+  expect(html).toContain('改回骑行')
+  expect(html).not.toMatch(/未接通|无可骑路线|retry-leg-0/)
 })
 
 it('allows clearing editable bends but hides the action for absorbed stops alone', async () => {

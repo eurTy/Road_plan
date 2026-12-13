@@ -16,8 +16,13 @@ public final class BrfExpressionProbe {
     File profile = new File(args[1]);
     way.setForeignContext(node);
     node.setForeignContext(way);
-    way.parseFile(profile, "global");
-    node.parseFile(profile, "global");
+    var parameters = new java.util.LinkedHashMap<String, String>();
+    for (int i = 2; i < args.length; i++) {
+      String[] pair = args[i].split("=", 2);
+      parameters.put(pair[0], pair[1]);
+    }
+    way.parseFile(profile, "global", parameters);
+    node.parseFile(profile, "global", parameters);
     BufferedReader lines = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
     for (String line; (line = lines.readLine()) != null;) {
       String[] fields = line.split("\t", -1);
@@ -36,7 +41,8 @@ public final class BrfExpressionProbe {
           Float.toString(context.getVariableValue("is_unpaved_way", -1)),
           Float.toString(context.getVariableValue("is_motor_tunnel", -1)),
           Float.toString(context.getVariableValue("elevationbufferreduce", -1)),
-          Float.toString(context.getVariableValue("is_motor_trunk", -1))));
+          Float.toString(context.getVariableValue("is_motor_trunk", -1)),
+          Float.toString(isNode ? 0 : way.getInitialcost())));
     }
   }
 }

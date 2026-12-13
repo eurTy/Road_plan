@@ -1,4 +1,4 @@
-import { validateStyleMin } from '@maplibre/maplibre-gl-style-spec'
+import { createExpression, validateStyleMin } from '@maplibre/maplibre-gl-style-spec'
 import { describe, expect, it } from 'vitest'
 import {
   buildUnifiedMapStyle,
@@ -47,6 +47,8 @@ describe('Map Style Validation & Global Bilingual Localization Rules', () => {
         expect(contourIdx).toBeGreaterThan(hillshadeIdx)
         expect(contourIdx).toBeLessThan(waterIdx)
       } else {
+        expect(style.sources['contour-source']).toBeUndefined()
+        expect(style.sources['terrain-dem']).toBeUndefined()
         expect(layerIds.has('terrain-hillshade')).toBe(false)
         expect(layerIds.has('contour-lines')).toBe(false)
         expect(layerIds.has('contour-labels')).toBe(false)
@@ -56,6 +58,26 @@ describe('Map Style Validation & Global Bilingual Localization Rules', () => {
     expect(counts.cyclosm).toBeGreaterThan(80)
     expect(counts['strava-heatmap']).toBeGreaterThan(50)
     expect(counts['esri-sat']).toBeGreaterThan(15)
+  })
+
+  it('masks both contours and labels under water while leaving cycling overlays above roads', () => {
+    const { layers } = buildUnifiedMapStyle({
+      initialBasemapId: 'cyclosm', customTileUrl: '', heatmapTileUrl: '', showHeatmapOverlay: true,
+      contourTilesUrl: 'dem-contour://{z}/{x}/{y}'
+    })
+    const ids = layers.map(layer => layer.id)
+    const order = ['contour-lines', 'contour-labels', 'waterway_tunnel', 'water', 'highway-primary', 'cyclosm-dedicated-cycleway']
+    expect(ids.filter(id => order.includes(id))).toEqual(order)
+    const labels = layers.find(layer => layer.id === 'contour-labels')
+    if (labels?.type !== 'symbol') throw Error('Missing contour labels')
+    const passes = createExpression(labels.filter, 'filter')
+    const label = createExpression(labels.layout?.['text-field'], 'text-field')
+    if (passes.result !== 'success' || label.result !== 'success') throw Error('Invalid contour expressions')
+    for (const ele of [-100, 0, 100, 1550]) {
+      const line = { type: 'LineString' as const, properties: { level: 1, ele } }
+      expect(passes.value.evaluate({ zoom: 14 }, line)).toBe(true)
+      expect(label.value.evaluate({ zoom: 14 }, line)).toBe(`${ele} m`)
+    }
   })
 
   it('classifies China vs foreign cities accurately in CHINA_LABEL_POLYGON', () => {

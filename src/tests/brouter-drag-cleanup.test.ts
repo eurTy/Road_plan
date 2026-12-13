@@ -36,6 +36,24 @@ function localGraph(geometry: (pins: string) => Point[]) {
 afterEach(() => vi.restoreAllMocks())
 
 describe('formal drag cleanup before the 250 km cap', () => {
+  it('never accepts a distant dynamic snap to the old road in place of a hidden drag point', async () => {
+    const service = new BRouterService('drag-cleanup-fixture', 'resources/profiles')
+    Object.assign(service, { localRunning: true })
+    const pins = [start, p(115412, 1500), end]
+    const road = [start, fork, end]
+    vi.spyOn(net, 'fetchWithProxy').mockImplementation(async () => Response.json({ features: [
+      { type: 'Feature', geometry: { type: 'LineString', coordinates: road.map(([x, y]) => [x, y, 30]) },
+        properties: { 'track-length': computeGeodesicLengthMeters(road),
+          messages: [[], [Math.round(end[0] * 1e6), 0, 30, 232879, 0, 0, 0, 0, 0, 'highway=secondary bicycle=yes']] } },
+      ...pins.map(coordinates => ({ type: 'Feature', geometry: { type: 'Point', coordinates }, properties: { type: 'via' } }))
+    ] }))
+    const manual = await service.route(pins, 'cycle-shortest', drag)
+    expect(manual.source).toBe('local-brouter')
+    expect(Number(manual.warning?.match(/约 (\d+) 米/)?.[1])).toBeCloseTo(1500, -1)
+    const shape = await service.route(pins, 'cycle-shortest', { ...drag, shapeIndices: [0] })
+    expect(shape).toMatchObject({ source: 'direct', coordinates: [], routingIssue: { code: 'no-nearby-road', stop: 2 } })
+  })
+
   it.each(['cycle-shortest', 'cycle-main', 'cycle-low-climb'] as const)(
     're-solves 276.92 km as 232.88 km in %s even when the drag chain itself exceeds 250 km', async mode => {
       const pins = [start, fork, tip, end]
@@ -68,7 +86,8 @@ describe('formal drag cleanup before the 250 km cap', () => {
     const result = await service.route(pins, 'cycle-shortest', { ...drag, shapeIndices: [0, 1] })
     expect(result).toMatchObject({ removedShapeIndices: [1], limitKind: 'routed', coordinates: [],
       limitExceededM: Math.round(computeGeodesicLengthMeters(road)) })
-    expect(chains()).toEqual([format(pins), format([start, fork, end])])
+    const cleaned = format([start, fork, end])
+    expect(chains()).toEqual([format(pins), cleaned, cleaned, cleaned])
   })
 
   it('leaves a deliberate return at a mandatory stop intact, with the routed limit still enforced', async () => {

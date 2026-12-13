@@ -53,11 +53,12 @@ describe('BRouter structure review', () => {
     const pins: [number,number][] = [[110,30.5],[112.2,30.5]]
     const shapes: string[] = []
     vi.spyOn(netFetch,'fetchWithProxy').mockImplementation(async (address, init) => {
-      if (init?.method === 'POST') return Response.json({ profileid:'custom_distance' })
+      if (init?.method === 'POST') return Response.json({ profileid:
+        String(init.body).includes('assign roadplan_strategy') ? 'custom_distance' : 'custom_main' })
       const params = new URL(address).searchParams
       const low = params.get('profile:roadplan_strategy') === '2'
       const avoid = params.has('nogos')
-      shapes.push((low ? 'low' : 'short') + (avoid ? '-bypass' : ''))
+      shapes.push((params.get('profile') === 'custom_main' ? 'main' : low ? 'low' : 'short') + (avoid ? '-bypass' : ''))
       const h = low ? 50 : 900, y = low ? 30.655 : 30.5
       const coords: Coord[] = [[...pins[0],20],[110.5,y,h],[110.52,y,h],[111.08,30.5,20],
         [111.09,avoid ? 30.503 : 30.5,20],[111.10,avoid ? 30.503 : 30.5,20],[111.11,30.5,20],[...pins[1],20]]
@@ -67,7 +68,7 @@ describe('BRouter structure review', () => {
       return Response.json({features:[{geometry:{type:'LineString',coordinates:coords},properties:{messages}}]})
     })
     const result = await service.route(pins,'cycle-low-climb',{},undefined,[])
-    expect(shapes.sort()).toEqual(['low','low-bypass','short','short-bypass'])
+    expect(shapes.sort()).toEqual(['low','low-bypass','main','main-bypass','short','short-bypass'])
     expect(result.distanceM - result.strategyEvaluation!.baselineDistanceM).toBeGreaterThan(5000)
     expect(result.strategyEvaluation?.climbBenefitM).toBeGreaterThan(0)
     expect(result.ascentM).toBeLessThan(100)
@@ -80,7 +81,7 @@ describe('BRouter structure review', () => {
   const stops: [number, number][] = [[111.200, 30.5], [111.221, 30.5]]
   const through: Coord[] = [[...stops[0], 25], [111.205, 30.5, 26], [111.216, 30.5, 27], [...stops[1], 29]]
   const surface: Coord[] = [through[0], [111.205, 30.509, 39], [111.216, 30.509, 45], through[3]]
-  function tunnelFixture(alternate: 'profile' | 'nogo' | 'none' | 'too far' | '2D', missingTile?: string) {
+  function tunnelFixture(alternate: 'profile' | 'nogo' | 'distance-nogo' | 'none' | 'too far' | '2D', missingTile?: string) {
     const service = new BRouterService(os.tmpdir(), path.resolve('resources', 'profiles'))
     Object.assign(service, { localRunning: true })
     const fetch = vi.spyOn(netFetch, 'fetchWithProxy').mockImplementation(async (address) => {
@@ -99,7 +100,8 @@ describe('BRouter structure review', () => {
       let line: Coord[] = through
       if (!full) line = points.map(([x,y]) => [x,y,25])
       else if ((alternate === 'profile' && alternateProfile && !excluded) ||
-          (alternate !== 'profile' && alternate !== 'none' && excluded)) {
+          (alternate !== 'profile' && alternate !== 'none' && excluded &&
+            (alternate !== 'distance-nogo' || url.searchParams.get('profile:roadplan_strategy') === '0'))) {
         line = alternate === 'too far' ? [surface[0], [111.21,30.55,35], surface[3]] :
           alternate === '2D' ? surface.map(([x,y]) => [x,y]) : surface
       }
@@ -112,12 +114,21 @@ describe('BRouter structure review', () => {
 
   it.each(['cycle-main', 'cycle-low-climb', 'cycle-shortest'] as const)('prefers a complete exposed-tunnel bypass above the ordinary distance cap for %s', async (mode) => {
     const { service } = tunnelFixture('nogo')
-    const result = await service.route(stops, mode, { onlineFallback: 'never' })
+    const result = await service.route(stops, mode, { onlineFallback: 'never', passagePreferences: { river: 'ferry', mountain: 'tunnel' } })
     expect(result.coordinates).toEqual(surface)
     expect(result.source).toBe('local-brouter')
     expect(result.distanceM).toBeGreaterThan(result.strategyEvaluation!.baselineDistanceM * 1.08)
     expect(result.auditIncomplete).toBeFalsy()
     expect(result.ascentM).toBeGreaterThan(0)
+  })
+
+  it('keeps the baseline tunnel exclusion on its own profile across all three modes', async () => {
+    const { service } = tunnelFixture('distance-nogo')
+    for (const mode of ['cycle-low-climb', 'cycle-shortest', 'cycle-main'] as const) {
+      const result = await service.route(stops, mode, { onlineFallback: 'never' })
+      expect(result.coordinates).toEqual(surface)
+      expect(result.strategyEvaluation?.mode).toBe(mode)
+    }
   })
 
   it.each(['profile', 'nogo'] as const)('chooses the audited 3D %s detour ahead of the signed 2D provider route', async (alternate) => {

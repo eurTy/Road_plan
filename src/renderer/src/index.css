@@ -133,7 +133,6 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
     z-index: 41;
     display: flex;
     -webkit-app-region: no-drag;
-    animation: glass-in 120ms ease-out;
   }
   .window-controls button {
     display: grid;
@@ -476,6 +475,20 @@ html[data-theme="dark"] .maplibregl-ctrl-top-right button:has(.maplibregl-ctrl-i
   filter: drop-shadow(0 1px 1px rgb(0 0 0 / 65%));
 }
 html[data-theme="dark"] .search-island .text-workspace { text-shadow: none; }
+html[data-theme="dark"] .routing-dialog {
+  --slot: rgb(234 248 249 / 9%);
+  --color-line: rgb(240 250 255 / 14%);
+}
+html[data-theme="dark"] .routing-dialog .ui-segmented > button[aria-pressed=true] {
+  background: rgb(116 190 176 / 34%);
+  box-shadow: inset 0 0 0 1px rgb(214 255 245 / 40%), 0 1px 4px rgb(16 56 58 / 12%);
+  color: white;
+}
+html[data-theme="dark"] .routing-dialog :is(input:not([type=checkbox]), select) {
+  background-color: rgb(222 240 245 / 13%);
+  border-color: rgb(235 250 255 / 25%);
+}
+html[data-theme="dark"] .routing-dialog input::placeholder { color: rgb(245 251 255 / 82%); }
 
 /* Only the handle captures dragging. Inputs, links and the compass keep their gestures. */
 [data-move-handle]:not(:disabled) {
@@ -556,4 +569,37 @@ html[data-theme="dark"] .search-island .text-workspace { text-shadow: none; }
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+.map-activity {
+  position: absolute;
+  top: 4px;
+  left: var(--map-left);
+  right: 12px;
+  margin-inline: auto;
+  width: min(168px, 22vw);
+  height: 2px;
+  z-index: 5;
+  pointer-events: none;
+  border-radius: 99px;
+  overflow: hidden;
+  background: var(--slot);
+  box-shadow: 0 0 0 1px var(--map-rim);
+}
+.map-activity::before {
+  content: '';
+  display: block;
+  width: 44%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-accent);
+  opacity: .85;
+  transform: translateX(64%);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .map-activity::before { animation: map-sweep 1s ease-in-out alternate infinite; }
+}
+@keyframes map-sweep {
+  from { transform: translateX(0); }
+  to { transform: translateX(127%); }
 }

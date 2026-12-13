@@ -22,7 +22,12 @@ export function WindowControls() {
       if (visible) {
         if (event.clientY > 56) timer ??= window.setTimeout(hide, 200)
         else cancel()
-      } else if (event.clientY <= 12 && !event.buttons && event.pointerType !== 'touch') {
+      } else if (event.buttons || event.pointerType === 'touch') {
+        cancel()
+      } else if (event.clientX >= window.innerWidth - 144 && event.clientY <= 32) {
+        cancel()
+        setVisible(true)
+      } else if (event.clientY <= 12) {
         timer ??= window.setTimeout(() => setVisible(true), EDGE_DWELL_MS)
       } else cancel()
     }
@@ -30,12 +35,14 @@ export function WindowControls() {
       if (!(event.target instanceof Element && event.target.closest('.window-controls'))) hide()
     }
     window.addEventListener('pointermove', track, true)
+    document.documentElement.addEventListener('pointerenter', track)
     window.addEventListener('pointerdown', down, true)
     document.documentElement.addEventListener('pointerleave', hide)
     window.addEventListener('blur', hide)
     return () => {
       cancel()
       window.removeEventListener('pointermove', track, true)
+      document.documentElement.removeEventListener('pointerenter', track)
       window.removeEventListener('pointerdown', down, true)
       document.documentElement.removeEventListener('pointerleave', hide)
       window.removeEventListener('blur', hide)

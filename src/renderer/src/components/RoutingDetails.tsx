@@ -1,9 +1,10 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { ChevronDown } from 'lucide-react'
 import { ferryStatus } from '@shared/route-ferry'
+import { isCyclingMode } from '@shared/route-choices'
 import type { BRouterOnlineCheck, BRouterProbe, BRouterTarget, LocalRoutingStatus, RouteLeg, RouteRiskSegment } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
-import { resultLabels, time } from '../store/routing-log'
+import { passageLabels, resultLabels, time } from '../store/routing-log'
 import { hasProviderReview } from './RouteReviewCard'
 
 export function LegRouteSource({ leg, index, risks = leg.risks ?? [], children }: {
@@ -40,6 +41,36 @@ export function RoutingPreference() {
       <option value="local">本地优先</option>
     </select>
   </label>
+}
+
+export function PassageSettings() {
+  const saved = useAppStore(s => s.passagePreferences)
+  const save = useAppStore(s => s.setPassagePreferences)
+  const hasCycling = useAppStore(s => s.legs.some(leg => isCyclingMode(leg.mode)))
+  const [draft, setDraft] = useState(saved)
+  useEffect(() => setDraft(saved), [saved])
+  const changed = draft.river !== saved.river || draft.mountain !== saved.mountain
+  return <section className="space-y-2 rounded-lg border border-line bg-panel p-3 text-ink" data-testid="passage-settings">
+    <div className="flex items-center justify-between gap-2">
+      <h3 className="font-medium">全局通行偏好</h3>
+      <button type="button" disabled={!changed} onClick={() => void save(draft)}
+        className="ui-key rounded-md bg-panel px-2.5 py-1 hover:bg-hover disabled:opacity-50">
+        {hasCycling ? '保存并重算' : '保存偏好'}
+      </button>
+    </div>
+    {(['river', 'mountain'] as const).map(key => {
+      const title = key === 'river' ? '跨河偏好' : '穿山偏好'
+      return <div key={key} className="flex items-center gap-3">
+        <span className="shrink-0 text-muted">{title}</span>
+        <div role="group" aria-label={title} className="ui-segmented flex-1">
+          {Object.entries(passageLabels[key]).map(([value, label]) =>
+            <button type="button" key={value} className="flex-1" aria-pressed={draft[key] === value}
+              onClick={() => setDraft({ ...draft, [key]: value })}>{label}</button>)}
+        </div>
+      </div>
+    })}
+    <p className="text-muted">适用于全部骑行策略，始终排除明确禁骑的路段和禁携车轮渡。</p>
+  </section>
 }
 
 export function RoutingLogs() {

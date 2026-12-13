@@ -34,7 +34,7 @@ import { canPrepareRoutingCoverage, isCyclingMode, lacksRoutingCoverage } from '
 import { LegFerry } from './LegFerry'
 import { CUE_TYPE_META, inferCueTypeFromText } from '@shared/opacity'
 import type { CuePoint, CyclingMode, RouteLeg, RouteRiskSegment, RouteWaypoint, RoutingIssue, RoutingMode } from '@shared/types'
-import { hasEditableBends, selectMeasuredLegs, useAppStore } from '../store/useAppStore'
+import { canSetTransfer, hasEditableBends, selectMeasuredLegs, useAppStore } from '../store/useAppStore'
 import { steepRiskDetails } from './elevation-profile'
 import { LegRouteSource } from './RoutingDetails'
 import { RouteReviewCard } from './RouteReviewCard'
@@ -51,6 +51,7 @@ const LEG_LABELS: Record<RoutingMode, string> = {
   'cycle-low-climb': '骑行 · 最小爬坡',
   'cycle-shortest': '骑行 · 最近距离',
   ferry: '水上段（手绘）',
+  transfer: '推行 / 换乘 · 不计骑行里程',
   freehand: '手绘折线 (Survey)'
 }
 
@@ -83,6 +84,8 @@ function failureLabel(leg: RouteLeg): string {
 }
 
 function legStatus(leg: RouteLeg, measured: ReturnType<typeof measureCompletedRoutes>['legs'][number]): string {
+  if (leg.mode === 'transfer') return '非骑行接续'
+  if (leg.routingIssue?.port && canSetTransfer(leg)) return '口岸接续'
   if (!measured.hasPath) return leg.isPending || exceedsSegmentLimit(leg) ? '' : failureLabel(leg)
   const distance = (measured.distanceM / 1000).toFixed(2) + ' km'
   return measured.complete ? distance : '已算 ' + distance + ' · ' + failureLabel(leg)
@@ -352,7 +355,9 @@ export const PlannerSidebar: React.FC = () => {
     try {
       const res = await window.roadplan.exportRoute(currentPlan, format)
       if (res) {
-        pushToast(`已导出 ${format.toUpperCase()} 至 ${res.savedPath}`, 'success')
+        const label = res.savedPaths && res.savedPaths.length > 1 ? `${res.savedPaths.length} 份分段 FIT`
+          : format === 'gpx' && currentPlan.legs.some(l => l.mode === 'transfer') ? '分段 GPX' : format.toUpperCase()
+        pushToast(`已导出 ${label} 至 ${res.savedPath}`, 'success')
       }
     } catch (err) {
       pushToast(`导出失败: ${(err as Error).message}`, 'error')
@@ -664,11 +669,11 @@ export const PlannerSidebar: React.FC = () => {
                     </button>
                     {leg && status && <span className="stop-distance flex shrink-0 items-center gap-1 text-xs tabular-nums text-muted"
                       title={leg.isDirectFallback ? leg.warning : undefined}>
-                      {leg.isDirectFallback && !leg.isPending && <span aria-hidden="true" className="ui-dot is-danger" />}
+                      {leg.isDirectFallback && !leg.isPending && !leg.routingIssue?.port && <span aria-hidden="true" className="ui-dot is-danger" />}
                       {status}
                     </span>}
                     <div className="stop-actions">
-                      {leg && !insertModeOpen && pendingInsertLegIndex === null &&
+                      {leg && leg.mode !== 'transfer' && !insertModeOpen && pendingInsertLegIndex === null &&
                         <button type="button" onClick={() => setPendingInsertLegIndex(legIndex)}
                           title="在此两节点之间插入途经点" aria-label="插入" className="ui-icon-btn size-6"><Plus size={14} /></button>}
                       <button type="button" onClick={() => void reorderWaypoints(idx, idx - 1)}
@@ -685,12 +690,12 @@ export const PlannerSidebar: React.FC = () => {
                     </div>
                   </div>
                   {leg && <div className="stop-detail">
-                    {mergeModeOpen && <label className="flex items-center gap-1 py-1 text-muted">
+                    {mergeModeOpen && leg.mode !== 'transfer' && <label className="flex items-center gap-1 py-1 text-muted">
                       <input type="checkbox" checked={selectedLegIndices.includes(legIndex)}
                         onChange={() => toggleLegForMerge(legIndex)} title={`选择第 ${legIndex + 1} 段用于合并`} />
                       合并第 {legIndex + 1} 段
                     </label>}
-                    {(insertModeOpen || pendingInsertLegIndex !== null) && (
+                    {leg.mode !== 'transfer' && (insertModeOpen || pendingInsertLegIndex !== null) && (
                       <button type="button" onClick={() => setPendingInsertLegIndex(pendingInsertLegIndex === legIndex ? null : legIndex)}
                         title="在此两节点之间插入途经点" aria-label="插入" aria-pressed={pendingInsertLegIndex === legIndex}
                         className="ui-tool h-6"><Plus size={13} />插入途经点</button>
@@ -701,8 +706,20 @@ export const PlannerSidebar: React.FC = () => {
                         data-testid={`clear-bends-${legIndex}`} className="text-[11px] text-muted hover:text-ink"
                         disabled={leg.isPending || useAppStore.getState().isLegRouting(leg.id)}
                         onClick={() => void useAppStore.getState().clearLegBends(leg)}>清除本段拖线改道</button>}
-                      <LegRetry legId={leg.id} index={legIndex} />
+                      {leg.mode === 'transfer' ? <button type="button" className="text-[11px] text-muted hover:text-ink"
+                        onClick={() => void useAppStore.getState().setLegMode(legIndex,
+                          isCyclingMode(defaultRoutingMode) ? defaultRoutingMode : 'cycle-main')}>改回骑行</button>
+                        : <LegRetry legId={leg.id} index={legIndex} />}
                     </div>
+                    {canSetTransfer(leg) && <div className="flex flex-wrap items-center gap-2 py-1 text-[11px]">
+                      {leg.routingIssue?.port && <button type="button" className="ui-key px-2 py-1"
+                        onClick={() => void useAppStore.getState().setTransfer(legIndex, leg.routingIssue?.port?.endpoints)}>
+                        经{leg.routingIssue.port.name}接续
+                      </button>}
+                      <button type="button" className="text-muted hover:text-ink underline-offset-2 hover:underline"
+                        title="这两个点之间不导航，继续规划下一段，导出自动分段"
+                        onClick={() => void useAppStore.getState().setTransfer(legIndex)}>两点间推行 / 换乘</button>
+                    </div>}
                     <LegTileProgress legId={leg.id} index={legIndex} />
                     {!routeProgress[leg.id] && canPrepareRoutingCoverage(leg) && (
                       <button type="button" onClick={() => setActiveModal('local-routing', leg.id)}
@@ -719,14 +736,14 @@ export const PlannerSidebar: React.FC = () => {
                       <button type="button" onClick={() => setPendingInsertLegIndex(legIndex)} aria-label="就近添加途经点"
                         className="rounded underline underline-offset-2 focus-visible:outline">就近加点</button>
                     </div>}
-                    <LegRouteSource leg={measuredLegs[legIndex]} index={legIndex} risks={displayedRisks[legIndex]}>
+                    {leg.mode !== 'transfer' && <LegRouteSource leg={measuredLegs[legIndex]} index={legIndex} risks={displayedRisks[legIndex]}>
                       {!leg.isPending && leg.review && (
                         <RouteReviewCard legId={leg.id} review={leg.review} />
                       )}
                       <LegFerry leg={leg} index={legIndex} />
                       {roadLabels[legIndex] && <p className="py-1 text-[11px] text-muted">{roadLabels[legIndex]}</p>}
                       <LegRisks key={leg.id} index={legIndex} risks={displayedRisks[legIndex]} />
-                    </LegRouteSource>
+                    </LegRouteSource>}
                   </div>}
                 </div>
               })}

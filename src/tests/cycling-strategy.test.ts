@@ -128,34 +128,50 @@ describe('Cycling strategy decisions relative to the shortest legal road', () =>
     expect(chooseCyclingStrategy('cycle-main', d0, [continuous, first])).toBe(1)
   })
 
-  it('requires a positive net climbing benefit with a 20 m noise allowance', () => {
+  it('ranks comparable ascent first even when the saving is small', () => {
     const d0 = road(100_000)
-    // 20 × (50 − 20) − 3,000 = −2,400 m. A measurable 50 m saving is insufficient.
-    expect(chooseCyclingStrategy('cycle-low-climb', d0, [road(103_000, { ascentM: 650 })])).toBe(0)
-    // 20 × (200 − 20) − 3,000 = 600 m.
+    expect(chooseCyclingStrategy('cycle-low-climb', d0, [road(103_000, { ascentM: 650 })])).toBe(1)
     expect(chooseCyclingStrategy('cycle-low-climb', d0, [road(103_000, { ascentM: 500 })])).toBe(1)
-    expect(chooseCyclingStrategy('cycle-low-climb', d0, [road(100_000, { ascentM: 680 })])).toBe(0)
-    expect(chooseCyclingStrategy('cycle-low-climb', d0, [road(100_600, { ascentM: 650 })])).toBe(0)
+    expect(chooseCyclingStrategy('cycle-low-climb', d0, [road(100_000, { ascentM: 680 })])).toBe(1)
+    expect(chooseCyclingStrategy('cycle-low-climb', d0, [road(100_600, { ascentM: 699 })])).toBe(1)
+    expect(chooseCyclingStrategy('cycle-low-climb', d0, [road(99_000, { ascentM: 701 })])).toBe(0)
   })
 
   it.each([
-    [20_000, 1_000, 1], [20_000, 1_001, 0],
-    [10_000, 500, 1], [10_000, 501, 0], [50_000, 2500, 1], [50_000, 2501, 0],
-    [100_000, 5_000, 1], [100_000, 5_001, 0],
-    [200_000, 8_000, 1], [200_000, 8_001, 0],
+    [20_000, 1_600, 1], [20_000, 1_601, 0],
+    [10_000, 800, 1], [10_000, 801, 0], [50_000, 4000, 1], [50_000, 4001, 0],
+    [100_000, 8_000, 1], [100_000, 8_001, 0],
+    [200_000, 12_000, 1], [200_000, 12_001, 0],
     [241_700, 8_300, 1], [241_700, 8_301, 0]
   ])('caps a low-climb detour of %i + %i metres despite high savings', (shortest, extra, selected) => {
     expect(chooseCyclingStrategy('cycle-low-climb', road(shortest),
       [road(shortest + extra, { ascentM: 200 })])).toBe(selected)
   })
 
-  it('maximizes the net climbing benefit and breaks ties by distance', () => {
+  it('breaks equal climb ties by distance regardless of candidate order', () => {
     const d0 = road(100_000)
-    const near = road(102_000, { ascentM: 530 }) // net 1 km
-    const far = road(103_000, { ascentM: 480 }) // net 1 km
+    const near = road(102_000, { ascentM: 530 })
+    const far = road(103_000, { ascentM: 530 })
     expect(chooseCyclingStrategy('cycle-low-climb', d0, [far, near])).toBe(2)
     expect(chooseCyclingStrategy('cycle-low-climb', d0, [near, far])).toBe(1)
     expect(chooseCyclingStrategy('cycle-low-climb', d0, [near, { ...far, ascentM: 460 }])).toBe(2)
+  })
+
+  it('never climbs more than either eligible main-road or distance winner on complete comparable data', () => {
+    for (const distance of [1_000, 30_000, 100_000, 180_000, 246_000]) {
+      const base = road(distance)
+      for (const ratio of [1, 1.02, 1.055, 1.08, 1.10]) {
+        for (const ascentM of [500, 699, 700, 735]) {
+          const major = road(distance * ratio, { mainRoadM: distance * ratio, ascentM })
+          const grades = road(distance * 1.03, { ascentM: 695 })
+          for (const pool of [[major, grades], [grades, major]]) {
+            const selected = [base, ...pool][chooseCyclingStrategy('cycle-low-climb', base, pool)]
+            const main = [base, major][mainRoadSelection(base, [major]).index]
+            expect(selected.ascentM).toBeLessThanOrEqual(Math.min(base.ascentM!, main.ascentM!))
+          }
+        }
+      }
+    }
   })
 
   it('falls back to shortest when elevation is missing or comes from a different source', () => {
@@ -165,6 +181,31 @@ describe('Cycling strategy decisions relative to the shortest legal road', () =>
     expect(chooseCyclingStrategy('cycle-low-climb', d0, [{ ...easier, ascentM: undefined }])).toBe(0)
     expect(chooseCyclingStrategy('cycle-low-climb', d0, [{ ...easier, elevationSource: undefined }])).toBe(0)
     expect(chooseCyclingStrategy('cycle-low-climb', d0, [{ ...easier, elevationSource: 'online-brouter' }])).toBe(0)
+  })
+
+  it('compares two known forks around the same directed gap but never different or additional holes', () => {
+    const metrics = (coordinates: Coord[]) => cyclingRouteMetrics({
+      source: 'local-brouter', coordinates, ascentM: 0, auditIncomplete: true
+    })
+    const mid: Coord[] = [[36.04, 0, 10], [36.05, 0], [36.06, 0, 10]]
+    const a = metrics([[36, 0, 10], [36.02, 0, 300], ...mid, [36.08, 0, 50], [36.1, 0, 10]])
+    const candidate = (gap: Coord[]) => metrics([[36, 0, 10], [36.02, .001, 20], ...gap, [36.08, .002, 20], [36.1, 0, 10]])
+    expect(chooseCyclingStrategy('cycle-low-climb', a, [candidate(mid)])).toBe(1)
+    expect(chooseCyclingStrategy('cycle-low-climb', a, [candidate([mid[0], [36.05, .001], mid[2]])])).toBe(0)
+    expect(chooseCyclingStrategy('cycle-low-climb', a, [candidate([...mid, [36.07, 0]])])).toBe(0)
+  })
+
+  it('allows sub-metre endpoint rounding without relaxing shared gap or vertical matching', () => {
+    const sample = (offset: number, z: number, peak: number, shift = 0) => cyclingRouteMetrics({
+      source: 'local-brouter', auditIncomplete: true, ascentM: peak - 20,
+      coordinates: [[36 + offset, 0, z], [36.01, 0, peak], [36.02, 0, 20], [36.022 + shift, 0],
+        [36.024, 0, 20], [36.05, 0, 20]]
+    })
+    const select = (route: ReturnType<typeof sample>) => chooseCyclingStrategy('cycle-low-climb', sample(0, 20, 180), [route])
+    expect(select(sample(.000002, 20, 40))).toBe(1)
+    expect(select(sample(.00003, 20, 40))).toBe(0)
+    expect(select(sample(.000002, 23, 40))).toBe(0)
+    expect(select(sample(.000002, 20, 40, .000002))).toBe(0)
   })
 
   it('compares climbing across a fully known fork when only the identical shared tail lacks heights', () => {

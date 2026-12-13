@@ -14,8 +14,20 @@ export type SegmentStatus = 'draft' | 'hold' | 'accepted' | 'withdrawn'
 export type RecordReviewStatus = 'unstarted' | 'hold_only' | 'partial' | 'verified' | 'excluded'
 
 export type CyclingStrategy = 'cycle-main' | 'cycle-low-climb' | 'cycle-shortest'
+export interface PassagePreferences {
+  river: 'bridge' | 'balanced' | 'ferry'
+  mountain: 'balanced' | 'tunnel' | 'pass'
+}
+export const DEFAULT_PASSAGE_PREFERENCES: PassagePreferences = { river: 'bridge', mountain: 'balanced' }
+export function normalizePassagePreferences(value: unknown): PassagePreferences {
+  const { river, mountain } = (value ?? {}) as Partial<PassagePreferences>
+  return {
+    river: river === 'balanced' || river === 'ferry' ? river : DEFAULT_PASSAGE_PREFERENCES.river,
+    mountain: mountain === 'pass' || mountain === 'tunnel' ? mountain : DEFAULT_PASSAGE_PREFERENCES.mountain
+  }
+}
 export type CyclingMode = CyclingStrategy | 'cycle-frontage'
-export type RoutingMode = CyclingMode | 'ferry' | 'freehand'
+export type RoutingMode = CyclingMode | 'ferry' | 'freehand' | 'transfer'
 
 export type BasemapId = 'osm' | 'cyclosm' | 'strava-heatmap' | 'esri-sat' | 'amap-road' | 'custom'
 
@@ -249,6 +261,7 @@ export interface RouteTimings {
 }
 
 export interface RouteComputeOptions {
+  passagePreferences?: PassagePreferences
   shapeIndices?: number[]
   reviewContext?: RouteReviewContext
   requestKey?: string
@@ -319,6 +332,7 @@ export interface RouteAlternative {
 }
 
 export interface CorridorRequest {
+  passagePreferences?: PassagePreferences
   requestKey: string
   waypoints: [number, number][]
   nogos: NogoPoint[]
@@ -344,6 +358,7 @@ export interface RoutingTileProgress {
 }
 
 export interface RoutingIssue {
+  port?: { name: string; endpoints: [[number, number], [number, number]] }
   code: 'missing-map' | 'outside-coverage' | 'no-nearby-road' | 'disconnected' |
     'blocked-stop' | 'blocked-crossing' | 'blocked-ferry' | 'no-route' | 'unavailable' | 'timeout'
   /** The one-based stop index within the leg, including its hidden shaping points. */
@@ -358,6 +373,7 @@ export interface BRouterAttempt {
   retryAt?: number
 }
 export interface RouteDiagnostics {
+  passagePreferences?: PassagePreferences
   timings?: RouteTimings
   reviewStatus?: ReviewStatus
   policy: 'privacy' | 'offline' | 'local-only' | 'covered' | 'online'
@@ -423,6 +439,7 @@ export interface RouteResult {
     weightedDistanceM?: number
     mainRoadRatio?: number
     unclassifiedDistanceM?: number
+    /** Metres of measured ascent saved against the distance baseline. */
     climbBenefitM?: number
     elevationComparable?: boolean
     elevationComparison?: 'absolute' | 'common-sections' | 'unavailable'

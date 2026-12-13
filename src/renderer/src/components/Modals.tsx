@@ -7,7 +7,7 @@ import React, { useEffect, useState } from 'react'
 import { CheckCircle2, Cpu, Download, History, Shield, Trash2, X } from 'lucide-react'
 import { canPrepareRoutingCoverage } from '@shared/route-choices'
 import type { LocalRoutingStatus, PrivacyZone, RoutingCacheLimitMiB } from '@shared/types'
-import { OnlineProbe, RoutingLogs, RoutingPreference } from './RoutingDetails'
+import { OnlineProbe, PassageSettings, RoutingLogs, RoutingPreference } from './RoutingDetails'
 import { movablePanel } from './movable-panel'
 import { useAppStore } from '../store/useAppStore'
 
@@ -277,6 +277,7 @@ export const Modals: React.FC = () => {
         {activeModal === 'local-routing' && (
           <div className="space-y-3">
             <RoutingPreference />
+            <PassageSettings />
             <div className="space-y-1.5 rounded-md border border-line bg-panel p-3">
               <div data-testid="local-road-map-status" role="status"
                 className="flex items-center gap-2 font-medium">

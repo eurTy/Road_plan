@@ -1,7 +1,7 @@
 /**
  * @file src/renderer/src/components/ElevationChart.tsx
  * @description 基于 Chart.js 的连续海拔与坡度剖面图组件。
- * 支持鼠标悬停实时联动地图光标位置、陡坡风险区间（>=8%）背景高亮着色及点击跳转聚焦。
+ * 悬停读取数据，按下或拖动时联动地图，点击陡坡风险区间可跳转聚焦。
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -23,6 +23,7 @@ import { measureCompletedRoutes, measuredRiskSpan } from '@shared/route-measurem
 import type { ElevationSample, FocusedRiskHighlight, RouteLeg, RouteRiskSegment } from '@shared/types'
 import { selectMeasuredLegs, useAppStore } from '../store/useAppStore'
 import { elevationDomain, sampleElevationBuckets, steepRiskDetails } from './elevation-profile'
+import { draggedPastThreshold } from './route-hit'
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Filler, Tooltip)
 
@@ -253,6 +254,56 @@ export const ElevationHeaderBadges: React.FC = () => {
   )
 }
 
+type ChartPointer = React.PointerEvent<HTMLCanvasElement>
+
+export function elevationPointerControls(
+  sampleAt: (event: ChartPointer) => ElevationSample | null | undefined,
+  locate: (coord: [number, number] | null) => void,
+  focusAt: (distanceM: number) => void
+) {
+  let press: { id: number; x: number; y: number; dragged: boolean } | undefined
+  let cursor: ElevationSample | undefined
+  const reset = () => {
+    press = undefined
+    if (cursor) locate(null)
+    cursor = undefined
+  }
+  const cancel = (event: ChartPointer) => {
+    if (event.isPrimary && (!press || event.pointerId === press.id)) reset()
+  }
+  const track = (event: ChartPointer) => {
+    const point = sampleAt(event)
+    if (!point) return reset()
+    if (point !== cursor) locate([point.lon, point.lat])
+    cursor = point
+  }
+  return {
+    reset,
+    handlers: {
+      onPointerDown(event: ChartPointer) {
+        if (!event.isPrimary || event.button !== 0 || press) return
+        press = { id: event.pointerId, x: event.clientX, y: event.clientY, dragged: false }
+        track(event)
+      },
+      onPointerMove(event: ChartPointer) {
+        if (!press || event.pointerId !== press.id) return
+        if (!(event.buttons & 1)) return reset()
+        press.dragged ||= draggedPastThreshold(event.clientX - press.x, event.clientY - press.y)
+        track(event)
+      },
+      onPointerUp(event: ChartPointer) {
+        if (!press || event.pointerId !== press.id) return
+        const click = !press.dragged && !draggedPastThreshold(event.clientX - press.x, event.clientY - press.y)
+        press = undefined
+        if (click && cursor) focusAt(cursor.distanceM)
+      },
+      onPointerLeave: cancel,
+      onPointerCancel: cancel,
+      onLostPointerCapture: cancel
+    }
+  }
+}
+
 export const ElevationChart: React.FC = () => {
   const legs = useAppStore(selectMeasuredLegs)
   const theme = useAppStore((s) => s.theme)
@@ -274,6 +325,23 @@ export const ElevationChart: React.FC = () => {
     for (const band of steepBands) boundaries.push(band.startDistM, band.endDistM)
     return sampleElevationBuckets(measurements.profiles, plotWidth, distanceM, boundaries)
   }, [measurements, plotWidth, distanceM, steepBands])
+
+  const controls = useMemo(() => elevationPointerControls(event => {
+    const chart = ChartJS.getChart(event.currentTarget)
+    const hit = chart?.getElementsAtEventForMode(event.nativeEvent, 'nearest', { axis: 'x', intersect: false }, false)[0]
+    return hit && sampled[hit.index]
+  }, setHoverCoord, distance => {
+    const hit = steepBands.find(b => distance >= b.startDistM - 150 && distance <= b.endDistM + 150)
+    if (hit) focusRiskSegment(hit.legIndex, hit.risk)
+  }), [sampled, setHoverCoord, steepBands, focusRiskSegment])
+
+  useEffect(() => {
+    window.addEventListener('blur', controls.reset)
+    return () => {
+      window.removeEventListener('blur', controls.reset)
+      controls.reset()
+    }
+  }, [controls])
 
   const overlayRef = useRef<OverlayPluginData>({
     steepBands,
@@ -491,37 +559,6 @@ export const ElevationChart: React.FC = () => {
     layout: { padding: { bottom: 3 } },
     animation: false as const,
     interaction: { mode: 'nearest' as const, axis: 'x' as const, intersect: false },
-    onHover: (_event: unknown, elements: { index: number }[]) => {
-      if (elements.length > 0) {
-        const pt = sampled[elements[0].index]
-        if (pt) setHoverCoord([pt.lon, pt.lat])
-      } else {
-        setHoverCoord(null)
-      }
-    },
-    onClick: (_event: unknown, elements: { index: number }[], chart: Chart) => {
-      let clickDistM: number | null = null
-      if (elements.length > 0) {
-        const pt = sampled[elements[0].index]
-        if (pt) clickDistM = pt.distanceM
-      } else {
-        const ev = _event as { x?: number } | undefined
-        const xScale = chart?.scales?.x
-        if (typeof ev?.x === 'number' && xScale) {
-          const valKm = xScale.getValueForPixel(ev.x)
-          if (typeof valKm === 'number' && Number.isFinite(valKm)) {
-            clickDistM = valKm * 1000
-          }
-        }
-      }
-      if (clickDistM === null || steepBands.length === 0) return
-      const hit = steepBands.find(
-        (b) => clickDistM! >= b.startDistM - 150 && clickDistM! <= b.endDistM + 150
-      )
-      if (hit) {
-        focusRiskSegment(hit.legIndex, hit.risk)
-      }
-    },
     plugins: {
       legend: { display: false },
       tooltip: {
@@ -587,12 +624,8 @@ export const ElevationChart: React.FC = () => {
   }
 
   return (
-    <div
-      data-testid="elevation-chart-container"
-      className="w-full h-full px-3 py-1"
-      onMouseLeave={() => setHoverCoord(null)}
-    >
-      <Line data={data} options={options} plugins={[overlayPlugin]} />
+    <div data-testid="elevation-chart-container" className="w-full h-full px-3 py-1">
+      <Line {...controls.handlers} className="touch-none cursor-crosshair" data={data} options={options} plugins={[overlayPlugin]} />
     </div>
   )
 }

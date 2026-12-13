@@ -580,7 +580,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     store.setDefaultRoutingMode(initialDefault)
   })
 
-  it('changes the cycling strategy in one undoable action without disturbing drawn water sections', async () => {
+  it('undoes the last stop instead of a global strategy change, preserving the ferry on redo', async () => {
     const store = useAppStore.getState()
     const originalMode = store.defaultRoutingMode
     store.setDefaultRoutingMode('cycle-main')
@@ -596,12 +596,72 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     expect(changed.defaultRoutingMode).toBe('cycle-main')
     expect(changed.legs[0].mode).toBe('cycle-low-climb')
     expect(changed.legs[1]).toBe(legs[1])
-    expect(changed.undoStack).toHaveLength(Math.min(undoStack.length + 1, 25))
+    expect(changed.undoStack).toHaveLength(undoStack.length)
     store.undoPlanner()
-    expect(useAppStore.getState()).toMatchObject({ defaultRoutingMode: 'cycle-main', legs })
+    await vi.waitFor(() => expect(useAppStore.getState().isRouting).toBe(false))
+    expect(useAppStore.getState().legs.map(l => l.mode)).toEqual(['cycle-low-climb'])
+    expect(useAppStore.getState().waypoints.at(-1)?.nextMode).toBe('ferry')
+    expect(computeRouteCalls).toBe(calls + 1)
     store.redoPlanner()
-    expect(useAppStore.getState().legs[0].mode).toBe('cycle-low-climb')
+    expect(useAppStore.getState().legs.map(l => l.mode)).toEqual(['cycle-low-climb', 'ferry'])
     store.setDefaultRoutingMode(originalMode)
+  })
+
+  it('restores a moved pin under its newer single-leg strategy, using the cached matching road', async () => {
+    const state = useAppStore.getState
+    const compute = api.computeRoute.bind(api)
+    const solve = vi.spyOn(api, 'computeRoute').mockImplementation(async (points, mode) => {
+      const r = await compute(points, mode)
+      if (mode === 'cycle-low-climb') r.coordinates[250][1] += 0.002
+      return r
+    })
+    state().setDefaultRoutingMode('cycle-main')
+    for (const x of [117.1, 117.15, 117.2]) await state().addWaypoint(x, 24.1)
+    await state().setLegMode(1, 'cycle-low-climb')
+    const cached = state().legs[1].coordinates
+    await state().setLegMode(1, 'cycle-main')
+    await state().moveWaypoint(2, 117.23, 24.12)
+    await state().setLegMode(1, 'cycle-low-climb')
+    const moved = state().legs[1].coordinates
+    solve.mockClear()
+    state().undoPlanner()
+    await vi.waitFor(() => expect(state().isRouting).toBe(false))
+    expect(state().waypoints[2].lon).toBe(117.2)
+    expect(state().legs.map(l => l.mode)).toEqual(['cycle-main', 'cycle-low-climb'])
+    expect(state().legs[1].coordinates).toEqual(cached)
+    state().setDefaultRoutingMode('cycle-shortest')
+    state().redoPlanner()
+    expect(state().waypoints[2].lon).toBe(117.23)
+    expect(state().legs[1].coordinates).toEqual(moved)
+    expect(state().defaultRoutingMode).toBe('cycle-shortest')
+    expect(solve).not.toHaveBeenCalled()
+    state().setDefaultRoutingMode('cycle-main')
+  })
+
+  it('keeps redo after changing all, one segment and the next departure, re-solving stale geometry', async () => {
+    const state = useAppStore.getState
+    state().setDefaultRoutingMode('cycle-main')
+    for (const x of [117.1, 117.15, 117.2]) await state().addWaypoint(x, 24.1)
+    await state().moveWaypoint(1, 117.16, 24.12)
+    state().undoPlanner()
+    const depth = state().undoStack.length
+    await state().setCyclingStrategy('cycle-shortest')
+    await state().setLegMode(0, 'cycle-low-climb')
+    await state().setWaypointMode(2, 'cycle-shortest')
+    expect(state().undoStack).toHaveLength(depth)
+    expect(state().redoStack).toHaveLength(1)
+    const solve = vi.spyOn(api, 'computeRoute')
+    state().redoPlanner()
+    await vi.waitFor(() => expect(state().isRouting).toBe(false))
+    expect(solve.mock.calls.map(([points, mode]) => [points, mode])).toEqual([
+      [[[117.1, 24.1], [117.16, 24.12]], 'cycle-low-climb'],
+      [[[117.16, 24.12], [117.2, 24.1]], 'cycle-shortest']
+    ])
+    expect(state().legs.map(l => l.mode)).toEqual(['cycle-low-climb', 'cycle-shortest'])
+    expect(state().waypoints[2].nextMode).toBe('cycle-shortest')
+    state().undoPlanner()
+    expect(state().waypoints[1].lon).toBe(117.15)
+    expect(state().legs.map(l => l.mode)).toEqual(['cycle-low-climb', 'cycle-shortest'])
   })
 
   it('commits every completed strategy change while keeping a stalled leg ready for its own retry', async () => {
@@ -742,6 +802,38 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     expect(leg().viaCoords).toEqual([rejected])
   })
 
+  it('reuses synchronous alternatives for every strategy, returning preferences, pin moves and bend removal', async () => {
+    const state = useAppStore.getState
+    const review: RouteReview = { reason: 'strategy', label: '备选路线', options: [], amapUrl: '' }
+    const compute = vi.spyOn(api, 'computeRoute').mockImplementation(async points => ({
+      coordinates: points, distanceM: 4200, ascentM: 15, descentM: 9, source: 'local-brouter', review,
+      diagnostics: { policy: 'covered', attempts: [] }
+    }))
+    state().setDefaultRoutingMode('cycle-main')
+    await state().addWaypoint(118.1, 24.2)
+    await state().addWaypoint(118.15, 24.2)
+    await state().setCyclingStrategy('cycle-shortest')
+    await state().setCyclingStrategy('cycle-low-climb')
+    for (const mode of ['cycle-main', 'cycle-shortest', 'cycle-low-climb'] as const) {
+      await state().setLegMode(0, mode)
+      expect(state().legs[0]).toMatchObject({ mode, review, diagnostics: { reused: true } })
+    }
+    expect(compute).toHaveBeenCalledTimes(3)
+    const original = state().passagePreferences
+    await state().setPassagePreferences({ river: 'ferry', mountain: 'pass' })
+    await state().setPassagePreferences(original)
+    expect(compute).toHaveBeenCalledTimes(4)
+    await state().moveWaypoint(1, 118.16, 24.21)
+    await state().moveWaypoint(1, 118.15, 24.2)
+    expect(compute).toHaveBeenCalledTimes(5)
+    await state().reshapeLeg(state().legs[0], 0, false, [118.12, 24.21])
+    expect(state().legs[0].viaCoords).toHaveLength(1)
+    await state().clearLegBends(state().legs[0])
+    expect(compute).toHaveBeenCalledTimes(6)
+    expect(state().legs[0].viaCoords).toBeUndefined()
+    expect(state().legs[0].diagnostics?.reused).toBe(true)
+  })
+
   it('does not resurrect a deliberately cleared bend after an offline miss, retry or undo', async () => {
     const store = useAppStore.getState()
     const leg = () => useAppStore.getState().legs[0]
@@ -749,6 +841,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     await store.addWaypoint(118.15, 24.2)
     const tip: [number, number] = [118.12, 24.21]
     await store.reshapeLeg(leg(), 0, false, tip)
+    clearLegCacheForTests() // Simulate eviction of the route without the bend.
     vi.spyOn(api, 'computeRoute').mockRejectedValueOnce(Error('offline'))
     await store.clearLegBends(leg())
     expect(leg().viaCoords).toBeUndefined()

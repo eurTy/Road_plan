@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { clearLegCacheForTests, mergedStopIndices, useAppStore } from '../renderer/src/store/useAppStore'
 import { computeGeodesicLengthMeters, exceedsSegmentLimit, navigationExportIssue, ROUTE_LEG_LIMIT_MESSAGE } from '../shared/geo'
 import { measureCompletedRoutes } from '../shared/route-measurements'
+import { DEFAULT_PASSAGE_PREFERENCES } from '../shared/types'
 import type { Coord, RouteComputeOptions, RouteResult, RoutingMode } from '../shared/types'
 
 const state = useAppStore.getState
@@ -21,7 +22,7 @@ async function plan(count = 3) {
 beforeEach(() => {
   clearLegCacheForTests()
   state().clearRoute()
-  useAppStore.setState({ defaultRoutingMode: 'cycle-main', nogoPoints: [], routingLogs: [] })
+  useAppStore.setState({ defaultRoutingMode: 'cycle-main', nogoPoints: [], routingLogs: [], passagePreferences: DEFAULT_PASSAGE_PREFERENCES })
   vi.stubGlobal('window', { roadplan: { computeRoute: solve, onRouteReviewUpdate: () => () => {} } })
 })
 afterEach(() => {
@@ -73,6 +74,40 @@ describe('long merged cycling legs', () => {
     await state().reverseRoute()
     expect(state().legs[0].coordinates).toEqual(trace(pins.slice(0, 3)).coordinates.reverse())
     expect(navigationExportIssue(state().legs)).toBeUndefined()
+  })
+
+  it('undoes a long merge under the newer strategy and restores its protected boundaries on redo', async () => {
+    await plan(4)
+    expect(state().mergeLegs(0, 1)).toBe(true)
+    await state().setLegMode(0, 'cycle-shortest')
+    solve.mockClear()
+    state().undoPlanner()
+    await vi.waitFor(() => expect(state().isRouting).toBe(false))
+    expect(state().legs.map(l => l.mode)).toEqual(['cycle-shortest', 'cycle-shortest', 'cycle-main'])
+    expect(state().waypoints.map(w => [w.lon, w.lat])).toEqual(pins)
+    state().redoPlanner()
+    expect(state().legs.map(l => l.mode)).toEqual(['cycle-shortest', 'cycle-main'])
+    expect(mergedStopIndices(state().legs[0])).toEqual([0])
+    expect(navigationExportIssue(state().legs)).toBeUndefined()
+    expect(solve).not.toHaveBeenCalled()
+  })
+
+  it('retains merged stop boundaries and shape pins across a global passage change', async () => {
+    await plan()
+    expect(state().mergeLegs(0, 1)).toBe(true)
+    const bend: Point = [6, 45.01]
+    await state().reshapeLeg(state().legs[0], 0, false, bend)
+    solve.mockClear()
+    const passagePreferences = { river: 'balanced', mountain: 'tunnel' } as const
+    await state().setPassagePreferences(passagePreferences)
+    expect(solve.mock.calls).toEqual([
+      [[pins[0], bend, pins[1]], 'cycle-main', expect.objectContaining({ passagePreferences, shapeIndices: [0] })],
+      [[pins[1], pins[2]], 'cycle-main', expect.objectContaining({ passagePreferences })]
+    ])
+    expect(mergedStopIndices(state().legs[0])).toEqual([1])
+    expect(state().legs[0].mergedBreaks).toEqual([2])
+    expect(state().legs[0].viaCoords).toEqual([bend, pins[1]])
+    expect(state().routingLogs[0].details).toContain('跨河 · 均衡　穿山 · 走隧道优先')
   })
 
   it('keeps drag bends in their original section and does not treat them as extra distance budgets', async () => {

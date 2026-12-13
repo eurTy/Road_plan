@@ -659,16 +659,16 @@ describe('routing preference and fault matrix', () => {
       auditedGraph([points[0], [point(5)[0], origin[1], 65], points[1]].map((c) => [c[0], c[1], c[2] ?? 5]), 'highway=tertiary'), { find })
     const stops = [point(0), point(10)]
     await engine.route(stops, 'cycle-low-climb')
-    expect(routes.every((u) => u.searchParams.get('profile') === distanceProfile)).toBe(true)
-    expect(routes.map((u) => u.searchParams.get('profile:roadplan_strategy')).sort()).toEqual(['0', '2'])
+    expect(routes.map((u) => u.searchParams.get('profile'))).toEqual([distanceProfile, distanceProfile, mainProfile])
+    expect(routes.map((u) => u.searchParams.get('profile:roadplan_strategy')).sort()).toEqual(['0', '2', null])
     Object.assign(engine, { localRunning: true })
     for (const mode of ['cycle-low-climb', 'cycle-shortest'] as const) {
       expect((await engine.route(stops, mode, { onlineFallback: 'never' })).source).toBe('local-brouter')
     }
     const local = routes.filter((r) => r.hostname === '127.0.0.1')
-    expect(local.every((r) => r.searchParams.get('profile') === 'cycling-distance')).toBe(true)
-    expect(local.map((r) => r.searchParams.get('profile:roadplan_strategy')).sort()).toEqual(['0', '0', '2'])
-    expect(uploads.map(({ profile }) => profile)).toEqual([distanceProfile])
+    expect(local.map(r => r.searchParams.get('profile'))).toEqual(['cycling-distance', 'cycling-distance', 'cycling-main-road', 'cycling-distance'])
+    expect(local.map((r) => r.searchParams.get('profile:roadplan_strategy')).sort()).toEqual(['0', '0', '2', null])
+    expect(uploads.map(({ profile }) => profile)).toEqual([distanceProfile, mainProfile])
     expect(find).not.toHaveBeenCalled()
   })
 
@@ -689,7 +689,7 @@ describe('routing preference and fault matrix', () => {
     ['cycle-main', 103_000, 'highway=primary bridge=yes bicycle=no', 700, false],
     ['cycle-main', 103_000, 'highway=primary bicycle=no', 700, false],
     ['cycle-main', 103_000, 'highway=primary oneway=yes reversedirection=yes', 700, false],
-    ['cycle-low-climb', 103_000, 'highway=secondary', 650, false],
+    ['cycle-low-climb', 103_000, 'highway=secondary', 650, true],
     ['cycle-low-climb', 103_000, 'highway=secondary', 500, true],
     ['cycle-low-climb', 103_000, 'highway=secondary bicycle=no', 500, false],
     ['cycle-low-climb', 103_000, 'highway=secondary', undefined, false]
@@ -716,7 +716,7 @@ describe('routing preference and fault matrix', () => {
       expect(result.strategyEvaluation?.mainRoadRatio).toBe(useBranch ? 1 : 0)
       expect(result.strategyEvaluation?.weightedDistanceM).toBeCloseTo(useBranch ? 96_300 : 100_000, 0)
     } else if (mode === 'cycle-low-climb' && useBranch) {
-      expect(result.strategyEvaluation?.climbBenefitM).toBeCloseTo(600, 0)
+      expect(result.strategyEvaluation?.climbBenefitM).toBeCloseTo(700 - ascent!, 0)
     }
     const local = routes.filter((u) => u.hostname === '127.0.0.1')
     const baselineCalls = local.filter((u) => u.searchParams.get('profile') === 'cycling-distance' &&
@@ -986,9 +986,17 @@ describe('routing preference and fault matrix', () => {
     const route = await engine.route([a, via, b], 'cycle-shortest')
     expect(route.coordinates).toEqual(scenario === 'ridable' ? short : base)
     expect(route.distanceM).toBe(Math.round(computeGeodesicLengthMeters(route.coordinates)))
-    expect(routes.filter((q) => q.hostname === 'brouter.de').every((q) =>
-      q.searchParams.get('profile') === distanceProfile && q.searchParams.get('profile:roadplan_strategy') === '0')).toBe(true)
-    expect(uploads.map(({ profile }) => profile)).toEqual([distanceProfile])
+    const publicRoutes = routes.filter(q => q.hostname === 'brouter.de')
+    expect(publicRoutes.length).toBeLessThanOrEqual(6)
+    expect(publicRoutes[0].searchParams.get('profile:roadplan_strategy')).toBe('0')
+    for (const { searchParams: q } of publicRoutes) {
+      if (q.get('profile') === distanceProfile) expect(['0', '2']).toContain(q.get('profile:roadplan_strategy'))
+      else {
+        expect(scenario).toBe('prohibited')
+        expect(q.get('profile')).toBe(mainProfile)
+      }
+    }
+    expect(uploads.map(({ profile }) => profile)).toEqual(scenario === 'prohibited' ? [distanceProfile, mainProfile] : [distanceProfile])
     expect(find).not.toHaveBeenCalled()
   })
 
@@ -997,7 +1005,7 @@ describe('routing preference and fault matrix', () => {
     const direct = [a, point(12), b]
     const detour: Point[] = [a, [point(12)[0], a[1] + 0.0014], b]
     const { engine, routes } = recordOnline(async (url) => {
-      const alternative = url.searchParams.get('profile:roadplan_strategy') === '2'
+      const alternative = url.searchParams.get('profile:roadplan_strategy') === '2' || url.searchParams.get('profile') === mainProfile
       const points = alternative ? detour : direct
       const data = await geoJson(points).json()
       if (!alternative || hasElevation) {
@@ -1009,7 +1017,8 @@ describe('routing preference and fault matrix', () => {
     expect(result.coordinates.map(([x, y]) => [x, y])).toEqual(hasElevation ? detour : direct)
     expect(result.strategyEvaluation).toMatchObject({ baseline: 'distance-profile', elevationComparable: hasElevation })
     expect(result.ascentM).toBe(hasElevation ? 0 : 100)
-    expect(routes).toHaveLength(2)
+    expect(routes).toHaveLength(3)
+    expect(routes.some(url => url.searchParams.get('profile') === mainProfile)).toBe(true)
   })
 
   it('keeps one national road through the leg and ranks qualifying choices by geometry length', async () => {
@@ -1693,9 +1702,9 @@ describe('planner state under rapid edits', () => {
     const release: Array<() => void> = []
     const pending = new Map<string, () => void>()
     const cancelRoute = vi.fn(async (key?: string) => { if (key) pending.get(key)?.() })
-    vi.stubGlobal('window', { roadplan: { cancelRoute, computeRoute: (points: Point[], _mode: string, key: string) =>
+    vi.stubGlobal('window', { roadplan: { cancelRoute, computeRoute: (points: Point[], _mode: string, key: string | { requestKey: string }) =>
       new Promise<SingleRouteResult>((resolve) => {
-        pending.set(key, () => resolve({ ...roadResult(points), aborted: true }))
+        pending.set(typeof key === 'string' ? key : key.requestKey, () => resolve({ ...roadResult(points), aborted: true }))
         release.push(() => resolve(roadResult(points)))
       }) } })
     const store = useAppStore.getState()

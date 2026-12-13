@@ -117,7 +117,7 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Profile Migration & Nogo
     expect(values).toEqual(new Set(['lane', 'track', 'opposite_lane', 'opposite_track', 'share_busway', 'shared_lane']))
     expect(profileAssignment(profile, 'is_standalone_cycleway')).toBe('or highway=cycleway bicycle_road=yes')
     expect(profileAssignment(profile, 'cycleway_discount')).toBe('if and is_classified_road hascycleway then ( if has_protected_track then -0.10 else -0.05 ) else 0')
-    expect(profileAssignment(profile, 'costfactor')).toContain('max 1 ( add road_cost cycleway_discount )')
+    expect(profileAssignment(profile, 'costfactor')).toContain('max 1 ( add road_cost add cycleway_discount tunnel_discount )')
   })
 
   it.each([['cycling-frontage-first', '0.60', '0.15'], ['cycling-main-road', '1.00', '0.30']])(
@@ -157,7 +157,7 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Profile Migration & Nogo
     expect(profileAssignment(profile, 'requires_sidepath')).toBe('bicycle=use_sidepath')
     expect(profileAssignment(profile, 'is_private')).toContain('if or requires_sidepath bicycle=no|private|dismount|permit then true')
     expect(profileAssignment(profile, 'is_motor_tunnel')).toContain('and ( not has_bike_access_evidence ) ( or is_motor_oneway or is_high_exposure lanes=2 )')
-    expect(profileAssignment(profile, 'structure_penalty')).toContain('if is_motor_tunnel then 5.5')
+    expect(profileAssignment(profile, 'exposure_penalty')).toContain('if is_motor_tunnel then 5.5')
     expect(profileAssignment(profile, 'costfactor')).toMatch(/^if .+is_private.+ then 10000 else /)
     expect(profileAssignment(profile, 'elevationbufferreduce')).toBe('0.333')
   })

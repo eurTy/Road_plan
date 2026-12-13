@@ -106,6 +106,25 @@ describe('first line and independent review', () => {
     expect(r).toMatchObject({ source:'local-brouter', diagnostics:{downloaded:true,timings:{localSolves:2}} })
   })
 
+  it('checks the main-road profile for a shorter bike-permitted ferry when distance routing leaves boarding unknown', async () => {
+    const direct: Coord[] = [line[0], [114.213,30.53,10], [114.217,30.53,11], line[2]]
+    vi.mocked(net.fetchWithProxy).mockImplementation(async url => {
+      const main = new URL(url).searchParams.get('profile') === 'cycling-main-road'
+      const coordinates = main ? direct : bypass
+      const messages = [[],...coordinates.slice(1).map(([x,y,z], i) => [
+        Math.round(x*1e6),Math.round(y*1e6),z,360,1000,0,0,0,0,
+        i === 1 ? (main ? 'route=ferry bicycle=yes' : 'route=ferry') : 'highway=primary bicycle=yes'
+      ])]
+      return Response.json({features:[{properties:{messages}, geometry:{type:'LineString',coordinates}}]})
+    })
+    const result = await local().route(points,'cycle-shortest',options,undefined,[],undefined,event)
+    expect(result.coordinates).toEqual(direct)
+    expect(result.parts?.find(part => part.ferry)?.ferry?.bicycle).toBe('allowed')
+    const queries = vi.mocked(net.fetchWithProxy).mock.calls.map(([url]) => new URL(url).searchParams)
+    expect(queries.map(q => q.get('profile:roadplan_strategy') ?? q.get('profile')).sort())
+      .toEqual(['0','2','cycling-main-road'])
+  })
+
   it('does no graph or provider work beyond 250 km',async () => {
     const r = await local().route([points[0],[117.5,34]],'cycle-main',options,undefined,[],undefined,event)
     expect(r.limitExceededM).toBeGreaterThan(250000)

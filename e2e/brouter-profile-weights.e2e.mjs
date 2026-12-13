@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const dist = path.join(root, 'dist')
-const baseline = path.resolve(process.argv[2] ?? path.join(dist, 'brouter-stage2-verified-20261211', 'win-unpacked', 'resources', 'routing-core'))
+const baseline = path.resolve(process.argv[2] ?? path.join(dist, 'brouter-core'))
 const updated = path.resolve(process.argv[3] ?? path.join(root, 'resources', 'profiles'))
 const reportFile = process.argv[4]
 const dictionary = path.join(baseline, 'profiles2', 'lookups.dat')
@@ -67,7 +67,18 @@ const cases = [
   ['traffic-signals', 'node', 'highway=traffic_signals'],
   ['blocked-node', 'node', 'highway=traffic_signals', 'bicycle=no']
 ]
-const input = cases.map((parts) => parts.join('\t')).join('\n')
+const crossings = [
+  ['bridge', 'way', 'highway=primary', 'bridge=yes', 'bicycle=yes'],
+  ['ferry', 'way', 'route=ferry', 'bicycle=yes'],
+  ['unknown-ferry', 'way', 'route=ferry'],
+  ['blocked-ferry', 'way', 'route=ferry', 'bicycle=no'],
+  ['tunnel', 'way', 'highway=primary', 'tunnel=yes', 'bicycle=yes'],
+  ['exposed', 'way', 'highway=primary', 'tunnel=yes', 'lanes=3'],
+  ['blocked-tunnel', 'way', 'highway=primary', 'tunnel=yes', 'bicycle=no'],
+  ['blocked-access', 'way', 'highway=primary', 'tunnel=yes', 'access=no'],
+  ['motorway', 'way', 'highway=motorway', 'tunnel=yes', 'bicycle=yes'],
+  ['motorroad', 'way', 'highway=primary', 'motorroad=yes', 'tunnel=yes', 'bicycle=yes']
+]
 
 function run(executable, args, input) {
   const result = spawnSync(executable, args, { input, encoding: 'utf8', windowsHide: true })
@@ -81,14 +92,15 @@ await mkdir(dist, { recursive: true })
 const temp = await mkdtemp(path.join(dist, '.brf-probe-'))
 try {
   run(javac, ['--release', '17', '-classpath', jar, '-d', temp, path.join(root, 'e2e', 'fixtures', 'BrfExpressionProbe.java')])
-  const measure = (profileDir, name) => {
+  const measure = (profileDir, name, fixtures = cases, parameters = []) => {
+    const input = fixtures.map(parts => parts.join('\t')).join('\n')
     const output = run(java, ['-classpath', [temp, jar].join(path.delimiter), 'BrfExpressionProbe', dictionary,
-      path.join(profileDir, `${name}.brf`)], input)
+      path.join(profileDir, `${name}.brf`), ...parameters], input)
     return Object.fromEntries(output.split(/\r?\n/).map((line) => {
       const [name, ...numbers] = line.split('\t')
-      const [cost, facility, unpaved, motorTunnel, elevationBufferReduce, motorTrunk] = numbers.map(Number)
+      const [cost, facility, unpaved, motorTunnel, elevationBufferReduce, motorTrunk, initial] = numbers.map(Number)
       assert(Number.isFinite(cost), line)
-      return [name, { cost, facility, unpaved, motorTunnel, elevationBufferReduce, motorTrunk }]
+      return [name, { cost, facility, unpaved, motorTunnel, elevationBufferReduce, motorTrunk, initial }]
     }))
   }
   const report = { dictionary: `${versions[1]}.${versions[2]}`, fixtureCount: cases.length, profiles: {} }
@@ -161,6 +173,27 @@ try {
     close(after.primary.elevationBufferReduce, 0.333)
     report.profiles[name] = { before, after }
   }
+  report.crossings = {}
+  for (const name of [...profiles, 'cycling-distance']) {
+    const probe = (river, mountain) => {
+      const rows = measure(updated, name, crossings, [`roadplan_ferry_pref=${river}`, `roadplan_tunnel_pref=${mountain}`])
+      for (const id of ['blocked-ferry', 'blocked-tunnel', 'blocked-access', 'motorway', 'motorroad']) {
+        assert.equal(rows[id].cost, 10000, name + ' ' + id)
+      }
+      return rows
+    }
+    const defaults = probe(0, 0), prefer = probe(20, 100), pass = probe(10, 200)
+    const km = row => row.cost * 1000 + row.initial
+    for (const id of ['ferry', 'unknown-ferry']) {
+      assert(km(defaults[id]) > km(defaults.bridge))
+      assert(km(prefer[id]) < km(prefer.bridge))
+    }
+    close(prefer.exposed.cost, defaults.exposed.cost)
+    close(prefer.tunnel.cost, Math.max(1, defaults.tunnel.cost - 0.15))
+    close(pass.tunnel.cost, defaults.tunnel.cost + 3.5)
+    report.crossings[name] = { defaults, prefer, pass }
+  }
+  console.log(`Verified ${crossings.length} crossing fixtures × 3 parameter combinations × 3 profiles`)
   if (reportFile) await writeFile(reportFile, `${JSON.stringify(report, null, 2)}\n`)
   console.log(`Verified ${cases.length} fixtures in each BRouter profile (lookup ${report.dictionary})`)
 } finally {

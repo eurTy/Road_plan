@@ -32,6 +32,12 @@ class BRouterProfileCorridors {
   private static final String PRIMARY_TRACK = "highway=trunk bridge=yes cycleway:right=track surface=asphalt";
   private static final String CYCLEWAY = "highway=cycleway surface=asphalt";
   private static final List<String> STRUCTURES = List.of("tunnel", "bridge");
+  private static final List<Corridor> CROSSINGS = List.of(
+    new Corridor("water", "route=ferry bicycle=yes", PRIMARY + " bridge=yes bicycle=yes", 1.04),
+    new Corridor("mountain", PRIMARY + " tunnel=yes bicycle=yes", PRIMARY, 1.04),
+    new Corridor("blocked-water", "route=ferry bicycle=no", PRIMARY + " bridge=yes bicycle=yes", 1.04),
+    new Corridor("blocked-mountain", PRIMARY + " tunnel=yes bicycle=no", PRIMARY, 1.04)
+  );
   private static final int STRUCTURE_RISE = 60;
   private static final String UNKNOWN_PORTAL_GRADE = "roadplan:portal_grade_unknown=1";
   private static final int JITTER_PORTAL = 2100;
@@ -144,8 +150,17 @@ class BRouterProfileCorridors {
 
   private static void buildFixture(Path directory) throws Exception {
     var fixture = new Fixture();
-    for (int index = 0; index < CORRIDORS.size(); index++) {
-      var corridor = CORRIDORS.get(index);
+    int crossingStart = CORRIDORS.size() + STRUCTURES.size() + 2;
+    var crossingPoints = new ArrayList<String>();
+    for (int i = 0; i < CORRIDORS.size() + CROSSINGS.size(); i++) {
+      boolean crossing = i >= CORRIDORS.size();
+      int index = crossing ? crossingStart + i - CORRIDORS.size() : i;
+      var corridor = crossing ? CROSSINGS.get(i - CORRIDORS.size()) : CORRIDORS.get(i);
+      if (crossing) {
+        var a = position(index, 12, 0);
+        var b = position(index, BRANCH_METERS + 348, 0);
+        crossingPoints.add(String.format("%s\t%.6f,%.6f|%.6f,%.6f", corridor.name, a.lon, a.lat, b.lon, b.lat));
+      }
       var start = fixture.node(position(index, 0, 0));
       var fork = fixture.node(position(index, 180, 0));
       var middle = fixture.node(position(index, 180 + BRANCH_METERS / 2, 0));
@@ -161,6 +176,7 @@ class BRouterProfileCorridors {
         fixture.turnRestriction(entry, fork, direct, corridor.restriction.equals("except-bicycle"));
       }
     }
+    Files.write(directory.resolve("crossings.tsv"), crossingPoints);
     for (int i = 0; i <= STRUCTURES.size(); i++) {
       int index = CORRIDORS.size() + i;
       boolean sideRoad = i == STRUCTURES.size();
@@ -199,6 +215,7 @@ class BRouterProfileCorridors {
     fixture.write(directory.resolve("corridors.pbf"));
 
     var ridge = position(CORRIDORS.size() - 1, 180 + BRANCH_METERS / 2, 0);
+    var mountain = position(crossingStart + 1, 1080, 260);
     var jitterStart = position(jitterIndex, 0, 0);
     var jitterEntrance = position(jitterIndex, 300, 0);
     var jitterExit = position(jitterIndex, JITTER_PORTAL, 0);
@@ -206,7 +223,7 @@ class BRouterProfileCorridors {
     var jitterStep = position(jitterIndex, 2130, 0);
     var raster = new ElevationRaster();
     raster.ncols = 331;
-    raster.nrows = 401;
+    raster.nrows = 441;
     raster.xllcorner = 8.37;
     raster.yllcorner = 49.60;
     raster.cellsize = .00065;
@@ -216,6 +233,7 @@ class BRouterProfileCorridors {
       for (int col = 0; col < raster.ncols; col++) {
         double lon = raster.xllcorner + col * raster.cellsize;
         double elevation = 100 + 40 * Math.exp(-Math.pow((lon - ridge.lon) / .0044, 2) - Math.pow((lat - ridge.lat) / .0025, 2));
+        elevation += 20 * Math.exp(-Math.pow((lon - mountain.lon) / .003, 2) - Math.pow((lat - mountain.lat) / .001, 2));
         for (int i = 0; i <= STRUCTURES.size(); i++) {
           int index = CORRIDORS.size() + i;
           var portal = position(index, 180, 0);
@@ -589,6 +607,22 @@ class BRouterProfileCorridors {
       verifyStructures(working, official);
     }
     else if (args[0].equals("verify-structures")) verifyStructures(working, Path.of(args[2]));
+    else if (args[0].equals("verify-parameters")) {
+      var hashes = new java.util.HashSet<Long>();
+      for (var strategy : List.of("", "0", "2")) {
+        for (var ferry : List.of("0", "10", "20")) {
+          for (var tunnel : List.of("0", "100", "200")) {
+            var context = new RoutingContext();
+            context.keyValues = new LinkedHashMap<>();
+            if (!strategy.isEmpty()) context.keyValues.put("roadplan_strategy", strategy);
+            context.keyValues.put("roadplan_ferry_pref", ferry);
+            context.keyValues.put("roadplan_tunnel_pref", tunnel);
+            if (!hashes.add(context.getKeyValueChecksum())) throw new IllegalStateException("profile cache collision");
+          }
+        }
+      }
+      System.out.println("PASS " + hashes.size() + " native profile checksums");
+    }
     else routeMatrix(working, Path.of(args[2]), Path.of(args[3]), Path.of(args[4]));
   }
 }

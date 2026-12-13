@@ -18,6 +18,7 @@ import type {
   FootprintSegment,
   LocalRoutingStatus,
   NogoPoint,
+  PassagePreferences,
   ParsedTrack,
   PrivacyZone,
   PreviewLegRequest,
@@ -279,14 +280,15 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
     const issue = format === 'geojson' ? undefined : navigationExportIssue(plan.legs)
     if (issue) throw new Error(issue)
     const extMap = { gpx: 'gpx', fit: 'fit', geojson: 'geojson' }
+    const split = format === 'fit' && plan.legs.some(leg => leg.mode === 'transfer')
     const res = await dialog.showSaveDialog({
-      title: `导出路书 (${format.toUpperCase()})`,
+      title: split ? '导出 FIT 路书（按非骑行接续分段保存）' : `导出路书 (${format.toUpperCase()})`,
       defaultPath: `${plan.name || 'roadplan-route'}.${extMap[format]}`,
       filters: [{ name: format.toUpperCase(), extensions: [extMap[format]] }]
     })
     if (res.canceled || !res.filePath) return null
-    exportRouteToFile(plan, format, res.filePath)
-    return { savedPath: res.filePath }
+    const savedPaths = exportRouteToFile(plan, format, res.filePath)
+    return savedPaths.length > 1 ? { savedPath: savedPaths[0], savedPaths } : { savedPath: savedPaths[0] }
   })
 
   ipcMain.handle(
@@ -327,7 +329,7 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
     async (
       _ev,
       legs: PreviewLegRequest[],
-      options?: { nogos?: NogoPoint[] }
+      options?: { nogos?: NogoPoint[]; passagePreferences?: PassagePreferences }
     ) => {
       if (!Array.isArray(legs)) return { aborted: true, segments: [] }
       return routing.previewLegs(legs, { ...options, privacyZones: routingPrivacyZones() })

@@ -1,4 +1,4 @@
-import type { BRouterAttempt, RouteLeg, StartupRoutingCheck } from '@shared/types'
+import { DEFAULT_PASSAGE_PREFERENCES, type BRouterAttempt, type PassagePreferences, type RouteLeg, type StartupRoutingCheck } from '@shared/types'
 
 export interface RoutingLog {
   id: string
@@ -10,7 +10,11 @@ export interface RoutingLog {
 }
 
 const strategies = { 'cycle-main': '大路优先', 'cycle-shortest': '最近距离', 'cycle-low-climb': '最小爬坡',
-  'cycle-frontage': '辅路优先', ferry: '轮渡', freehand: '手绘' }
+  'cycle-frontage': '辅路优先', ferry: '轮渡', freehand: '手绘', transfer: '非骑行接续' }
+export const passageLabels = {
+  river: { bridge: '桥梁优先', balanced: '均衡', ferry: '轮渡优先' },
+  mountain: { tunnel: '走隧道优先', balanced: '均衡', pass: '翻垭口优先' }
+}
 export const resultLabels = {
   route: '已接通', 'no-route': '未找到路线', 'network-error': '网络故障', 'http-error': '请求失败',
   timeout: '超时', 'invalid-response': '响应无效', cooldown: '冷却中', audit: '需本地核验',
@@ -41,8 +45,10 @@ export function startupLog(check: StartupRoutingCheck): RoutingLog {
 }
 
 // Project only known labels, counts and timings. Never copy geometry, URLs, server text or a request payload.
-export function routeLog(id: string, leg: RouteLeg, elapsed: number, corridor = false): RoutingLog {
+export function routeLog(id: string, leg: RouteLeg, elapsed: number,
+  preferences: PassagePreferences = DEFAULT_PASSAGE_PREFERENCES, corridor = false): RoutingLog {
   const d = leg.diagnostics
+  const { river, mountain } = d?.passagePreferences ?? preferences
   const timings = d?.timings
   const parts = leg.parts ?? []
   const engines = new Set(parts.map(p => p.source))
@@ -55,6 +61,7 @@ export function routeLog(id: string, leg: RouteLeg, elapsed: number, corridor = 
   const first = !d?.reused && timings ? timings.firstRouteVisibleMs : elapsed
   const total = !d?.reused && timings ? timings.finalReviewMs : elapsed
   const details = ['首线 ' + duration(first) + (leg.reviewPending ? '' : ' · 全程 ' + duration(total)),
+    '跨河 · ' + passageLabels.river[river] + '　穿山 · ' + passageLabels.mountain[mountain],
     '高德请求 ' + (d?.reused ? 0 : timings?.amapRequests ?? 0) + ' 次 · 复用 ' + (d?.reused ? 0 : timings?.amapReuses ?? 0) + ' 次']
   if (leg.limitExceededM) details.push('单段超过 250 km')
   for (const a of d?.reused ? [] : d?.attempts ?? []) details.push(endpoint(a.target) + ' · ' + resultLabels[a.result] + http(a.httpStatus) +

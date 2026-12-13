@@ -181,6 +181,12 @@ async function main() {
         const parsed = new URL(reqUrl, 'http://127.0.0.1')
         const rawLonlats = parsed.searchParams.get('lonlats') || '116.39,39.9|116.41,39.91'
         const pairs = rawLonlats.split('|').map((p) => p.split(',').map(Number))
+        if (process.argv.includes('--port-transfer') && Math.abs(pairs[0][0] - 114.118) < .001 &&
+            Math.abs(pairs.at(-1)[0] - 114.11906) < .001) {
+          res.writeHead(400)
+          res.end('no track found at pass=0')
+          return
+        }
         const network = reviewBridge ? reviewNetworkPath(pairs, parsed.searchParams.get('alternativeidx')) : null
         const pts2d = overLimitDetour ? fixtureRoadPath([pairs[0], [pairs[0][0], pairs[0][1] + 1.20],
           [pairs.at(-1)[0], pairs.at(-1)[1] + 1.20], ...pairs.slice(1)]) : network?.coordinates ?? fixtureRoadPath(pairs)
@@ -510,6 +516,17 @@ async function main() {
         panels.push(grip)
         assert.equal(await grip.evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)')
         assert.equal(await win.locator('.window-titlebar').count(), 0)
+        const controls = win.getByTestId('window-controls')
+        const right = await win.evaluate(() => window.innerWidth)
+        for (const offset of [120, 72, 24]) {
+          await win.mouse.move(right - offset, 85)
+          await controls.waitFor({ state: 'hidden' })
+          await win.mouse.move(right - offset, 27)
+          await controls.waitFor({ state: 'visible', timeout: 280 })
+        }
+        await win.mouse.move(right - 24, 85)
+        await controls.waitFor({ state: 'hidden' })
+        console.log('E2E: all three window buttons appeared on direct entry below the top edge')
       }
       const triggerBounds = await enter.boundingBox()
       await enter.click()
@@ -640,6 +657,128 @@ async function main() {
       assert.deepEqual(await frame(), initial)
       assert.deepEqual(runtimeErrors, [])
       console.log('E2E PASS: window chrome, fullscreen editing, windowed focus, top-edge search, cancel, waypoint selection and restoration')
+      return
+    }
+    if (process.argv.includes('--port-transfer')) {
+      await clickReviewStops([[114.118, 22.548], [114.119060, 22.503143]])
+      await win.locator('[data-leg-mode=transfer]').waitFor()
+      await win.waitForFunction(async () => {
+        const data = await window.__roadplanMap.getSource('planner-route').getData()
+        return data.features.length === 2 && data.features.every(f => f.properties.legIndex !== 1)
+      })
+      assert.equal(await win.locator('[data-stop-coordinates]').count(), 4)
+      assert.equal(await win.getByText('未接通', { exact: true }).count(), 0)
+      const output = path.join(tmpUserData, 'transfer.gpx')
+      await app.evaluate(({ dialog }, filePath) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath }) }, output)
+      await win.getByRole('button', { name: 'GPX', exact: true }).click()
+      await win.getByText(/已导出 分段 GPX/).first().waitFor()
+      assert.equal(fs.readFileSync(output, 'utf8').match(/<trkseg>/g)?.length, 2)
+      await assertIsolated()
+      assert.deepEqual(runtimeErrors, [])
+      console.log('E2E PASS: two riding legs, four stops, no fictitious road at the port, one GPX with two tracks')
+      return
+    }
+    if (process.argv.includes('--elevation-click')) {
+      let release
+      routeGate = new Promise(resolve => { release = resolve })
+      try {
+        await clickReviewStops([[9, 49.6], [9.16, 49.6]])
+        const bar = win.getByTestId('map-activity')
+        await bar.waitFor()
+        assert.equal((await bar.boundingBox()).height, 2)
+        assert.equal(await bar.innerText(), '')
+      } finally { release(); routeGate = undefined }
+      const chart = win.getByTestId('elevation-chart-container').locator('canvas')
+      await chart.waitFor()
+      await win.waitForTimeout(450)
+      const frame = await chart.boundingBox()
+      const at = part => win.mouse.move(frame.x + part * frame.width, frame.y + .38 * frame.height)
+      await win.evaluate(() => {
+        window.__elevationMoves = 0
+        window.__roadplanMap.on('movestart', () => { window.__elevationMoves++ })
+      })
+      const camera = () => win.evaluate(() => ({
+        center: window.__roadplanMap.getCenter().toArray(), moves: window.__elevationMoves
+      }))
+      const stationary = async expected => {
+        await win.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+        assert.deepEqual(await camera(), expected)
+      }
+      const settled = async (before, part) => {
+        // A hidden window can deliver MapLibre's final animation frame well after the nominal 60 ms.
+        await win.waitForFunction(moves => window.__elevationMoves > moves && !window.__roadplanMap.isMoving(),
+          before.moves, { polling: 40, timeout: 10000 })
+        const after = await camera()
+        const [lon, lat] = after.center
+        assert(Math.abs(lon - (9 + .16 * part)) < .02 && Math.abs(lat - 49.6) < .00001)
+        return after
+      }
+      const first = await camera()
+      await at(.26)
+      await stationary(first)
+      await win.mouse.down()
+      const hit = await settled(first, .26)
+      await at(.67)
+      const dragged = await settled(hit, .67)
+      await win.mouse.up()
+      await at(.45)
+      await stationary(dragged)
+      await win.mouse.down()
+      const held = await settled(dragged, .45)
+      await win.evaluate(() => window.dispatchEvent(new Event('blur')))
+      await at(.75)
+      await win.mouse.up()
+      await stationary(held)
+      await assertIsolated()
+      assert.deepEqual(runtimeErrors, [])
+      console.log('E2E PASS: activity bar, hover stationary, press and drag linked to map, release and blur stop tracking', first, hit, dragged)
+      return
+    }
+    if (process.argv.includes('--long-drag')) {
+      const pins = [[9, 49.6], [10.7, 49.6]]
+      await clickReviewStops(pins)
+      await win.waitForFunction(async () => (await window.__roadplanMap.getSource('planner-route').getData())
+        .features.some(f => f.geometry.coordinates.length >= 13))
+      const hit = await win.evaluate(() => {
+        const map = window.__roadplanMap, rect = map.getCanvas().getBoundingClientRect()
+        map.jumpTo({ center: [9.852, 49.6], zoom: 12 })
+        return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) }
+      })
+      await win.waitForFunction(() => {
+        const map = window.__roadplanMap
+        return map.queryRenderedFeatures(map.project(map.getCenter()), { layers: ['planner-route-line'] }).length
+      })
+      const target = await win.evaluate(({ x, y }) => {
+        const map = window.__roadplanMap, rect = map.getCanvas().getBoundingClientRect()
+        return map.unproject([x - rect.left, y - 80 - rect.top]).toArray()
+      }, hit)
+      await win.mouse.move(hit.x, hit.y)
+      await win.mouse.down()
+      await win.mouse.move(hit.x, hit.y - 80, { steps: 6 })
+      await win.waitForFunction(async () => (await window.__roadplanMap.getSource('planner-preview').getData()).features.length > 0)
+      routeGate = new Promise(resolve => { releaseRouteGate = resolve })
+      const initialRequests = graphRequests
+      try {
+        await win.mouse.up()
+        await win.getByText(/改道算路中/).first().waitFor()
+        await win.waitForTimeout(500)
+        assert(graphRequests > initialRequests, 'The formal bend solve is pending')
+        await win.evaluate(() => window.__roadplanMap.jumpTo({ center: [10.78, 49.6], zoom: 14 }))
+        await win.mouse.click(hit.x, hit.y)
+        await win.locator('[data-waypoint-index="2"]').waitFor()
+      } finally {
+        releaseRouteGate()
+        routeGate = undefined
+      }
+      await win.waitForFunction(async ([lon, lat]) => {
+        const roads = (await window.__roadplanMap.getSource('planner-route').getData()).features
+        return roads.some(f => f.properties.legIndex === 1) && roads.some(f => f.properties.legIndex === 0 &&
+          f.geometry.coordinates.some(([x, y]) => Math.hypot(x - lon, y - lat) < 0.00002))
+      }, target)
+      await win.getByText(/改道算路中/).first().waitFor({ state: 'detached' })
+      await assertIsolated()
+      assert.deepEqual(runtimeErrors, [])
+      console.log('E2E PASS: 122 km drag kept the release point after adding the next stop during a delayed solve')
       return
     }
     if (process.argv.includes('--bend-geometry')) {
@@ -944,6 +1083,21 @@ async function main() {
     assert.deepEqual(light.sidebar, [12, 12 + titleHeight, 328, 12])
     assert.deepEqual(light.opaqueTools, [])
     assert(light.clear && light.filter.includes('blur(24px)'))
+    const routingButton = win.getByRole('button', { name: '算路与缓存', exact: true })
+    const passage = win.getByTestId('passage-settings')
+    const choosePassage = async (river, mountain, expected) => {
+      await routingButton.click()
+      const group = label => passage.getByRole('group', { name: label })
+      const save = passage.getByRole('button', { name: '保存偏好' })
+      assert(await save.isDisabled())
+      await group('跨河偏好').getByRole('button', { name: river }).click()
+      await group('穿山偏好').getByRole('button', { name: mountain }).click()
+      await save.click()
+      assert.deepEqual(await win.evaluate(() => JSON.parse(localStorage.getItem('meridian_passage_preferences'))), expected)
+      await win.getByRole('dialog').getByRole('button', { name: '关闭弹窗' }).click()
+    }
+    const beforePreferences = graphRequests
+    await choosePassage('轮渡优先', '翻垭口优先', { river: 'ferry', mountain: 'pass' })
     await themeButton.click()
     const dark = await palette()
     assert.deepEqual(dark.opaqueTools, [])
@@ -952,6 +1106,9 @@ async function main() {
     assert.equal(await root.getAttribute('data-theme'), 'dark')
     assert.notEqual(dark.glass, light.glass)
     assert.notEqual(dark.ink, light.ink)
+    await choosePassage('桥梁优先', '均衡', { river: 'bridge', mountain: 'balanced' })
+    assert.equal(graphRequests, beforePreferences)
+    console.log('E2E: saved global passage preferences in both themes without routing an empty plan')
     await themeButton.click()
     assert.equal((await palette()).stored, 'light')
     await win.getByTitle('收起侧栏').click()
@@ -1158,7 +1315,7 @@ async function main() {
     await strategy('cycle-shortest').click()
     await waitForMode('cycle-shortest', 3)
     await win.getByTitle('撤销 (Ctrl+Z)').click()
-    await waitForMode('cycle-low-climb', 3)
+    await waitForMode('cycle-shortest', 2)
     await win.getByTitle('重做 (Ctrl+Y)').click()
     await waitForMode('cycle-shortest', 3)
     await win.waitForFunction(async () => (await window.__roadplanMap.getSource('planner-route').getData()).features.length === 3)
@@ -1803,8 +1960,16 @@ async function main() {
     assert.equal(await win.locator('[data-testid="route-choice-badge"][aria-pressed="true"]').count(), 0,
       'Recomputing a strategy starts with its original route')
     reviewBridge = false
+    await win.getByTestId('review-pending-0').waitFor({ state: 'detached' })
+    const beforeCachedMain = graphRequests
     await strategy('cycle-main').click()
+    await win.locator('[data-leg-mode="cycle-main"]').waitFor({ state: 'attached' })
+    await reviewCard.waitFor({ state: 'visible' })
+    assert.equal(graphRequests, beforeCachedMain, 'Returning to the reviewed main road reuses both the route and its alternatives')
+    await editLeg(0)
+    await win.getByTestId('retry-leg-0').click()
     await reviewCard.waitFor({ state: 'detached', timeout: 8000 })
+    assert(graphRequests > beforeCachedMain, 'An explicit refresh requests the updated network')
     for (const [policy, text] of [['yes', '轮渡 · 可携车'], ['unknown', '轮渡 · 携车条件未知']]) {
       mainFerry = policy
       await editLeg(0)

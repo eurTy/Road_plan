@@ -286,6 +286,8 @@ interface PendingTile {
 }
 
 export class BRouterTileCache {
+  private graphRevision = 0
+  get revision(): number { return this.graphRevision }
   private readonly downloads = new Map<string, PendingTile>()
   private readonly validated = new Map<string, string>()
   private readonly waitingForSlot = new Set<() => void>()
@@ -505,6 +507,7 @@ export class BRouterTileCache {
           const fingerprint = this.fingerprint(status, version)
           if (this.validated.get(path) !== fingerprint) {
             await validateTile(path, status.size, version)
+            if (this.validated.has(path)) this.graphRevision++
             this.validated.set(path, fingerprint)
           }
           if (touch && directory === this.cacheDir && !this.protectedTiles.has(name)) {
@@ -512,7 +515,7 @@ export class BRouterTileCache {
           }
           return path
         } catch {
-          this.validated.delete(path)
+          if (this.validated.delete(path)) this.graphRevision++
         }
       }
       return undefined
@@ -585,6 +588,7 @@ export class BRouterTileCache {
     for (const name of index.entries.keys()) {
       if (seen.has(name)) continue
       index.entries.delete(name)
+      this.graphRevision++
       this.validated.delete(join(this.cacheDir, name))
       changed = true
     }
@@ -651,6 +655,7 @@ export class BRouterTileCache {
       return 'busy'
     }
     index.entries.delete(name)
+    this.graphRevision++
     this.validated.delete(path)
     this.deferredRemovals.delete(name)
     return 'removed'
@@ -786,6 +791,7 @@ export class BRouterTileCache {
       await this.serialize(async () => {
         signal.throwIfAborted()
         await rename(pending, path)
+        this.graphRevision++
         const landed = await stat(path)
         this.validated.set(path, this.fingerprint(landed, version))
         await this.recordUse(name, landed, true).catch(() => undefined)

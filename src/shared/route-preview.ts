@@ -139,6 +139,7 @@ export function previewFeatures(legs: PreviewLeg[], segments: PreviewSegment[] =
     type: 'Feature', properties, geometry: { type: 'LineString', coordinates: line.map(([lon, lat]) => [lon, lat]) }
   })
   legs.forEach((leg, side) => {
+    if (leg.mode === 'transfer') return
     const segment = segments[side]
     if (segment?.status === 'blocked') return
     const drawn = leg.mode === 'freehand' || leg.mode === 'ferry'
@@ -225,6 +226,7 @@ export function prepareWaypointPreview(stops: RouteWaypoint[], legs: RouteLeg[],
     const legIndex = before ? index - 1 : index
     const leg = legs[legIndex]
     const mode = leg?.requestedMode ?? leg?.mode ?? defaultMode
+    if (mode === 'transfer') return []
     const via = leg?.viaCoords ?? []
     const endpoint: PreviewPoint = [other.lon, other.lat]
     const anchor = via.at(before ? -1 : 0) ?? endpoint

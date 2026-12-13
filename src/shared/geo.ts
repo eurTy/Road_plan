@@ -441,7 +441,7 @@ export function exceedsSegmentLimit(leg: RouteLeg): boolean {
 /** Inclusive ranges with a real road trace, or an explicitly drawn / ferry leg.
  * Older completed legs have no source metadata. Preserve their supplied geometry. */
 export function completedRouteParts(leg: RouteLeg): (Omit<RoutePart, 'source'> & { source?: RoutePart['source'] })[] {
-  if (leg.isPending || leg.coordinates.length < 2) return []
+  if (leg.mode === 'transfer' || leg.isPending || leg.coordinates.length < 2) return []
   const cycling = isCyclingMode(leg.mode)
   if (exceedsSegmentLimit(leg)) return []
   if (leg.parts?.length) {
@@ -459,6 +459,7 @@ export function hasProhibitedCrossing(leg: Pick<RouteLeg, 'risks' | 'routingIssu
 
 export function navigationExportIssue(legs: RouteLeg[]): string | undefined {
   if (!legs.length) return '请先规划路线'
+  if (legs.every(leg => leg.mode === 'transfer')) return '仅有非骑行接续，没有可导出的骑行路段'
   if (legs.some((leg) => leg.isPending)) return '路线仍有未完成的分段，请先完成算路'
   if (legs.some(exceedsSegmentLimit)) {
     return ROUTE_LEG_LIMIT_MESSAGE
@@ -476,7 +477,7 @@ export function navigationExportIssue(legs: RouteLeg[]): string | undefined {
   if (legs.some((leg) => isCyclingMode(leg.mode) && lacksRoutingCoverage(leg.routingIssue))) {
     return '路线缺少部分地区的路网，请在「算路与缓存」补齐后重算'
   }
-  if (legs.some((leg) => leg.coordinates.length < 2)) {
+  if (legs.some((leg) => leg.mode !== 'transfer' && leg.coordinates.length < 2)) {
     return '路线有未接通的分段，请先重算该段'
   }
   if (legs.some((leg) => isCyclingMode(leg.mode) &&

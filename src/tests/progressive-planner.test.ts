@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { navigationExportIssue } from '../shared/geo'
+import { DEFAULT_PASSAGE_PREFERENCES } from '../shared/types'
 import type { Coord, CorridorRequest, CorridorResult, ProjectStatePayload, RouteComputeOptions, RouteResult, RouteReviewUpdate, RoutingMode } from '../shared/types'
 import { useAppStore, clearLegCacheForTests, interruptLegReview } from '../renderer/src/store/useAppStore'
 
 const state = useAppStore.getState
+const ferryAndPass = { river: 'ferry', mountain: 'pass' } as const
 const cancel = vi.fn(async (_key?: string) => {})
 let deliver: (packet: RouteReviewUpdate) => void
 const replies: RouteReviewUpdate[] = []
@@ -36,7 +38,7 @@ beforeEach(() => {
   clearLegCacheForTests()
   state().clearRoute()
   useAppStore.setState({ defaultRoutingMode: 'cycle-main', nogoPoints: [], amapKey: '',
-    routingLogs: [], preferLocal: false, localRoutingStatus: null })
+    routingLogs: [], preferLocal: false, passagePreferences: DEFAULT_PASSAGE_PREFERENCES, localRoutingStatus: null })
   early = false
   replies.length = 0
   vi.clearAllMocks()
@@ -48,6 +50,61 @@ beforeEach(() => {
 afterEach(() => { state().clearRoute(); vi.unstubAllGlobals(); vi.useRealTimers() })
 
 describe('progressive planner', () => {
+  it.each(['cycle-main', 'cycle-low-climb', 'cycle-shortest'] as const)(
+    'separates both passage preferences in the %s cache, review input, logs and history', async mode => {
+      const setItem = vi.fn()
+      vi.stubGlobal('localStorage', { setItem })
+      state().setDefaultRoutingMode(mode)
+      await plan()
+      deliver(replies[0])
+      const bridgeAndPass = { ...ferryAndPass, river: 'bridge' } as const
+      for (const pref of [bridgeAndPass, ferryAndPass]) {
+        await state().setPassagePreferences(pref)
+        expect(computeRoute.mock.calls.at(-1)!.slice(1)).toEqual([mode, expect.objectContaining({ passagePreferences: pref })])
+        expect(state().legs[0].mode).toBe(mode)
+        expect(setItem).toHaveBeenLastCalledWith('meridian_passage_preferences', JSON.stringify(pref))
+        deliver(replies.at(-1)!)
+      }
+      expect(new Set(replies.map(r => r.inputHash)).size).toBe(3)
+      expect(state().routingLogs[0].details).toContain('跨河 · 轮渡优先　穿山 · 翻垭口优先')
+      await state().setPassagePreferences(ferryAndPass)
+      state().undoPlanner()
+      expect(state().passagePreferences).toEqual(bridgeAndPass)
+      expect(setItem).toHaveBeenLastCalledWith('meridian_passage_preferences', JSON.stringify(bridgeAndPass))
+      state().redoPlanner()
+      expect(state().passagePreferences).toEqual(ferryAndPass)
+      expect(setItem).toHaveBeenLastCalledWith('meridian_passage_preferences', JSON.stringify(ferryAndPass))
+      await state().setPassagePreferences(DEFAULT_PASSAGE_PREFERENCES)
+      expect(computeRoute).toHaveBeenCalledTimes(3)
+      expect(state().routingLogs[0].details).toContain('跨河 · 桥梁优先　穿山 · 均衡')
+    })
+
+  it('only reapplies preferences to cycling legs, leaving hand-drawn and explicit ferry geometry alone', async () => {
+    await plan(4)
+    for (const reply of replies) deliver(reply)
+    useAppStore.setState(s => ({ legs: [s.legs[0], { ...s.legs[1], mode: 'freehand' }, { ...s.legs[2], mode: 'ferry' }] }))
+    const untouched = state().legs.slice(1)
+    computeRoute.mockClear()
+    await state().setPassagePreferences(ferryAndPass)
+    expect(computeRoute).toHaveBeenCalledTimes(1)
+    expect(state().legs.slice(1)).toEqual(untouched)
+  })
+
+  it('resumes an interrupted passage change on redo using the new inputs', async () => {
+    await plan()
+    deliver(replies[0])
+    const pending = state().setPassagePreferences(ferryAndPass)
+    state().undoPlanner()
+    await pending
+    expect(state().passagePreferences).toEqual(DEFAULT_PASSAGE_PREFERENCES)
+    state().redoPlanner()
+    await settled()
+    expect(computeRoute).toHaveBeenCalledTimes(3)
+    expect(computeRoute.mock.calls[2][2].passagePreferences).toEqual(ferryAndPass)
+    deliver(replies[1])
+    expect(state().legs[0].reviewPending?.requestKey).toBe(replies[2].requestKey)
+  })
+
   it('keeps the corrected route identity through name enrichment and the asynchronous review', async () => {
     await plan()
     const original = state().legs[0]
@@ -141,14 +198,74 @@ describe('progressive planner', () => {
     expect(state().legs[0].distanceM).toBe(999)
   })
 
-  it('refreshes dynamic provider evidence when returning to a previously reviewed strategy', async () => {
+  it('reuses reviewed alternatives and advisory risks on a strategy round trip until an explicit refresh', async () => {
     await plan()
     const packet = replies[0]
-    deliver({ ...packet, result: { ...packet.result, review: state().legs[0].review } })
+    const review = state().legs[0].review
+    deliver({ ...packet, result: { ...packet.result, review, diagnostics: { policy: 'online', attempts: [] },
+      warning: '桥梁未标明骑行通道', risks: [{ kind: 'bridge', label: '桥梁', distanceM: 400,
+        access: 'unverified', coordinates: packet.result.coordinates }] } })
     await state().setCyclingStrategy('cycle-shortest')
     await state().setCyclingStrategy('cycle-main')
+    expect(computeRoute).toHaveBeenCalledTimes(2)
+    expect(state().legs[0]).toMatchObject({ distanceM: 999, review, needsManualVerify: true, diagnostics: { reused: true } })
+    expect(state().routingLogs[0].source).toContain('路线复用')
+    await state().retryLeg(state().legs[0].id)
     expect(computeRoute).toHaveBeenCalledTimes(3)
     expect(state().legs[0].reviewPending?.requestKey).toBe(replies[2].requestKey)
+    deliver({ ...replies[2], status: 'timeout' })
+    await state().removeWaypoint(1)
+    await add(1)
+    expect(computeRoute).toHaveBeenCalledTimes(4)
+  })
+
+  it('reuses the original stop when snapped roads meet, but rejects a different carriageway', async () => {
+    await plan(3)
+    const junction: Coord = [114.21, 30.5001, 24]
+    for (const [i, reply] of replies.entries()) {
+      const ends = [...reply.result.coordinates]
+      ends[1 - i] = junction
+      deliver({ ...reply, result: geometry(ends, 999) })
+    }
+    await state().setLegMode(0, 'cycle-shortest')
+    deliver(replies[2])
+    await state().setLegMode(0, 'cycle-main')
+    expect(computeRoute).toHaveBeenCalledTimes(3)
+    expect(state().legs[0].coordinates.at(-1)).toEqual(junction)
+    await state().setLegMode(0, 'cycle-shortest')
+    useAppStore.setState(({ legs }) => ({ legs: [legs[0], { ...legs[1], coordinates: [[114.21, 30.5002], legs[1].coordinates[1]] }] }))
+    await state().setLegMode(0, 'cycle-main')
+    expect(computeRoute).toHaveBeenCalledTimes(4)
+    expect(computeRoute.mock.calls.at(-1)![0][1]).toEqual([114.21, 30.5002])
+  })
+
+  it('isolates the result cache after privacy, exclusion and provider changes', async () => {
+    const project = { filePath: 'route.gpkg', privacyZones: [] } as unknown as ProjectStatePayload
+    state().setProject(project)
+    await plan()
+    deliver(replies[0])
+    state().setProject({ ...project, privacyZones: [{ shapeType: 'circle', radiusM: 100,
+      coordinates: [[114.2, 30.5]], enabled: true, zoneId: 'home', exitGates: [], createdAt: '', name: '' }] })
+    await state().removeWaypoint(1)
+    await add(1)
+    expect(computeRoute).toHaveBeenCalledTimes(2)
+    deliver(replies[1])
+    await state().addNogoPoint(114.2, 30.5)
+    expect(computeRoute).toHaveBeenCalledTimes(3)
+    expect(computeRoute.mock.calls[2][2].nogos).toHaveLength(1)
+    deliver(replies[2])
+    state().setAmapKey('test-key')
+    await state().removeWaypoint(1)
+    await add(1)
+    expect(computeRoute).toHaveBeenCalledTimes(4)
+  })
+
+  it.each(['blocked-crossing', 'blocked-ferry', 'outside-coverage'] as const)('does not cache %s even when coordinates are present', async code => {
+    await plan()
+    deliver({ ...replies[0], result: { ...replies[0].result, routingIssue: { code } } })
+    await state().removeWaypoint(1)
+    await add(1)
+    expect(computeRoute).toHaveBeenCalledTimes(2)
   })
 
   it('keeps the foreground route on footprint edits but cancels review of the old project revision', async () => {
@@ -199,6 +316,7 @@ describe('progressive planner', () => {
     retry: () => state().retryLeg(state().legs[0].id),
     change: () => state().setLegMode(0,'cycle-shortest'),
     global: () => state().setCyclingStrategy('cycle-low-climb'),
+    passage: () => state().setPassagePreferences(ferryAndPass),
     split: () => state().insertWaypointAtLeg(0,114.205,30.5),
     remove: () => state().removeWaypoint(1),
     merge: () => state().mergeLegs(0,1),
@@ -226,6 +344,7 @@ describe('progressive planner', () => {
     const pending = state().reconstructCorridor(leg.id, provider.id)
     await state().reconstructCorridor(leg.id, provider.id)
     expect(start).toHaveBeenCalledTimes(1)
+    expect(start.mock.calls[0][0].passagePreferences).toEqual(state().passagePreferences)
     const done = async () => {
       resolve({ alternative: { ...graph, id: 'built', reconstructedFrom: provider.id } })
       await pending
@@ -234,9 +353,11 @@ describe('progressive planner', () => {
   }
 
   it('attaches a manual graph choice without moving the main line, then switches and restores', async () => {
+    await state().setPassagePreferences(ferryAndPass)
     const { done, leg } = await trial()
     await done()
     expect(state().routingLogs[0].title).toContain('3D 试算')
+    expect(state().routingLogs[0].details).toContain('跨河 · 轮渡优先　穿山 · 翻垭口优先')
     expect(state().legs[0].coordinates).toBe(leg.coordinates)
     expect(state().corridorJobs).toEqual({})
     expect(state().legs[0].review?.alternatives?.find(a => a.id === 'provider')?.reviewOnly).toBe(true)

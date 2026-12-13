@@ -36,7 +36,7 @@ import {
 } from '@shared/opacity'
 import type { BasemapId, Coord, CuePoint, PrivacyZone, RouteLeg } from '@shared/types'
 import { isCyclingMode } from '@shared/route-choices'
-import { firstFrameStarts, hasEditableBends, interruptLegReview, mergedStopIndices, planStoreBend, selectMeasuredLegs, useAppStore } from '../store/useAppStore'
+import { currentBendLeg, firstFrameStarts, hasEditableBends, interruptLegReview, mergedStopIndices, planStoreBend, selectMeasuredLegs, useAppStore } from '../store/useAppStore'
 import { prepareBendPreview, prepareWaypointPreview, PreviewQueue, previewFeatures, previewRanges, previewHint as formatPreviewHint } from '@shared/route-preview'
 import { PreviewContext } from './preview-context'
 import { projectBends } from '@shared/route-bends'
@@ -46,6 +46,7 @@ import { routeChoiceAt, draggedPastThreshold, DRAG_THRESHOLD_PX } from './route-
 import { RouteChoicePrompt } from './RouteChoicePrompt'
 import { movablePanel } from './movable-panel'
 import { steepRiskDetails } from './elevation-profile'
+import { watchMapActivity } from './map-activity'
 
 interface CueEditorState {
   x: number
@@ -133,6 +134,7 @@ function ensureMapLibreWorker(): void {
 
 export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitialFrame }) => {
   const containerRef = useRef<HTMLDivElement | null>(null)
+  const progressRef = useRef<HTMLDivElement | null>(null)
   const mapRef = useRef<maplibregl.Map | null>(null)
   const waypointMarkersRef = useRef<Map<string, WaypointMarkerEntry>>(new Map())
   const cueMarkersRef = useRef<maplibregl.Marker[]>([])
@@ -162,12 +164,13 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
   }, [mapMenuOpen])
   const [isBending, setIsBending] = useState(false)
   const lineDragRef = useRef<LineDrag | null>(null)
+  const committingBend = useRef<LineDrag | null>(null)
   const [previewHint, setPreviewHint] = useState('')
   const [previewContext] = useState(() => new PreviewContext())
   const [previews] = useState(() => new PreviewQueue(
     (legs) => {
-      const nogos = useAppStore.getState().nogoPoints
-      return window.roadplan.previewRoute(legs, { nogos: nogos.length ? nogos : undefined })
+      const { nogoPoints, passagePreferences } = useAppStore.getState()
+      return window.roadplan.previewRoute(legs, { nogos: nogoPoints.length ? nogoPoints : undefined, passagePreferences })
     },
     (frame, segments, retrace) => {
       const map = mapRef.current
@@ -194,6 +197,7 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
   }
 
   const clearPreviewLayer = () => {
+    committingBend.current = null
     setPreviewHint('')
     const map = mapRef.current
     if (map) previewContext.update(map, [], [], 'WGS84')
@@ -209,7 +213,7 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
     lineDragRef.current = null
     setIsBending(false)
     stopPreviewRequests()
-    clearPreviewLayer()
+    if (committingBend.current !== drag) clearPreviewLayer()
     if (mapRef.current) mapRef.current.getCanvas().style.cursor = ''
   }
 
@@ -275,6 +279,7 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
       attributionControl: { compact: true }
     })
 
+    const stopActivity = watchMapActivity(map, progressRef.current!)
     map.getCanvas().addEventListener('webglcontextlost', (e) => {
       e.preventDefault()
       useAppStore.getState().pushToast('地图 WebGL 上下文短暂中断，正在尝试恢复...', 'warning')
@@ -380,9 +385,13 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
     }
 
     let lineHandledClick = false
+    let waypointGrab: { id: string; offset: maplibregl.Point } | undefined
     map.on('mousedown', (event) => {
       const mouse = event.originalEvent
       if (mouse.button !== 0) return
+      const id = mouse.target instanceof Element ? mouse.target.closest<HTMLElement>('[data-waypoint-id]')?.dataset.waypointId : undefined
+      const entry = id && waypointMarkersRef.current.get(id)
+      waypointGrab = id && entry ? { id, offset: event.point.sub(map.project(entry.marker.getLngLat())) } : undefined
       lineHandledClick = false
       const st = useAppStore.getState()
       if (!normalPlanner(st) || mouse.target !== canvas || mouse.shiftKey || mouse.ctrlKey || mouse.metaKey || mouse.altKey) return
@@ -400,6 +409,15 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
       canvas.focus({ preventScroll: true })
       lineDragRef.current = { leg, bend, radius, picked, startX: mouse.clientX, startY: mouse.clientY, moved: false }
     })
+    // MapLibre commits the last mousemove, which can lag behind mouseup on busy frames.
+    // Sample the release before Marker fires dragend, preserving the original grip offset.
+    map.on('mouseup', (event) => {
+      if (!waypointGrab || event.originalEvent.button !== 0) return
+      const { id, offset } = waypointGrab
+      waypointGrab = undefined
+      const entry = waypointMarkersRef.current.get(id)
+      if (entry?.isDragging) entry.marker.setLngLat(map.unproject(event.point.sub(offset)))
+    })
     const moveLine = (event: MouseEvent) => {
       const drag = lineDragRef.current
       if (!drag) return
@@ -407,6 +425,7 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
       if (!drag.moved) {
         if (!draggedPastThreshold(event.clientX - drag.startX, event.clientY - drag.startY)) return
         lineHandledClick = true
+        if (committingBend.current) clearPreviewLayer()
         if (drag.leg.reviewPending || useAppStore.getState().corridorJobs[drag.leg.id]) {
           lineDragRef.current = null
           drag.leg = interruptLegReview(drag.leg)
@@ -430,10 +449,13 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
     const releaseLine = (event: MouseEvent) => {
       const drag = lineDragRef.current
       if (event.button !== 0 || !drag) return
+      if (drag.moved) committingBend.current = drag
       endLineDrag()
       if (drag.moved) {
         const target = cursorWgs(event)
+        setPreviewHint(hint => hint ? '改道算路中 · ' + hint : '改道算路中…')
         void useAppStore.getState().reshapeLeg(drag.leg, drag.bend.viaIndex, drag.bend.replace, target, drag.picked, drag.radius)
+          .finally(() => { if (committingBend.current === drag) clearPreviewLayer() })
       }
     }
     const escapeLine = (event: KeyboardEvent) => {
@@ -441,7 +463,13 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
     }
     const removeDragWatcher = useAppStore.subscribe((st) => {
       const drag = lineDragRef.current
-      if (drag && (!normalPlanner(st) || !st.legs.includes(drag.leg) || st.isLegRouting(drag.leg.id))) endLineDrag()
+      if (drag) {
+        const current = currentBendLeg(st.legs, drag.leg)
+        if (!normalPlanner(st) || !current || st.isLegRouting(drag.leg.id)) endLineDrag()
+        else drag.leg = current
+      }
+      const pending = committingBend.current
+      if (pending && (!normalPlanner(st) || st.legs[pending.leg.fromIndex]?.id !== pending.leg.id)) clearPreviewLayer()
     })
     window.addEventListener('mousemove', moveLine, true)
     window.addEventListener('mouseup', releaseLine, true)
@@ -602,6 +630,7 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
 
     mapRef.current = map
     return () => {
+      stopActivity()
       styleLoadedRef.current = false
       appliedBasemapRef.current = null
       removeDragWatcher()
@@ -612,6 +641,7 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
       window.removeEventListener('keydown', escapeLine)
       window.removeEventListener('blur', endLineDrag)
       lineDragRef.current = null
+      committingBend.current = null
       stopPreviewRequests()
       for (const entry of waypointMarkersRef.current.values()) entry.marker.remove()
       waypointMarkersRef.current.clear()
@@ -1551,6 +1581,7 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
 
   return (
     <div ref={containerRef} className="w-full h-full relative" data-testid="route-map" data-bending={isBending || undefined}>
+      <div ref={progressRef} className="map-activity" data-testid="map-activity" role="progressbar" hidden />
       <MapRouteChoices map={mapRef.current} legs={legs} crs={activeCrs} styleEpoch={styleEpoch}
         enabled={mode === 'planner' && showRouteAlternatives} interactive={!isDrawingFreehand && !isDrawingPrivacyPolygon && !isBending && pendingInsertLegIndex === null} />
 

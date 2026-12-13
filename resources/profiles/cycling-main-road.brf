@@ -4,6 +4,9 @@
 assign validForBikes = true
 assign considerTurnRestrictions = true
 assign processUnusedTags = true
+# BRouter sums parameter hashes. Distinct decimal places avoid collisions with roadplan_strategy.
+assign roadplan_ferry_pref = 0
+assign roadplan_tunnel_pref = 0
 assign downhillcost = 40
 assign downhillcutoff = 1.5
 assign uphillcost = 65
@@ -27,9 +30,9 @@ assign bicycle_allowed =
 # Mandatory parallel bikeway. A direction-specific permission can override the general tag.
 assign requires_sidepath = bicycle=use_sidepath
 assign is_private =
-  if direction_denies_bicycle then true
+  if or direction_denies_bicycle and route=ferry bicycle=no then true
   else if bicycle_allowed then false
-  else if and route=ferry bicycle=dismount then false
+  else if and route=ferry and bicycle=dismount not access=no|private|permit then false
   else if or requires_sidepath bicycle=no|private|dismount|permit then true
   else if vehicle= then access=private|no|permit|customers|delivery|agricultural|military|psv|hov
   else vehicle=private|no|permit|agricultural|military|psv|hov|emergency
@@ -103,7 +106,8 @@ assign surface_penalty =
   else 0
 
 assign road_cost =
-  if route=ferry then 2.2
+  if route=ferry then
+    ( if equal roadplan_ferry_pref 20 then 1 else if equal roadplan_ferry_pref 10 then 1.25 else 2.2 )
   else if is_standalone_cycleway then 1.08
   else if is_motor_trunk then 1.85
   else if is_divided_trunk then ( if bike_network then 1.28 else 1.30 )
@@ -125,15 +129,22 @@ assign cycleway_discount =
   if and is_classified_road hascycleway then
     ( if has_protected_track then -0.10 else -0.05 )
   else 0
-assign structure_penalty =
+assign exposure_penalty =
   if is_motor_tunnel then 5.5
   else if is_motor_bridge then 0.70
+  else 0
+assign structure_penalty =
+  if and tunnel=yes equal roadplan_tunnel_pref 200 then add exposure_penalty 3.5
+  else if and bridge=yes|movable equal roadplan_ferry_pref 20 then add exposure_penalty 0.2
+  else exposure_penalty
+assign tunnel_discount =
+  if and tunnel=yes and bicycle_allowed equal roadplan_tunnel_pref 100 then -0.15
   else 0
 
 assign costfactor =
   if or is_private or is_motorway or badoneway not is_ridable then 10000
   else if equal road_cost 10000 then 10000
-  else min 9999 ( add ( max 1 ( add road_cost cycleway_discount ) ) add surface_penalty structure_penalty )
+  else min 9999 ( add ( max 1 ( add road_cost add cycleway_discount tunnel_discount ) ) add surface_penalty structure_penalty )
 
 assign uphillcostfactor =
   if equal costfactor 10000 then 10000

@@ -12,7 +12,8 @@ import type { Coord, FootprintSegment } from '../shared/types'
  */
 function evaluateBrfWayVars(
   brfContent: string,
-  tags: Record<string, string>
+  tags: Record<string, string>,
+  preferences: Record<string, number> = {}
 ): Record<string, number> {
   const wayMatch = brfContent.match(/---context:way([\s\S]*?)(?:---context:node|$)/)
   if (!wayMatch) throw new Error('Missing ---context:way in .brf')
@@ -23,7 +24,7 @@ function evaluateBrfWayVars(
 
   // Tokenize parentheses cleanly
   const tokens = rawBody.replace(/([()])/g, ' $1 ').trim().split(/\s+/).filter(Boolean)
-  const vars: Record<string, number> = {}
+  const vars: Record<string, number> = { roadplan_strategy: 0, roadplan_tunnel_pref: 0, roadplan_ferry_pref: 0, ...preferences }
 
   let pos = 0
   const expectToken = (expected: string) => {
@@ -105,6 +106,34 @@ describe('BRouter Routing Regression Benchmarks (Xiamen, Shanghai, Contrived & P
   const profilesDir = path.resolve(process.cwd(), 'resources', 'profiles')
   const frontageBrf = fs.readFileSync(path.join(profilesDir, 'cycling-frontage-first.brf'), 'utf8')
   const mainRoadBrf = fs.readFileSync(path.join(profilesDir, 'cycling-main-road.brf'), 'utf8')
+  const distanceBrf = fs.readFileSync(path.join(profilesDir, 'cycling-distance.brf'), 'utf8')
+
+  it.each([
+    ['distance', distanceBrf], ['main', mainRoadBrf], ['frontage', frontageBrf]
+  ])('%s keeps hard exclusions ahead of crossing preferences', (_, profile) => {
+    const preferred = { roadplan_tunnel_pref: 100, roadplan_ferry_pref: 20 }
+    const tunnel = { highway: 'primary', tunnel: 'yes' }
+    const ferry = { route: 'ferry' }
+    const evalWay = (tags: Record<string, string>, settings = preferred) => evaluateBrfWayVars(profile, tags, settings)
+    const exclusions: Record<string, string>[] = [{ bicycle: 'no' }, { access: 'no' }, { highway: 'motorway' }, { motorroad: 'yes' }]
+    for (const tags of [tunnel, ferry]) {
+      for (const deny of exclusions) expect(evalWay({ ...tags, ...deny }).costfactor).toBe(10000)
+    }
+    const legal = { ...tunnel, bicycle: 'yes' }
+    expect(evalWay(legal, { ...preferred, roadplan_tunnel_pref: 200 }).costfactor).toBeGreaterThan(evalWay(legal).costfactor)
+    const exposed = { ...tunnel, lanes: '3' }
+    expect(evalWay(exposed).costfactor).toBe(evalWay(exposed, { ...preferred, roadplan_tunnel_pref: 0 }).costfactor)
+    const bridge = { highway: 'primary', bridge: 'yes' }
+    for (const mode of ['yes', 'dismount', '']) {
+      const sailing = { ...ferry, bicycle: mode }
+      const cost = (tags: Record<string, string>, pref: number) => {
+        const vars = evalWay(tags, { ...preferred, roadplan_ferry_pref: pref })
+        return vars.costfactor * 1000 + vars.initialcost
+      }
+      expect(cost(sailing, 0)).toBeGreaterThan(cost(bridge, 0))
+      expect(cost(sailing, 20)).toBeLessThan(cost(bridge, 20))
+    }
+  })
 
   it('keeps the traffic preference on Xiamen approaches and applies the published ban to the main carriageway', () => {
     const xiamenBridgeTags = {

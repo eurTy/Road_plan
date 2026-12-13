@@ -1,4 +1,4 @@
-import { computeElevationGain, computeGeodesicLengthMeters, ROUTE_LEG_LIMIT_M, unknownGradeEdges } from '../../shared/geo'
+import { computeElevationGain, computeGeodesicLengthMeters, fastHaversineMeters, ROUTE_LEG_LIMIT_M, unknownGradeEdges } from '../../shared/geo'
 import { isValidElevation } from '../../shared/elevation-quality'
 import type { Coord, CyclingStrategy, RouteResult } from '../../shared/types'
 import { isTrueContraflowTags, parseTags, taggedAccess, type StructureAuditRow } from './structure-access'
@@ -116,26 +116,29 @@ export const weightedRoadDistance = (route: CyclingRouteMetrics): number =>
 
 function relativeAscentSaving(a: Coord[], b: Coord[], aUnknown?: ReadonlySet<number>, bUnknown?: ReadonlySet<number>): number | undefined {
   const sameSample = (x: Coord, y: Coord) => x[0] === y[0] && x[1] === y[1] && x[2] === y[2]
-  const sameGrade = (aEnd: number, bEnd: number) => Boolean(aUnknown?.has(aEnd)) === Boolean(bUnknown?.has(bEnd))
-  let prefix = 0, aEnd = a.length, bEnd = b.length
-  while (prefix < Math.min(aEnd, bEnd) && sameSample(a[prefix], b[prefix]) && sameGrade(prefix, prefix)) prefix++
-  if (prefix === aEnd && prefix === bEnd) return 0
-  while (aEnd > prefix && bEnd > prefix && sameSample(a[aEnd - 1], b[bEnd - 1]) && sameGrade(aEnd, bEnd)) {
-    aEnd--
-    bEnd--
+  // Re-snapping a serialized road endpoint can shift it slightly. Only the
+  // outer stops have the join tolerance. Missing edges still match exactly.
+  const sameStop = (x: Coord, y: Coord) => sameSample(x, y) ||
+    isValidElevation(x[2]) && x[2] === y[2] && fastHaversineMeters(x[0], x[1], y[0], y[1]) <= 2
+  if (!sameStop(a[0], b[0]) || !sameStop(a[a.length - 1], b[b.length - 1])) return
+  // A shared gap may sit between two fully surveyed forks. Cancel it only
+  // when both directed edges, heights, flags and traversal order match.
+  const known = (line: Coord[], end: number, unknown?: ReadonlySet<number>) =>
+    !unknown?.has(end) && isValidElevation(line[end - 1][2]) && isValidElevation(line[end][2])
+  let i = 1, j = 1, gaps = 0
+  while (i < a.length || j < b.length) {
+    while (i < a.length && known(a, i, aUnknown)) i++
+    while (j < b.length && known(b, j, bUnknown)) j++
+    if (i === a.length && j === b.length) break
+    if (i === a.length || j === b.length || !!aUnknown?.has(i) !== !!bUnknown?.has(j) ||
+        !sameSample(a[i - 1], b[j - 1]) || !sameSample(a[i], b[j])) return
+    i++
+    j++
+    gaps++
   }
-  if (!prefix && aEnd === a.length) return
-  const start = Math.max(0, prefix - 1)
-  const ascent = (line: Coord[], end: number, unknown?: ReadonlySet<number>): number | undefined => {
-    const last = Math.min(end, line.length - 1)
-    for (let i = start; i <= last; i++) {
-      if (!isValidElevation(line[i][2]) || i > start && unknown?.has(i)) return
-    }
-    return computeElevationGain(line, start, last, unknown).ascentM
-  }
-  const aGain = ascent(a, aEnd, aUnknown), bGain = ascent(b, bEnd, bUnknown)
-  // Compare the fully known fork, including its entry and exit junctions.
-  return aGain !== undefined && bGain !== undefined ? aGain - bGain : undefined
+  if (gaps >= Math.min(a.length, b.length) - 1) return
+  return computeElevationGain(a, 0, a.length - 1, aUnknown).ascentM -
+    computeElevationGain(b, 0, b.length - 1, bUnknown).ascentM
 }
 
 export function comparableAscentSaving(baseline: CyclingRouteMetrics, route: CyclingRouteMetrics): number | undefined {
@@ -145,29 +148,19 @@ export function comparableAscentSaving(baseline: CyclingRouteMetrics, route: Cyc
       ? relativeAscentSaving(baseline.elevationTrace, route.elevationTrace, baseline.unknownGrades, route.unknownGrades) : undefined
 }
 
-export function climbBenefit(baseline: CyclingRouteMetrics, route: CyclingRouteMetrics): number | undefined {
-  const saved = comparableAscentSaving(baseline, route)
-  return saved === undefined ? undefined : 20 * Math.max(saved - 20, 0) - (route.distanceM - baseline.distanceM)
-}
-
 const scoreEpsilon = 0.000001
 
-// Distance budgets are relative to the same legal baseline, never to a previous detour.
-function absoluteAllowance(distanceM: number, main = false): number {
-  return (main ? 8000 : 5000) + Math.max(0, distanceM - 100_000) * (main ? 0.04 : 0.03)
-}
-
-function detourBudget(distanceM: number, main = false): number {
-  return Math.min(distanceM * (main ? 0.08 : 0.05), absoluteAllowance(distanceM, main), ROUTE_LEG_LIMIT_M - distanceM)
+function detourBudget(distanceM: number): number {
+  return Math.min(distanceM * 0.08, 8000 + Math.max(0, distanceM - 100_000) * 0.04, ROUTE_LEG_LIMIT_M - distanceM)
 }
 
 export function mainRoadBudgetClipped(distanceM: number): boolean {
-  return distanceM < ROUTE_LEG_LIMIT_M && distanceM + detourBudget(distanceM, true) >= ROUTE_LEG_LIMIT_M
+  return distanceM < ROUTE_LEG_LIMIT_M && distanceM + detourBudget(distanceM) >= ROUTE_LEG_LIMIT_M
 }
 
 // Short tunnels can require a substantial relative detour even on a short trip.
 export function safetyDetourLimit(distanceM: number): number {
-  return Math.min(ROUTE_LEG_LIMIT_M, distanceM * 2.5, distanceM + absoluteAllowance(distanceM))
+  return Math.min(ROUTE_LEG_LIMIT_M, distanceM * 2.5, distanceM + 5000 + Math.max(0, distanceM - 100_000) * 0.03)
 }
 
 export function mainRoadSelection(baseline: CyclingRouteMetrics, candidates: CyclingRouteMetrics[]): { index: number; elevationComparable: boolean } {
@@ -175,7 +168,7 @@ export function mainRoadSelection(baseline: CyclingRouteMetrics, candidates: Cyc
   if (baseline.distanceM > ROUTE_LEG_LIMIT_M) {
     return { index: chooseCyclingStrategy('cycle-shortest', baseline, candidates), elevationComparable: false }
   }
-  const cap = detourBudget(baseline.distanceM, true)
+  const cap = detourBudget(baseline.distanceM)
   const eligible = candidates.flatMap((route, i) => route.distanceM > 0 && route.distanceM <= ROUTE_LEG_LIMIT_M &&
     route.distanceM - baseline.distanceM <= cap + scoreEpsilon && route.classifiedM + 2 >= route.distanceM &&
     baseline.classifiedM + 2 >= baseline.distanceM ? [i + 1] : [])
@@ -199,7 +192,7 @@ export function mainRoadSelection(baseline: CyclingRouteMetrics, candidates: Cyc
 export function chooseCyclingStrategy(mode: CyclingStrategy, baseline: CyclingRouteMetrics, candidates: CyclingRouteMetrics[]): number {
   if (mode === 'cycle-main') return mainRoadSelection(baseline, candidates).index
   const pool = [baseline, ...candidates]
-  let best = 0, bestBenefit = 0
+  let best = 0, bestSaving = 0
   for (let i = 1; i < pool.length; i++) {
     const candidate = pool[i], current = pool[best]
     if (!(candidate.distanceM > 0) || candidate.distanceM > ROUTE_LEG_LIMIT_M) continue
@@ -209,11 +202,13 @@ export function chooseCyclingStrategy(mode: CyclingStrategy, baseline: CyclingRo
     }
     const extra = candidate.distanceM - baseline.distanceM
     if (extra > detourBudget(baseline.distanceM) + scoreEpsilon) continue
-    const benefit = climbBenefit(baseline, candidate)
-    if (benefit === undefined || benefit <= scoreEpsilon) continue
-    if (benefit > bestBenefit + scoreEpsilon || Math.abs(benefit - bestBenefit) <= scoreEpsilon && candidate.distanceM < current.distanceM) {
+    // Once within the same distance cap as the main road, minimize measured
+    // climbing. A shorter trip can only break a tie between comparable climbs.
+    const saved = comparableAscentSaving(baseline, candidate)
+    if (saved === undefined) continue
+    if (saved > bestSaving + scoreEpsilon || Math.abs(saved - bestSaving) <= scoreEpsilon && candidate.distanceM < current.distanceM) {
       best = i
-      bestBenefit = benefit
+      bestSaving = saved
     }
   }
   return best
