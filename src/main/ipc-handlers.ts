@@ -20,6 +20,7 @@ import type {
   NogoPoint,
   ParsedTrack,
   PrivacyZone,
+  PreviewLegRequest,
   RouteComputeOptions,
   RoutePlan,
   RoutingMode,
@@ -325,7 +326,7 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
     IPC.ROUTE_PREVIEW,
     async (
       _ev,
-      legs: { waypoints: [number, number][]; mode: RoutingMode }[],
+      legs: PreviewLegRequest[],
       options?: { nogos?: NogoPoint[] }
     ) => {
       if (!Array.isArray(legs)) return { aborted: true, segments: [] }

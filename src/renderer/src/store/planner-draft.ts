@@ -1,6 +1,6 @@
 import { canResolvePlace } from '@shared/geo'
 import type { ProjectStatePayload, RouteLeg } from '@shared/types'
-import { mergedStopIndices, restoreMergedStops, useAppStore } from './useAppStore'
+import { mergedStopIndices, restoreMergedStops, selectMeasuredLegs, useAppStore } from './useAppStore'
 
 type State = ReturnType<typeof useAppStore.getState>
 type Draft = Pick<State, 'routeName' | 'waypoints' | 'cuePoints'> & {
@@ -102,7 +102,7 @@ export async function openPlannerProject(project: ProjectStatePayload, fresh = f
     useAppStore.setState({
       routeName: draft?.routeName ?? useAppStore.getInitialState().routeName,
       waypoints: withoutPrivateNames(draft?.waypoints ?? [], project),
-      legs, cuePoints: draft?.cuePoints ?? [], undoStack: [], redoStack: [],
+      legs: selectMeasuredLegs({ legs, dismissedRiskKeys: current.dismissedRiskKeys }), cuePoints: draft?.cuePoints ?? [], undoStack: [], redoStack: [],
       activeBendLegId: undefined, focusedRisk: null, pendingInsertLegIndex: null
     })
   } catch {

@@ -350,7 +350,7 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
   }
   .atlas:has(.maplibregl-compact-show) .elevation-island { bottom: 32px; }
   .elevation-island[data-open=false] { width: max-content; border-radius: 24px; }
-  .elevation-body { height: 106px; padding-bottom: 3px; }
+  .elevation-body { height: 115px; padding-bottom: 3px; }
   .route-prompt { @apply rounded-xl text-xs; }
   @media (max-width: 1210px) {
     .project-tools { gap: 6px; }

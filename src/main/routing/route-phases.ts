@@ -1,4 +1,5 @@
 import { fastHaversineMeters, ROUTE_LEG_LIMIT_M } from '../../shared/geo'
+import { isValidElevation } from '../../shared/elevation-quality'
 import { routeGeometry } from '../../shared/route-choices'
 import { usesRestrictedCarriageway } from '../../shared/route-alignment'
 import type { RouteResult, RouteReview, RouteTimings, RouteGeometry } from '../../shared/types'
@@ -31,7 +32,7 @@ function sameEnds(a: RouteGeometry, b: RouteGeometry) {
 }
 
 const unknownFerry = (r: RouteGeometry) => r.parts?.some(p => p.ferry?.bicycle === 'unknown')
-const graph3D = (r: RouteGeometry) => !r.auditIncomplete && r.coordinates.every(p => Number.isFinite(p[2])) &&
+const graph3D = (r: RouteGeometry) => !r.auditIncomplete && r.coordinates.every(p => isValidElevation(p[2])) &&
   r.parts?.every(p => !p.gradeUnknown && (p.source === 'local-brouter' || p.source === 'online-brouter'))
 
 /** Only a demonstrated safety improvement may change the route a rider has already seen. */

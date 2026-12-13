@@ -18,11 +18,11 @@ import type {
   TrackAnomaly,
   TrackPoint
 } from './types'
+import { alongTrack, cleanElevations, elevationRuns, isValidElevation, pointAtDistance, type GradeEdges } from './elevation-quality'
 import { ferryStatus } from './route-ferry'
 import { isCyclingMode, lacksRoutingCoverage, ROUTE_LEG_LIMIT_M } from './route-choices'
 
-const EARTH_RADIUS_M = 6371008.8
-const DEG_TO_RAD = Math.PI / 180
+import { EARTH_RADIUS_M, DEG_TO_RAD, fastHaversineMeters } from './geodesic'
 const RAD_TO_DEG = 180 / Math.PI
 
 export { ROUTE_LEG_LIMIT_M }
@@ -89,21 +89,7 @@ export function isPointInPolygonRing(pt: [number, number], ring: [number, number
   return inside
 }
 
-/**
- * Zero-allocation Float64 Haversine distance in meters (never Web Mercator).
- */
-export function fastHaversineMeters(lon1: number, lat1: number, lon2: number, lat2: number): number {
-  if (lon1 === lon2 && lat1 === lat2) return 0
-  const dLat = (lat2 - lat1) * DEG_TO_RAD
-  const dLon = (lon2 - lon1) * DEG_TO_RAD
-  const rLat1 = lat1 * DEG_TO_RAD
-  const rLat2 = lat2 * DEG_TO_RAD
-  const sinDLat = Math.sin(dLat * 0.5)
-  const sinDLon = Math.sin(dLon * 0.5)
-  const a = sinDLat * sinDLat + Math.cos(rLat1) * Math.cos(rLat2) * sinDLon * sinDLon
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)))
-  return EARTH_RADIUS_M * c
-}
+export { fastHaversineMeters }
 
 /** Local point-to-segment distance in meters for nearby WGS-84 coordinates. */
 export function pointToSegmentMeters(
@@ -130,84 +116,87 @@ export function computeGeodesicLengthMeters(coords: Coord[]): number {
 }
 
 /** A marked edge is addressed by its ending point, i.e. i is the edge from i - 1 to i. */
-export function unknownGradeEdges(parts?: readonly RoutePart[]): ReadonlySet<number> | undefined {
-  let edges: Set<number> | undefined
+export function unknownGradeEdges(parts?: readonly RoutePart[]): GradeEdges | undefined {
+  const gaps = new Set<number>(), corrected = new Set<number>()
   for (const part of parts ?? []) {
-    if (!part.gradeUnknown || !Number.isInteger(part.startIndex) || !Number.isInteger(part.endIndex) ||
+    if (!(part.gradeUnknown || part.gradeCorrected) || !Number.isInteger(part.startIndex) || !Number.isInteger(part.endIndex) ||
         part.startIndex < 0 || part.endIndex <= part.startIndex) continue
-    edges ??= new Set()
+    const edges = part.gradeUnknown ? gaps : corrected
     for (let i = part.startIndex + 1; i <= part.endIndex; i++) edges.add(i)
   }
-  return edges
+  if (corrected.size) return Object.assign(gaps, { protectedEdges: corrected })
+  return gaps.size ? gaps : undefined
 }
 
-/** Filter small reversals without discarding a sustained climb sampled at short intervals. */
-export function computeElevationGain(coords: readonly Coord[], start = 0, end = coords.length - 1,
-  unknown?: ReadonlySet<number>) {
-  let ascentM = 0, descentM = 0, rise = 0
-  const finishRun = () => {
-    if (rise > 1.5) ascentM += rise
-    if (rise < -1.5) descentM -= rise
+function prepareTrack(coords: readonly Coord[], unknown?: GradeEdges) {
+  const d = alongTrack(coords)
+  return { line: cleanElevations(coords, unknown, unknown?.protectedEdges, d), d, unknown }
+}
+type Track = ReturnType<typeof prepareTrack>
+
+export function computeElevationGain(coords: readonly Coord[], start = 0, end = coords.length - 1, unknown?: GradeEdges) {
+  return sumGain(prepareTrack(coords, unknown), start, end)
+}
+
+function sumGain({ line, unknown }: Track, start: number, end: number, gains?: Float64Array) {
+  let ascentM = 0, descentM = 0, rise = 0, first = start
+  const finish = (last: number) => {
+    if (Math.abs(rise) > 1.5) {
+      if (rise > 0) ascentM += rise
+      else descentM -= rise
+      if (gains) {
+        for (let i = first + 1; i <= last; i++) gains[i] = line[i][2]! - line[i - 1][2]!
+      }
+    }
     rise = 0
+    first = last
   }
   for (let i = start + 1; i <= end; i++) {
-    const from = coords[i - 1][2], to = coords[i][2]
-    if (unknown?.has(i) || from === undefined || to === undefined || !Number.isFinite(from) || !Number.isFinite(to)) {
-      finishRun()
+    const from = line[i - 1][2], to = line[i][2]
+    if (unknown?.has(i) || from === undefined || to === undefined) {
+      finish(i - 1)
+      first = i
       continue
     }
     const delta = to - from
-    if (rise * delta < 0) finishRun()
+    if (rise * delta < 0) finish(i - 1)
     rise += delta
   }
-  finishRun()
+  finish(end)
   return { ascentM, descentM }
 }
 
-export function sampleElevationProfile(coords: readonly Coord[], unknown?: ReadonlySet<number>): ElevationSample[] {
-  const samples: ElevationSample[] = new Array(coords.length)
-  let cumDist = 0
+export function sampleElevationProfile(coords: readonly Coord[], unknown?: GradeEdges): ElevationSample[] {
+  return sampleTrack(prepareTrack(coords, unknown))
+}
 
-  for (let i = 0; i < coords.length; i++) {
-    const curr = coords[i]
-    const ele = curr[2]
-    let gradePct: number | null = 0
-
-    if (i > 0) {
-      const prev = coords[i - 1]
-      const segDist = fastHaversineMeters(prev[0], prev[1], curr[0], curr[1])
-      cumDist += segDist
-      const prevEle = prev[2]
-      if (unknown?.has(i)) {
-        gradePct = null
-      } else if (segDist > 1 && ele !== undefined && prevEle !== undefined && Number.isFinite(ele) && Number.isFinite(prevEle)) {
-        gradePct = Math.max(-45, Math.min(45, ((ele - prevEle) / segDist) * 100))
-      }
-    }
-
-    samples[i] = {
-      distanceM: cumDist,
-      ele: ele ?? 0,
-      gradePct,
-      lon: curr[0],
-      lat: curr[1]
+function sampleTrack({ line, d, unknown }: Track): ElevationSample[] {
+  const samples: ElevationSample[] = line.map(([lon, lat, ele], i) =>
+    ({ distanceM: d[i], lon, lat, ele: ele ?? NaN, gradePct: null }))
+  for (const { start, end } of elevationRuns(line, unknown)) {
+    for (let i = start + 1; i <= end; i++) {
+      const width = Math.min(50, d[end] - d[start])
+      if (width < 3) continue
+      const x = Math.max(d[start], d[i] - width)
+      const from = pointAtDistance(line, d, start, i, x)
+      const to = d[i] - d[start] >= width ? line[i] : pointAtDistance(line, d, start, end, x + width)
+      samples[i].gradePct = (to[2]! - from[2]!) * 100 / width
     }
   }
-
   return samples
 }
 
-export function computeElevationStats(coords: Coord[], unknown?: ReadonlySet<number>): {
-  ascentM: number
-  descentM: number
-  samples: ElevationSample[]
-} {
-  const { ascentM, descentM } = computeElevationGain(coords, 0, coords.length - 1, unknown)
-  return {
-    ascentM: Math.round(ascentM),
-    descentM: Math.round(descentM),
-    samples: sampleElevationProfile(coords, unknown)
-  }
+export function computeElevationStats(coords: Coord[], unknown?: GradeEdges) {
+  const track = prepareTrack(coords, unknown)
+  const { ascentM, descentM } = sumGain(track, 0, coords.length - 1)
+  return { ascentM: Math.round(ascentM), descentM: Math.round(descentM), samples: sampleTrack(track) }
+}
+
+export function analyzeElevations(coords: Coord[], unknown?: GradeEdges) {
+  const track = prepareTrack(coords, unknown)
+  const gains = new Float64Array(coords.length)
+  const totals = sumGain(track, 0, coords.length - 1, gains)
+  return { line: track.line, gains, ...totals, samples: sampleTrack(track), risks: steepIntervals(track) }
 }
 
 /**
@@ -510,122 +499,84 @@ export function interpolateRouteCoordinate(start: Coord, end: Coord, fraction: n
   const lat = start[1] + fraction * (end[1] - start[1])
   const startEle = start[2]
   const endEle = end[2]
-  if (startEle === undefined || endEle === undefined ||
-      !Number.isFinite(startEle) || !Number.isFinite(endEle)) return [lon, lat]
+  if (!isValidElevation(startEle) || !isValidElevation(endEle)) return [lon, lat]
   return [lon, lat, startEle + fraction * (endEle - startEle)]
 }
 
 /**
  * Scans 3D coordinates for sustained steep climbs/descents (|grade| >= 8% over >= 200m).
  */
-export function detectSteepGradeRisks(coords: Coord[], unknown?: ReadonlySet<number>): RouteRiskSegment[] {
+export function detectSteepGradeRisks(coords: Coord[], unknown?: GradeEdges): RouteRiskSegment[] {
+  return steepIntervals(prepareTrack(coords, unknown))
+}
+
+function steepIntervals({ line, d, unknown }: Track): RouteRiskSegment[] {
   const risks: RouteRiskSegment[] = []
-  if (coords.length < 2) return risks
-
-  interface GradeWindow {
-    distM: number
-    gradePct: number
-    slice: Coord[]
-  }
-  const windows: (GradeWindow | null)[] = []
-  let winStart = 0
-  let accDist = 0
-
-  const closeWindow = (end: number) => {
-    if (accDist > 0) {
-      const gradePct = ((coords[end][2]! - coords[winStart][2]!) / accDist) * 100
-      windows.push(Math.abs(gradePct) <= 35
-        ? { distM: accDist, gradePct, slice: coords.slice(winStart, end + 1) }
-        : null)
-    }
-    winStart = end
-    accDist = 0
-  }
-
-  for (let i = 1; i < coords.length; i++) {
-    const start = coords[i - 1]
-    const end = coords[i]
-    if (unknown?.has(i) || !Number.isFinite(start[2]) || !Number.isFinite(end[2])) {
-      closeWindow(i - 1)
-      windows.push(null)
-      winStart = i
-      continue
-    }
-    accDist += fastHaversineMeters(start[0], start[1], end[0], end[1])
-    if (accDist >= 100) closeWindow(i)
-  }
-  // A short final window still contributes to a sustained climb.
-  closeWindow(coords.length - 1)
-
-  let steepSign = 0
-  let steepDist = 0
-  let maxAbsGrade = 0
-  let steepCoords: Coord[] = []
-  let gapDist = 0
-  let gapSlices: Coord[][] = []
-
-  const appendDedup = (target: Coord[], slice: Coord[]) => {
-    for (const c of slice) {
-      if (target.length > 0) {
-        const last = target[target.length - 1]
-        if (last[0] === c[0] && last[1] === c[1]) continue
+  const width = 100, threshold = 8
+  for (const { start, end } of elevationRuns(line, unknown)) {
+    if (d[end] - d[start] < 199.5) continue
+    const point = (x: number) => pointAtDistance(line, d, start, end, x)
+    let first = 0, last = 0, peak = 0, sign = 0, cursor = start
+    const flush = () => {
+      if (!sign) return
+      while (cursor < end && d[cursor + 1] <= first) cursor++
+      let tail = cursor
+      while (tail < end && d[tail] < last) tail++
+      const below = (i: number) => sign * (line[i][2]! - line[i - 1][2]!) * 100 <
+        (threshold - 1e-8) * (d[i] - d[i - 1])
+      // A qualifying window can straddle the flat approach or exit.
+      const from = first, to = last
+      while (cursor < tail && d[cursor + 1] <= from + width && below(cursor + 1)) first = d[++cursor]
+      while (tail > cursor && d[tail - 1] >= to - width && below(tail)) last = d[--tail]
+      const length = last - first
+      const a = point(first), b = point(last), change = b[2]! - a[2]!
+      const average = sign * change * 100 / length
+      if (Math.round(length) >= 200 && average >= threshold - 1e-8) {
+        const coordinates = [a]
+        for (let i = cursor + 1; i <= end && d[i] < last; i++) coordinates.push(line[i])
+        coordinates.push(b)
+        const distanceM = Math.round(length)
+        risks.push({
+          kind: 'steep', label: `${sign > 0 ? '陡上坡' : '陡下坡'} ${average.toFixed(1)}% · ${distanceM} m`,
+          distanceM, averageGradePct: +average.toFixed(1), maxGradePct: +peak.toFixed(1),
+          elevationChangeM: change, startOffsetM: first, coordinates
+        })
       }
-      target.push(c)
+      sign = peak = 0
     }
-  }
-
-  const flushSteep = () => {
-    if (Math.round(steepDist) >= 200 && steepCoords.length >= 2) {
-      const roundedDist = Math.round(steepDist)
-      const roundedGrade = Number(maxAbsGrade.toFixed(1))
-      risks.push({
-        kind: 'steep',
-        label: `${steepSign > 0 ? '陡上坡' : '陡下坡'} ${roundedGrade}% (${roundedDist}m)`,
-        distanceM: roundedDist,
-        maxGradePct: roundedGrade,
-        coordinates: steepCoords
-      })
+    // The grade varies linearly between events where either end of the window hits a vertex.
+    // Intersect with the threshold continuously, without anchoring a sampling grid at the first stop.
+    const events = [d[start], d[end] - width]
+    for (let i = start + 1; i < end; i++) {
+      if (d[i] < d[end] - width) events.push(d[i])
+      if (d[i] > d[start] + width) events.push(d[i] - width)
     }
-    steepSign = 0
-    steepDist = 0
-    maxAbsGrade = 0
-    steepCoords = []
-    gapDist = 0
-    gapSlices = []
-  }
-
-  for (const w of windows) {
-    if (!w) {
-      flushSteep()
-      continue
-    }
-    if (Math.abs(w.gradePct) >= 8) {
-      const sign = w.gradePct > 0 ? 1 : -1
-      if (steepSign !== 0 && steepSign !== sign) {
-        flushSteep()
-      }
-      if (steepSign === sign && gapDist > 0) {
-        // Bridge short switchback/flat gaps (<= 150m) into one continuous steep segment
-        steepDist += gapDist
-        for (const gs of gapSlices) appendDedup(steepCoords, gs)
-        gapDist = 0
-        gapSlices = []
-      }
-      steepSign = sign
-      steepDist += w.distM
-      if (Math.abs(w.gradePct) > maxAbsGrade) maxAbsGrade = Math.abs(w.gradePct)
-      appendDedup(steepCoords, w.slice)
-    } else if (steepDist > 0) {
-      if (gapDist + w.distM <= 150) {
-        gapDist += w.distM
-        gapSlices.push(w.slice)
+    events.sort((a, b) => a - b)
+    const grade = (x: number) => (point(x + width)[2]! - point(x)[2]!) * 100 / width
+    let x = events[0], g = grade(x)
+    for (const y of events.slice(1)) {
+      if (y <= x) continue
+      const h = grade(y)
+      if (Math.max(Math.abs(g), Math.abs(h)) > 35) {
+        flush()
       } else {
-        flushSteep()
+        const dir = Math.sign(Math.abs(g) > Math.abs(h) ? g : h)
+        if (Math.max(Math.abs(g), Math.abs(h)) >= threshold - 1e-8) {
+          const crossing = g === h ? x : x + (y - x) * (dir * threshold - g) / (h - g)
+          const a = dir * g >= threshold - 1e-8 ? x : crossing
+          const b = dir * h >= threshold - 1e-8 ? y : crossing
+          if (sign && (dir !== sign || a - last > 150)) flush()
+          if (!sign) first = a
+          sign = dir
+          last = b + width
+          peak = Math.max(peak, Math.abs(g), Math.abs(h))
+        }
       }
+      x = y
+      g = h
     }
+    flush()
   }
-  if (steepDist > 0) flushSteep()
-
   return risks
 }
 
@@ -664,6 +615,10 @@ export function resolveRiskDistanceSpan(
     legOffsetM += computeGeodesicLengthMeters(legs[i].coordinates)
   }
 
+  if (risk.kind === 'steep' && risk.startOffsetM !== undefined) {
+    const startDistM = Math.round(legOffsetM + risk.startOffsetM)
+    return { startDistM, endDistM: startDistM + risk.distanceM, midLon: mid[0], midLat: mid[1] }
+  }
   const targetLeg = legs[legIndex]
   if (targetLeg && targetLeg.coordinates.length >= 2 && coords.length >= 2) {
     const legCoords = targetLeg.coordinates

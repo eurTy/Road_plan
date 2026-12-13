@@ -21,7 +21,7 @@
 
 使用同一批离线网格与相同有序途经点，直接运行 BRouter 官方 `trekking` 和 `fastbike` 配置各六次。各列使用同一几何里程口径。官方配置同时考虑坡度、路面与混行等偏好。 [trekking](https://github.com/abrensch/brouter/blob/v1.7.10/misc/profiles2/trekking.brf) · [fastbike](https://github.com/abrensch/brouter/blob/v1.7.10/misc/profiles2/fastbike.brf)
 
-| 路线 | RoadPlan 顺畅主路 | BRouter trekking | BRouter fastbike |
+| 路线 | RoadPlan 大路优先 | BRouter trekking | BRouter fastbike |
 | --- | ---: | ---: | ---: |
 | G324 泉州至莆田 | 79.260 km | 120.941 km | 122.218 km |
 | G107 花都至清城 | 63.701 km | 81.714 km | 84.167 km |

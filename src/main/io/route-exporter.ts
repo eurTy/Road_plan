@@ -9,14 +9,11 @@ import { Encoder, Profile } from '@garmin/fitsdk'
 import {
   bearingRadians,
   computeDistanceAlongRouteMeters,
-  computeElevationGain,
-  detectSteepGradeRisks,
   fastHaversineMeters,
-  navigationExportIssue,
-  unknownGradeEdges
+  navigationExportIssue
 } from '../../shared/geo'
 import { CUE_TYPE_META } from '../../shared/opacity'
-import { measureCompletedRoutes, projectOnCompletedRoute } from '../../shared/route-measurements'
+import { measureCompletedRoutes, normalizeRouteElevations, projectOnCompletedRoute } from '../../shared/route-measurements'
 import { ferryStatus } from '../../shared/route-ferry'
 import type { Coord, CuePoint, RoutePlan } from '../../shared/types'
 
@@ -72,25 +69,25 @@ function escapeXml(str: string): string {
     .replace(/'/g, '&apos;')
 }
 
-function flattenRouteCoords(plan: RoutePlan): { coords: Coord[]; unknownGrades: Set<number> } {
-  const issue = navigationExportIssue(plan.legs)
-  if (issue) throw new Error(issue)
-  const all: Coord[] = []
-  const unknownGrades = new Set<number>()
-  for (const leg of plan.legs) {
-    const unknown = unknownGradeEdges(leg.parts)
-    for (let i = 0; i < leg.coordinates.length; i++) {
-      const c = leg.coordinates[i]
-      if (all.length > 0) {
-        const last = all[all.length - 1]
-        if (last[0] === c[0] && last[1] === c[1]) continue
+function prepareExport(plan: RoutePlan, mode: 'navigation' | 'draft') {
+  const draftIssue = navigationExportIssue(plan.legs)
+  if (draftIssue && mode === 'navigation') throw new Error(draftIssue)
+  const legs = normalizeRouteElevations(plan.legs)
+  const coords: Coord[] = []
+  if (!draftIssue) {
+    for (const leg of legs) for (const point of leg.coordinates) {
+      const last = coords.at(-1)
+      if (last && last[0] === point[0] && last[1] === point[1]) {
+        if (!Number.isFinite(last[2]) && Number.isFinite(point[2])) coords[coords.length - 1] = point
+      } else {
+        coords.push(point)
       }
-      if (unknown?.has(i)) unknownGrades.add(all.length)
-      all.push(c)
     }
   }
-  return { coords: all, unknownGrades }
+  return { ...plan, legs, coords, draftIssue }
 }
+
+type PreparedExport = ReturnType<typeof prepareExport>
 
 function sampleCoordAtDist(coords: Coord[], cumDist: number[], targetDist: number): [number, number] {
   if (coords.length === 0) return [0, 0]
@@ -116,8 +113,11 @@ function sampleCoordAtDist(coords: Coord[], cumDist: number[], targetDist: numbe
  * from route geometry & elevation, deduplicated against user manual `plan.cuePoints`.
  */
 export function generateAutoNavigationCuePoints(plan: RoutePlan): ExportNavCuePoint[] {
-  if (navigationExportIssue(plan.legs)) return []
-  const { coords, unknownGrades } = flattenRouteCoords(plan)
+  return autoNavigationCues(prepareExport(plan, 'draft'))
+}
+
+function autoNavigationCues(plan: PreparedExport): ExportNavCuePoint[] {
+  const { coords } = plan
   if (coords.length < 3) return []
 
   const cumDist: number[] = new Array(coords.length).fill(0)
@@ -160,15 +160,16 @@ export function generateAutoNavigationCuePoints(plan: RoutePlan): ExportNavCuePo
   }
 
   // 2. ClimbPro summit detection on sustained uphill segments
-  const steepRisks = detectSteepGradeRisks(coords, unknownGrades)
+  const steepRisks = plan.legs.flatMap(leg => leg.risks?.filter(r => r.kind === 'steep') ?? [])
   for (let rIdx = 0; rIdx < steepRisks.length; rIdx++) {
     const r = steepRisks[rIdx]
-    if (r.label.includes('下坡') || r.coordinates.length < 2) continue
-    const startEle = typeof r.coordinates[0][2] === 'number' ? r.coordinates[0][2]! : 0
-    let peakCoord = r.coordinates[r.coordinates.length - 1]
-    let peakEle = typeof peakCoord[2] === 'number' ? peakCoord[2]! : startEle
+    if (r.coordinates.length < 2 || (r.elevationChangeM === undefined ? r.label.includes('下坡') : r.elevationChangeM <= 0)) continue
+    let peakCoord = r.coordinates[0]
+    const startEle = peakCoord[2]
+    if (startEle === undefined || !Number.isFinite(startEle)) continue
+    let peakEle = startEle
     for (const pt of r.coordinates) {
-      if (typeof pt[2] === 'number' && pt[2] > peakEle) {
+      if (pt[2] !== undefined && Number.isFinite(pt[2]) && pt[2] > peakEle) {
         peakEle = pt[2]
         peakCoord = pt
       }
@@ -203,17 +204,18 @@ export function generateAutoNavigationCuePoints(plan: RoutePlan): ExportNavCuePo
   return kept
 }
 
-function getAllExportCuePoints(plan: RoutePlan): ExportNavCuePoint[] {
+function getAllExportCuePoints(plan: PreparedExport): ExportNavCuePoint[] {
   const manual: ExportNavCuePoint[] = plan.cuePoints.map((c) => ({ ...c }))
-  const autoCues = generateAutoNavigationCuePoints(plan)
+  const autoCues = autoNavigationCues(plan)
   return [...manual, ...autoCues].sort((a, b) => a.distanceM - b.distanceM)
 }
 
 /**
  * 生成包含 `<wpt>` 补给/转向/坡顶提示与 `<trkseg>` 高程轨迹点的标准 GPX 1.1 XML 字符串。
  */
-export function buildRouteGpxXml(plan: RoutePlan): string {
-  const { coords } = flattenRouteCoords(plan)
+export function buildRouteGpxXml(input: RoutePlan): string {
+  const plan = prepareExport(input, 'navigation')
+  const { coords } = plan
   if (coords.length < 2) {
     throw new Error('路线至少需要 2 个坐标点才能导出 GPX 路书')
   }
@@ -234,7 +236,7 @@ export function buildRouteGpxXml(plan: RoutePlan): string {
 
   const trkpts = coords
     .map((c) => {
-      const eleTag = typeof c[2] === 'number' ? `<ele>${c[2].toFixed(1)}</ele>` : ''
+      const eleTag = Number.isFinite(c[2]) ? `<ele>${c[2]!.toFixed(1)}</ele>` : ''
       return `      <trkpt lat="${c[1].toFixed(7)}" lon="${c[0].toFixed(7)}">${eleTag}</trkpt>`
     })
     .join('\n')
@@ -268,8 +270,9 @@ const CUE_TO_FIT_TYPE: Record<ExportNavCueType, string> = {
 /**
  * 编码生成可直接导入码表的 Garmin FIT Course 二进制字节流（FILE_ID + COURSE + RECORD + COURSE_POINT）。
  */
-export function buildRouteFitBytes(plan: RoutePlan): Uint8Array {
-  const { coords, unknownGrades } = flattenRouteCoords(plan)
+export function buildRouteFitBytes(input: RoutePlan): Uint8Array {
+  const plan = prepareExport(input, 'navigation')
+  const { coords } = plan
   if (coords.length < 2) {
     throw new Error('路线至少需要 2 个坐标点才能导出 FIT 路书')
   }
@@ -295,7 +298,7 @@ export function buildRouteFitBytes(plan: RoutePlan): Uint8Array {
   } as Parameters<Encoder['writeMesg']>[0])
 
   let cumDistM = 0
-  const { ascentM: totalAscentM, descentM: totalDescentM } = computeElevationGain(coords, 0, coords.length - 1, unknownGrades)
+  const { ascentM, descentM, profiles } = measureCompletedRoutes(plan.legs)
   const assumedSpeedMps = 5.5 // ~20 km/h for course ETA timestamps
 
   for (let i = 0; i < coords.length; i++) {
@@ -346,16 +349,16 @@ export function buildRouteFitBytes(plan: RoutePlan): Uint8Array {
     totalElapsedTime: Math.max(1, Math.round(cumDistM / assumedSpeedMps)),
     totalTimerTime: Math.max(1, Math.round(cumDistM / assumedSpeedMps)),
     totalDistance: cumDistM,
-    totalAscent: Math.round(totalAscentM),
-    totalDescent: Math.round(totalDescentM)
+    ...(profiles.some(profile => profile.length > 1) ? { totalAscent: ascentM, totalDescent: descentM } : {})
   } as Parameters<Encoder['writeMesg']>[0])
 
   return encoder.close()
 }
 
-export function buildRouteGeoJson(plan: RoutePlan): GeoJSON.FeatureCollection<GeoJSON.Geometry | null> {
+export function buildRouteGeoJson(input: RoutePlan): GeoJSON.FeatureCollection<GeoJSON.Geometry | null> {
+  const plan = prepareExport(input, 'draft')
   const measurements = measureCompletedRoutes(plan.legs)
-  const draftIssue = navigationExportIssue(plan.legs)
+  const { draftIssue } = plan
   const features: GeoJSON.Feature<GeoJSON.Geometry | null>[] = plan.legs.map((leg, idx) => ({
     type: 'Feature',
     properties: {

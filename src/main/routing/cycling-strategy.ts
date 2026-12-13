@@ -1,4 +1,5 @@
-import { computeElevationGain, computeElevationStats, computeGeodesicLengthMeters, ROUTE_LEG_LIMIT_M, unknownGradeEdges } from '../../shared/geo'
+import { computeElevationGain, computeGeodesicLengthMeters, ROUTE_LEG_LIMIT_M, unknownGradeEdges } from '../../shared/geo'
+import { isValidElevation } from '../../shared/elevation-quality'
 import type { Coord, CyclingStrategy, RouteResult } from '../../shared/types'
 import { isTrueContraflowTags, parseTags, taggedAccess, type StructureAuditRow } from './structure-access'
 
@@ -92,15 +93,19 @@ export function cyclingRouteMetrics(route: MeasuredRoute): CyclingRouteMetrics {
   const elevationSource = route.elevationSource ?? (route.source.startsWith('local-') ? route.source : undefined)
   const unknownGrades = unknownGradeEdges(route.parts)
   const hasElevation = elevationSource && !route.auditIncomplete && !unknownGrades?.size && Number.isFinite(route.ascentM) &&
-    route.coordinates.length >= 2 && route.coordinates.every((point) => Number.isFinite(point[2]))
+    route.coordinates.length >= 2 && route.coordinates.every((point) => isValidElevation(point[2]))
   const hasFerry = route.parts?.some((part) => part.ferry)
-  const ascentM = hasElevation ? hasFerry
-    ? route.parts!.reduce((sum, part) => part.ferry ? sum : sum +
-      computeElevationStats(route.coordinates.slice(part.startIndex, part.endIndex + 1)).ascentM, 0)
-    : route.ascentM : undefined
+  let ascentM = hasElevation ? route.ascentM : undefined
+  if (hasElevation && hasFerry) {
+    const water = Object.assign(new Set<number>(), { protectedEdges: unknownGrades?.protectedEdges })
+    for (const part of route.parts!) {
+      if (part.ferry) for (let i = part.startIndex + 1; i <= part.endIndex; i++) water.add(i)
+    }
+    ascentM = Math.round(computeElevationGain(route.coordinates, 0, route.coordinates.length - 1, water).ascentM)
+  }
   const fromOneGraph = route.source !== 'direct' && route.source !== 'amap-cycling'
   const trace = !hasFerry && fromOneGraph && elevationSource && route.parts?.every((p) => p.source === route.source) !== false &&
-    route.coordinates.some((point) => Number.isFinite(point[2]))
+    route.coordinates.some((point) => isValidElevation(point[2]))
   return { distanceM, mainRoadM, secondaryRoadM, classifiedM, continuityM, roadAdjustmentM,
     ascentM, elevationSource: hasElevation || trace ? elevationSource : undefined,
     elevationTrace: trace ? route.coordinates : undefined, unknownGrades }
@@ -124,9 +129,9 @@ function relativeAscentSaving(a: Coord[], b: Coord[], aUnknown?: ReadonlySet<num
   const ascent = (line: Coord[], end: number, unknown?: ReadonlySet<number>): number | undefined => {
     const last = Math.min(end, line.length - 1)
     for (let i = start; i <= last; i++) {
-      if (!Number.isFinite(line[i][2]) || i > start && unknown?.has(i)) return
+      if (!isValidElevation(line[i][2]) || i > start && unknown?.has(i)) return
     }
-    return computeElevationGain(line, start, last).ascentM
+    return computeElevationGain(line, start, last, unknown).ascentM
   }
   const aGain = ascent(a, aEnd, aUnknown), bGain = ascent(b, bEnd, bUnknown)
   // Compare the fully known fork, including its entry and exit junctions.

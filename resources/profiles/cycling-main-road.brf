@@ -1,4 +1,4 @@
-# RoadPlan Studio - 顺畅主路。可骑普通主干道优先，机动车干线保留额外代价。
+# RoadPlan Studio - 大路优先。可骑普通主干道优先，机动车干线保留额外代价。
 # BRouter v1.7.10 lookups.dat. Every routable costfactor is at least 1.
 ---context:global
 assign validForBikes = true

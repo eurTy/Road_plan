@@ -22,6 +22,7 @@ import type {
   RoutePlan,
   RouteProgressStage,
   RoutePreview,
+  PreviewLegRequest,
   RouteResult,
   RoutingCacheLimitMiB,
   RoutingTileProgress,
@@ -125,7 +126,7 @@ export interface RoadPlanAPI {
   cancelRoute: (requestKey?: string) => Promise<void>
   reconstructCorridor: (request: CorridorRequest) => Promise<CorridorResult>
   previewRoute: (
-    legs: { waypoints: [number, number][]; mode: RoutingMode }[],
+    legs: PreviewLegRequest[],
     options?: { nogos?: NogoPoint[] }
   ) => Promise<RoutePreview>
   cancelPreviewRoute: () => Promise<void>

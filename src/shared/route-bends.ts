@@ -45,58 +45,100 @@ export function projectBends(coords: Coord[], controls: Point[], radiusM = Infin
   return matches
 }
 
-function retraceLength(line: Coord[], tip: number, parts?: RoutePart[]) {
-  if (!tip || tip >= line.length - 1) return 0
-  const sampler = (dir: number) => {
-    let i = tip, along = 0
-    return (distance: number) => {
-      while (line[i + dir]) {
-        const length = gap(line[i], line[i + dir])
-        if (length > 0 && along + length >= distance) {
-          return interpolateRouteCoordinate(line[i], line[i + dir], (distance - along) / length)
-        }
-        along += length
-        i += dir
-      }
-    }
-  }
-  const backward = sampler(-1), forward = sampler(1)
-  let overlap = 0
-  for (const at of [3, 7, 12, 18, 25, 36, 52, 75, 105]) {
-    const a = backward(at), b = forward(at)
-    if (!a || !b || gap(a, b) > Math.min(1.5, at * 0.16)) break
-    if (a[2] != null && b[2] != null) {
-      const z = line[tip][2]
-      if (Math.abs(a[2] - b[2]) > 1.5 || (z != null && (a[2] - z) * (z - b[2]) > 0.25)) return 0
-    }
-    overlap = at
-  }
-  if (overlap < 18) return 0
-  return parts?.some(part => (part.ferry || part.source === 'direct') && part.startIndex <= tip && tip <= part.endIndex) ? 0 : overlap
+const retraceChecks = [3, 7, 12, 18, 25, 36, 52, 75, 105]
+
+function partsByEdge(line: Coord[], parts?: RoutePart[]) {
+  if (!parts?.length) return
+  const edges = new Array<RoutePart>(line.length - 1)
+  for (const part of parts) edges.fill(part, part.startIndex, part.endIndex)
+  return edges
 }
 
-/** Only shape points at a genuine out-and-back apex may be removed. Never cut out geometry. */
-export function retracedBends(line: Coord[], via: Point[], parts?: RoutePart[]): number[] {
+/** Walk both arms at equal chainage. Beyond the initial probes, compare every vertex of either arm. */
+function traceAt(line: Coord[], tip: number, limit: number, edges?: RoutePart[]) {
+  let left = tip, right = tip, back = 0, ahead = 0, probe = 0, overlap = 0
+  while (left > 0 && right + 1 < line.length && overlap < limit) {
+    const u = gap(line[left], line[left - 1]), v = gap(line[right], line[right + 1])
+    if (!u) { left--; continue }
+    if (!v) { right++; continue }
+    const l = edges?.[left - 1], r = edges?.[right]
+    if (l?.ferry || r?.ferry || l?.source === 'direct' || r?.source === 'direct' ||
+        !!l?.gradeCorrected !== !!r?.gradeCorrected || l?.roadRef && r?.roadRef && l.roadRef !== r.roadRef) break
+    const at = Math.min(back + u, ahead + v, retraceChecks[probe] ?? Infinity, limit)
+    const a = interpolateRouteCoordinate(line[left], line[left - 1], (at - back) / u)
+    const b = interpolateRouteCoordinate(line[right], line[right + 1], (at - ahead) / v)
+    if (gap(a, b) > Math.min(1.5, Math.max(3, at) * 0.16)) break
+    if (a[2] != null && b[2] != null) {
+      const z = line[tip][2]
+      if (Math.abs(a[2] - b[2]) > 1.5 || (z != null && (a[2] - z) * (z - b[2]) > 0.25)) {
+        if (at <= 105) return
+        break
+      }
+    }
+    if (at === back + u) { left--; back = at }
+    if (at === ahead + v) { right++; ahead = at }
+    if (at === retraceChecks[probe]) probe++
+    overlap = at
+  }
+  if (overlap < 18) return
+  return { oneWayM: overlap, extraM: overlap * 2, startIndex: left, endIndex: right, tipIndex: tip }
+}
+
+export interface Retrace {
+  indices: number[]
+  oneWayM: number
+  extraM: number
+  startIndex: number
+  endIndex: number
+  tipIndex: number
+}
+
+export function measureRetraces(line: Coord[], via: Point[], parts?: RoutePart[], allowedShapeIndices?: number[]): Retrace[] {
   if (!via.length || line.length < 3) return []
   const controls = projectBends(line, via)
   if (!controls) return []
-  const rejected = new Set<number>()
+  const allowed = allowedShapeIndices && new Set(allowedShapeIndices)
+  const stops = allowed ? controls.filter((_, i) => !allowed.has(i)) : []
+  const edges = partsByEdge(line, parts)
+  const results: Retrace[] = []
+  let measuredUntil = 0
   for (const [i, hit] of controls.entries()) {
+    if (allowed && !allowed.has(i)) continue
     // A via can be snapped a little short of a dead end. Look only at its incident vertices.
     for (const tip of [hit.segmentEnd - 1, hit.segmentEnd]) {
       const offset = gap(line[tip], hit.point)
       if (offset > 5) continue
-      const overlap = retraceLength(line, tip, parts)
-      if (!overlap) continue
       const apex = hit.alongM + (tip === hit.segmentEnd ? offset : -offset)
-      rejected.add(i)
+      let limit = apex - measuredUntil
+      for (const stop of stops) limit = Math.min(limit, Math.abs(stop.alongM - apex))
+      if (limit < 18) continue
+      const trace = traceAt(line, tip, limit, edges)
+      if (!trace) continue
+      const indices: number[] = []
       for (const [j, pin] of controls.entries()) {
-        if (Math.abs(pin.alongM - apex) < overlap - 2) rejected.add(j)
+        if ((!allowed || allowed.has(j)) && Math.abs(pin.alongM - apex) < trace.oneWayM - 2) indices.push(j)
       }
+      results.push({ ...trace, indices })
+      measuredUntil = apex + trace.oneWayM
       break
     }
   }
-  return [...rejected].sort((a, b) => a - b)
+  return results
+}
+
+export function measurePreviewRetrace(left: Coord[], right: Coord[], leftParts?: RoutePart[], rightParts?: RoutePart[]) {
+  if (left.length < 2 || right.length < 2 || gap(left.at(-1)!, right[0]) > 1) return
+  const line = left.concat(right.slice(1))
+  const offset = left.length - 1
+  const parts = rightParts?.length ? [...leftParts ?? [], ...rightParts.map(part => ({
+    ...part, startIndex: offset + part.startIndex, endIndex: offset + part.endIndex
+  }))] : leftParts
+  const trace = traceAt(line, offset, Infinity, partsByEdge(line, parts))
+  if (trace) return { oneWayM: trace.oneWayM, extraM: trace.extraM, coordinates: line.slice(trace.startIndex, trace.endIndex + 1) }
+}
+
+export function retracedBends(line: Coord[], via: Point[], parts?: RoutePart[]): number[] {
+  return measureRetraces(line, via, parts).flatMap(trace => trace.indices)
 }
 
 export function editBends(via: Point[], index: number, replace: boolean, target: Point | undefined,

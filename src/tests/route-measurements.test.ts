@@ -98,7 +98,8 @@ describe('confirmed route metrics and profiles', () => {
     const stats = computeElevationStats(coords, unknown)
     expect(stats).toMatchObject({ ascentM: 7, descentM: 3 })
     expect(stats.samples[2]).toMatchObject({ ele: 145, gradePct: null })
-    expect(detectSteepGradeRisks(coords)).toHaveLength(1)
+    // A single 21 m portal jump does not constitute a sustained 200 m climb.
+    expect(detectSteepGradeRisks(coords)).toEqual([])
     expect(detectSteepGradeRisks(coords, unknown)).toEqual([])
 
     const metrics = measureCompletedRoutes([route])

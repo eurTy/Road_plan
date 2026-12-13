@@ -36,14 +36,16 @@ import {
 } from '@shared/opacity'
 import type { BasemapId, Coord, CuePoint, PrivacyZone, RouteLeg } from '@shared/types'
 import { isCyclingMode } from '@shared/route-choices'
-import { firstFrameStarts, interruptLegReview, useAppStore } from '../store/useAppStore'
-import { prepareWaypointPreview, PreviewQueue, previewAnchors, previewFeatures } from '@shared/route-preview'
+import { firstFrameStarts, hasEditableBends, interruptLegReview, mergedStopIndices, planStoreBend, selectMeasuredLegs, useAppStore } from '../store/useAppStore'
+import { prepareBendPreview, prepareWaypointPreview, PreviewQueue, previewFeatures, previewRanges, previewHint as formatPreviewHint } from '@shared/route-preview'
+import { PreviewContext } from './preview-context'
 import { projectBends } from '@shared/route-bends'
 import { prepareLegBend, projectOnCompletedRoute } from '@shared/route-measurements'
 import { MapRouteChoices } from './MapRouteChoices'
 import { routeChoiceAt, draggedPastThreshold, DRAG_THRESHOLD_PX } from './route-hit'
 import { RouteChoicePrompt } from './RouteChoicePrompt'
 import { movablePanel } from './movable-panel'
+import { steepRiskDetails } from './elevation-profile'
 
 interface CueEditorState {
   x: number
@@ -149,21 +151,21 @@ export const MapCanvas: React.FC = () => {
   const [isBending, setIsBending] = useState(false)
   const lineDragRef = useRef<LineDrag | null>(null)
   const [previewHint, setPreviewHint] = useState('')
+  const [previewContext] = useState(() => new PreviewContext())
   const [previews] = useState(() => new PreviewQueue(
     (legs) => {
       const nogos = useAppStore.getState().nogoPoints
       return window.roadplan.previewRoute(legs, { nogos: nogos.length ? nogos : undefined })
     },
-    (legs, segments) => {
+    (frame, segments, retrace) => {
       const map = mapRef.current
       const src = map?.getSource('planner-preview') as maplibregl.GeoJSONSource | undefined
       if (!map || !src) return
-      const crs = useAppStore.getState().getActiveBasemap().crs
-      src.setData(transformGeoJSONForDisplay(previewFeatures(legs, segments), crs))
-      const has = (status: string) => segments?.some((s) => s.status === status)
-      setPreviewHint([has('blocked') && '禁骑路段已隐藏', has('review') && '橙色为桥隧预览',
-        has('missing') && '本地缺图', has('too-far') && '超出局部预览范围',
-        (has('no-route') || has('timeout')) && '部分路段尚未接通'].filter(Boolean).join(' · '))
+      const state = useAppStore.getState()
+      const crs = state.getActiveBasemap().crs
+      previewContext.update(map, previewRanges(frame, segments), selectMeasuredLegs(state), crs)
+      src.setData(transformGeoJSONForDisplay(previewFeatures(frame.legs, segments, retrace, frame.targetIndex), crs))
+      setPreviewHint(formatPreviewHint(segments, retrace, frame.legs[0]?.precise))
     },
     () => { void window.roadplan.cancelPreviewRoute().catch(() => {}) },
     (a, b) => {
@@ -182,6 +184,7 @@ export const MapCanvas: React.FC = () => {
   const clearPreviewLayer = () => {
     setPreviewHint('')
     const map = mapRef.current
+    if (map) previewContext.update(map, [], [], 'WGS84')
     const src = map?.getSource('planner-preview') as maplibregl.GeoJSONSource | undefined
     if (src) src.setData(EMPTY_FC)
   }
@@ -209,6 +212,7 @@ export const MapCanvas: React.FC = () => {
   const importedRawTracks = useAppStore((s) => s.importedRawTracks)
   const roadCandidates = useAppStore((s) => s.roadCandidates)
   const legs = useAppStore((s) => s.legs)
+  const riskLegs = useAppStore(selectMeasuredLegs)
   const activeBendLegId = useAppStore(s => s.activeBendLegId)
   const bendLeg = activeBendLegId ? legs.find(l => l.id === activeBendLegId) : undefined
   const showRouteAlternatives = useAppStore((s) => s.showRouteAlternatives)
@@ -379,7 +383,7 @@ export const MapCanvas: React.FC = () => {
       const radius = bendRadius(map, event.point)
       const picked = toWgs(event.lngLat)
       const bend = prepareLegBend(leg, picked, radius)
-      if (!bend) return
+      if (!bend || bend.replace && mergedStopIndices(leg)?.includes(bend.viaIndex)) return
       event.preventDefault()
       canvas.focus({ preventScroll: true })
       lineDragRef.current = { leg, bend, radius, picked, startX: mouse.clientX, startY: mouse.clientY, moved: false }
@@ -403,9 +407,13 @@ export const MapCanvas: React.FC = () => {
         canvas.style.cursor = 'grabbing'
       }
       const target = cursorWgs(event)
-      const [from, to] = previewAnchors(drag.bend, target)
-      previews.move([{ mode: drag.leg.mode, waypoints: [from, target] },
-        { mode: drag.leg.mode, waypoints: [target, to] }], target)
+      const plan = planStoreBend(drag.leg, drag.bend, target, drag.picked, drag.radius)
+      if (!plan) {
+        stopPreviewRequests()
+        clearPreviewLayer()
+        return
+      }
+      previews.move(prepareBendPreview(drag.leg, drag.bend, plan, target), target)
     }
     const releaseLine = (event: MouseEvent) => {
       const drag = lineDragRef.current
@@ -1005,13 +1013,21 @@ export const MapCanvas: React.FC = () => {
         const routeColor = isCyclingMode(leg.mode) ? CYCLING_ROUTE_PALETTE[leg.mode].active : leg.mode === 'ferry' ? '#0891B2' : '#EC4899'
         // A recalculation may retain audited parts of the previous road geometry.
         const parts = leg.isPending && leg.parts?.length ? completedRouteParts({ ...leg, isPending: false }) : completedRouteParts(leg)
-        return parts.flatMap(({ startIndex, endIndex, ferry, source }): GeoJSON.Feature[] => {
+        // Grade metadata may split a road into parts. Only break the map line at a real gap or style change.
+        const runs: typeof parts = []
+        for (const part of parts) {
+          const last = runs.at(-1)
+          if (last && last.endIndex === part.startIndex && last.source === part.source &&
+              !last.ferry && !part.ferry && last.profile === part.profile) last.endIndex = part.endIndex
+          else runs.push({ ...part })
+        }
+        return runs.flatMap(({ startIndex, endIndex, ferry, source }): GeoJSON.Feature[] => {
           if (endIndex <= startIndex) return []
           const waterStatus = leg.mode === 'ferry' ? 'manual' : source !== 'direct' ? ferry?.bicycle : undefined
           return [{
             type: 'Feature',
             properties: {
-              legIndex, legId: leg.id, choiceId: leg.selectedAlternativeId ?? '',
+              legIndex, legId: leg.id, startIndex, choiceId: leg.selectedAlternativeId ?? '',
               mode: leg.mode,
               color: waterStatus === 'manual' || waterStatus === 'unknown' ? '#647c8b' : waterStatus ? '#087e9c' : routeColor,
               ...(waterStatus && { waterStatus }),
@@ -1026,12 +1042,13 @@ export const MapCanvas: React.FC = () => {
         })
       })
     }
+    previewContext.roads = routeFc.features
     src.setData(transformGeoJSONForDisplay(routeFc, activeCrs))
 
     const riskSrc = map.getSource('planner-risks') as maplibregl.GeoJSONSource | undefined
     if (riskSrc) {
       const riskFeatures: GeoJSON.Feature[] = []
-      legs.forEach((l, legIdx) => {
+      riskLegs.forEach((l, legIdx) => {
         if (l.isPending) return
         for (const r of l.risks ?? []) {
           if (r.coordinates.length < 2 || (l.isDirectFallback && !r.access)) continue
@@ -1071,7 +1088,7 @@ export const MapCanvas: React.FC = () => {
     }
     map.on('render', onFrame)
     return () => { map.off('render', onFrame) }
-  }, [legs, activeCrs, styleEpoch])
+  }, [legs, riskLegs, activeCrs, styleEpoch])
 
   // Sync Nogo prohibition circles and quick-remove markers
   useEffect(() => {
@@ -1228,7 +1245,7 @@ export const MapCanvas: React.FC = () => {
           for (const leg of st.legs) {
             if (leg.fromWaypointId === wp.id || leg.toWaypointId === wp.id) interruptLegReview(leg)
           }
-          preview = prepareWaypointPreview(st.waypoints, st.legs, wp.id, st.defaultRoutingMode)
+          preview = prepareWaypointPreview(st.waypoints, st.legs, wp.id, st.defaultRoutingMode, mergedStopIndices)
           suppressMapClick(5000)
 
           activeBlurHandler = () => {
@@ -1255,7 +1272,7 @@ export const MapCanvas: React.FC = () => {
           const dragWgs = crsNow === 'GCJ02' ? gcj02ToWgs84Coord([ll.lng, ll.lat]) : [ll.lng, ll.lat]
           const target: LonLat = [dragWgs[0], dragWgs[1]]
           const sides = preview?.(target)
-          if (sides?.length) previews.move(sides, target)
+          if (sides?.legs.length) previews.move(sides, target)
         })
 
         marker.on('dragend', () => {
@@ -1349,7 +1366,9 @@ export const MapCanvas: React.FC = () => {
     if (!map || mode !== 'planner' || !bendLeg?.viaCoords?.length || bendLeg.isPending || bendLeg.isDirectFallback ||
         isDrawingFreehand || isDrawingPrivacyPolygon || pendingInsertLegIndex !== null || !isCyclingMode(bendLeg.mode)) return
     const controls = projectBends(bendLeg.coordinates, bendLeg.viaCoords)
+    const boundaries = mergedStopIndices(bendLeg)
     const markers = controls?.map(({ point }, index) => {
+      if (boundaries?.includes(index)) return
       const el = document.createElement('button')
       el.type = 'button'
       el.dataset.testid = 'bend-handle'
@@ -1382,7 +1401,7 @@ export const MapCanvas: React.FC = () => {
       }
       return marker
     })
-    return () => markers?.forEach(m => m.remove())
+    return () => markers?.forEach(m => m?.remove())
   }, [bendLeg, mode, activeCrs, styleEpoch, isDrawingFreehand, isDrawingPrivacyPolygon, pendingInsertLegIndex])
 
   // Sync numbered search result markers on map
@@ -1479,6 +1498,7 @@ export const MapCanvas: React.FC = () => {
     tag.className =
       'ui-glass mb-1 max-w-52 px-2 py-1 text-center text-[11px] font-medium text-ink [overflow-wrap:anywhere]'
     tag.textContent = focusedRisk.label
+    if (focusedRisk.kind === 'steep') wrapper.title = steepRiskDetails(focusedRisk)
     const ring = document.createElement('div')
     ring.className = 'flex size-5 items-center justify-center rounded-full border-2 border-white bg-workspace shadow-lg'
     const core = document.createElement('div')
@@ -1549,7 +1569,7 @@ export const MapCanvas: React.FC = () => {
               setRouteMenu(null)
               void useAppStore.getState().clearLegBends(routeMenu.leg, routeMenu.viaIndex)
             }}>删除此改道点</button>}
-          {!!routeMenu.leg.viaCoords?.length && isCyclingMode(routeMenu.leg.mode) && <button type="button" data-action="clear-bends"
+          {hasEditableBends(routeMenu.leg) && isCyclingMode(routeMenu.leg.mode) && <button type="button" data-action="clear-bends"
             className="flex w-full rounded-md px-2 py-2 hover:bg-hover" onClick={() => {
               setRouteMenu(null)
               void useAppStore.getState().clearLegBends(routeMenu.leg)

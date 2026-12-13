@@ -198,6 +198,9 @@ export interface RouteRiskSegment {
   highMotorExposure?: true
   sourceUrl?: string
   maxGradePct?: number
+  averageGradePct?: number
+  startOffsetM?: number
+  elevationChangeM?: number
   coordinates: Coord[]
 }
 
@@ -211,6 +214,7 @@ export interface FocusedRiskHighlight {
   midLon: number
   midLat: number
   maxGradePct?: number
+  elevationChangeM?: number
 }
 
 export interface RouteReviewContext {
@@ -268,6 +272,7 @@ export interface RoutePart {
   warning?: string
   /** The points retain their elevations, but slope between them is unknown. */
   gradeUnknown?: true
+  gradeCorrected?: true
   /** Mapped boarding-to-landing interval. Bicycle carriage and current sailing times are independent. */
   ferry?: { bicycle: 'allowed' | 'dismount' | 'unknown'; name?: string }
 }
@@ -363,18 +368,33 @@ export interface RouteDiagnostics {
   reused?: boolean
 }
 
+export interface PreviewLegRequest {
+  waypoints: [number, number][]
+  mode: RoutingMode
+  localAnchor?: [number, number]
+  localAnchorIndex?: 0 | 1
+  precise?: boolean
+  shapeIndices?: number[]
+}
+
 export interface PreviewSegment {
   status: 'ready' | 'review' | 'blocked' | 'missing' | 'no-route' | 'too-far' | 'timeout'
   coordinates: Coord[]
+  local?: boolean
+  anchor?: [number, number]
+  detour?: boolean
 }
 
 export interface RoutePreview {
   aborted: boolean
   segments: PreviewSegment[]
+  retrace?: { extraM: number; coordinates: Coord[] }
 }
 
 export interface RouteResult {
   removedShapeIndices?: number[]
+  retraceExtraM?: number
+  limitKind?: 'mandatory' | 'routed'
   diagnostics?: RouteDiagnostics
   reviewPending?: ReviewIdentity
   coordinates: Coord[]
@@ -410,6 +430,7 @@ export interface RouteResult {
 }
 
 export interface RouteLeg {
+  limitKind?: 'mandatory' | 'routed'
   diagnostics?: RouteDiagnostics
   reviewPending?: ReviewIdentity
   id: string

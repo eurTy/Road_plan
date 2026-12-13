@@ -812,6 +812,34 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     expect(useAppStore.getState().waypoints[3].nextMode).toBe('cycle-main')
   })
 
+  it('preserves unknown approach grades through on-route insertion, merge and undo', async () => {
+    const store = useAppStore.getState()
+    await store.addWaypoint(10, 0)
+    await store.addWaypoint(10.004, 0)
+    const [leg] = useAppStore.getState().legs
+    const coordinates: Coord[] = [[10, 0, 10], [10.001, 0, 14], [10.003, 0, 44], [10.004, 0, 47]]
+    useAppStore.setState({ legs: [{ ...leg, coordinates, parts: [
+      { source: 'local-brouter', startIndex: 0, endIndex: 1 },
+      { source: 'local-brouter', startIndex: 1, endIndex: 2, gradeUnknown: true },
+      { source: 'local-brouter', startIndex: 2, endIndex: 3 }
+    ] }] })
+    const verify = () => {
+      const plan = store.getRoutePlan()
+      expect(plan.totalAscentM).toBe(7)
+      expect(plan.legs.flatMap(l => l.risks?.filter(r => r.kind === 'steep'))).toEqual([])
+    }
+    verify()
+    await store.insertWaypointAtLeg(0, 10.002, 0)
+    expect(useAppStore.getState().legs).toHaveLength(2)
+    expect(store.getRoutePlan().legs[0].coordinates.at(-1)).toHaveLength(2)
+    verify()
+    expect(store.mergeLegs(0, 1)).toBe(true)
+    verify()
+    store.undoPlanner()
+    verify()
+    expect(computeRouteCalls).toBe(1)
+  })
+
   it('switches complete legs independently and restores original distances, altitude and export geometry on undo', async () => {
     const store = useAppStore.getState()
     for (const lon of [118.10, 118.20, 118.30]) await store.addWaypoint(lon, 24.20)
@@ -833,7 +861,8 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     store.selectRouteAlternative(legs[1].id, '0-first')
     const selected = store.getRoutePlan()
     expect(selected.totalDistanceM).toBe(26000)
-    expect(selected.totalAscentM).toBe(280)
+    expect(selected.legs.map(l => l.ascentM)).toEqual([20, 20])
+    expect(selected.totalAscentM).toBe(40)
     expect(selected.legs.map((l) => l.selectedAlternativeId)).toEqual(['0-first', '0-first'])
     expect(selected.waypoints).toHaveLength(3)
     expect(buildRouteGeoJson(selected).features[0].geometry).toEqual({
@@ -1212,7 +1241,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     expect(useAppStore.getState().legs.length).toBe(22)
   })
 
-  it('enforces BRouterService remote concurrency<=2, >60km preview cutoff, requestKey abort, and watchdog diagnostics', async () => {
+  it('enforces BRouterService remote concurrency<=2, local-only preview, requestKey abort, and watchdog diagnostics', async () => {
     const svc = new BRouterService('C:/tmp/rp-test-conc', 'C:/Work/Projects/Road_plan/resources/profiles')
     let inFlight = 0
     let maxInFlight = 0
@@ -1270,12 +1299,13 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
       })
     })
 
-    // A) >60 km drag preview skips routing immediately
+    // A) An unavailable local graph must never send a long preview to the online service.
     const widePreview = await svc.previewLegs([
       { waypoints: [[116.3, 39.9], [118.5, 40.5]], mode: 'cycle-frontage' }
     ])
     expect(widePreview.aborted).toBe(false)
     expect(widePreview.segments[0].coordinates).toEqual([])
+    expect(maxInFlight).toBe(0)
 
     // B) 10 parallel route() calls never exceed MAX_ONLINE_CONCURRENCY = 2
     await svc.route([[116.39, 39.9], [116.4, 39.91]], 'cycle-frontage')

@@ -13,14 +13,16 @@ import {
   Filler,
   Tooltip,
   type Chart,
-  type Plugin
+  type Plugin,
+  type Scale
 } from 'chart.js'
 import { Line } from 'react-chartjs-2'
 import { Check, ChevronDown, ChevronUp, X } from 'lucide-react'
 import { detectSteepGradeRisks, resolveRiskDistanceSpan, unknownGradeEdges } from '@shared/geo'
 import { measureCompletedRoutes, measuredRiskSpan } from '@shared/route-measurements'
 import type { ElevationSample, FocusedRiskHighlight, RouteLeg, RouteRiskSegment } from '@shared/types'
-import { useAppStore } from '../store/useAppStore'
+import { selectMeasuredLegs, useAppStore } from '../store/useAppStore'
+import { elevationDomain, sampleElevationBuckets, steepRiskDetails } from './elevation-profile'
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Filler, Tooltip)
 
@@ -63,8 +65,8 @@ export function collectSteepBands(legs: RouteLeg[]): SteepBandItem[] {
       if (r.kind !== 'steep') continue
       const span = measuredRiskSpan({ ...resolveRiskDistanceSpan(legs, legIndex, r), legIndex }, measurements)
       if (!span) continue
-      const isClimb = !r.label.includes('下坡')
-      const pct = typeof r.maxGradePct === 'number' ? `${r.maxGradePct.toFixed(1)}%` : ''
+      const isClimb = r.elevationChangeM == null ? !r.label.includes('下坡') : r.elevationChangeM >= 0
+      const pct = r.averageGradePct == null ? '' : `${r.averageGradePct.toFixed(1)}%`
       items.push({
         legIndex,
         risk: r,
@@ -73,7 +75,7 @@ export function collectSteepBands(legs: RouteLeg[]): SteepBandItem[] {
         midLon: span.midLon,
         midLat: span.midLat,
         isClimb,
-        gradeText: pct ? `${isClimb ? '▲' : '▼'}${pct}` : r.label
+        gradeText: pct ? `${isClimb ? '▲' : '▼'}${pct}` : isClimb ? '陡上坡' : '陡下坡'
       })
     }
   })
@@ -106,7 +108,7 @@ interface OverlayPluginData {
 }
 
 export const ElevationHeaderBadges: React.FC = () => {
-  const legs = useAppStore((s) => s.legs)
+  const legs = useAppStore(selectMeasuredLegs)
   const focus = useAppStore((s) => s.focusedRisk)
   const focusedRisk = focus ? measuredRiskSpan(focus, measureCompletedRoutes(legs)) : undefined
   const focusRiskSegment = useAppStore((s) => s.focusRiskSegment)
@@ -116,14 +118,6 @@ export const ElevationHeaderBadges: React.FC = () => {
   const containerRef = useRef<HTMLDivElement | null>(null)
 
   const steepBands = useMemo(() => collectSteepBands(legs), [legs])
-  const maxGradePct = useMemo(
-    () =>
-      steepBands.reduce(
-        (m, b) => Math.max(m, typeof b.risk.maxGradePct === 'number' ? b.risk.maxGradePct : 0),
-        0
-      ),
-    [steepBands]
-  )
 
   useEffect(() => {
     if (!popoverOpen) return
@@ -155,10 +149,7 @@ export const ElevationHeaderBadges: React.FC = () => {
             className="flex h-6 shrink-0 items-center gap-1.5 rounded-full bg-panel px-2 text-[11px] tabular-nums text-ink/80 hover:bg-hover aria-expanded:bg-hover aria-expanded:text-ink"
           >
             <span className="ui-dot is-warning" aria-hidden="true" />
-            <span>
-              陡坡<span className="sr-only"> {steepBands.length} 处</span>
-              {maxGradePct > 0 ? ` · 最大 ${maxGradePct.toFixed(1)}%` : '明细'}
-            </span>
+            <span>陡坡 {steepBands.length} 处</span>
             {popoverOpen ? (
               <ChevronDown className="w-3 h-3 shrink-0" />
             ) : (
@@ -184,6 +175,7 @@ export const ElevationHeaderBadges: React.FC = () => {
               </div>
               <div className="overflow-y-auto p-1">
                 {steepBands.map((band, idx) => {
+                  const details = steepRiskDetails(band.risk)
                   const isActive =
                     focusedRisk?.kind === 'steep' &&
                     focusedRisk.legIndex === band.legIndex &&
@@ -202,12 +194,15 @@ export const ElevationHeaderBadges: React.FC = () => {
                           focusRiskSegment(band.legIndex, band.risk)
                           setPopoverOpen(false)
                         }}
-                        title={`定位到${band.risk.label}`}
-                        className="flex h-8 min-w-0 flex-1 items-center justify-between gap-2 px-2 text-left text-xs"
+                        title={[`定位到${band.risk.label}`, details].filter(Boolean).join(' · ')}
+                        className="flex min-h-8 min-w-0 flex-1 items-center justify-between gap-2 px-2 py-1.5 text-left text-xs"
                       >
                         <span className="flex min-w-0 items-center gap-2">
                           <span className="ui-dot is-warning" aria-hidden="true" />
-                          <span className="min-w-0 [overflow-wrap:anywhere]">{band.risk.label}</span>
+                          <span className="min-w-0 [overflow-wrap:anywhere]">
+                            {band.risk.label}
+                            {details && <span className="mt-0.5 block text-[11px] tabular-nums text-muted">{details}</span>}
+                          </span>
                         </span>
                         <span className="shrink-0 text-[11px] tabular-nums text-muted">
                           {(band.startDistM / 1000).toFixed(1)} km
@@ -240,7 +235,7 @@ export const ElevationHeaderBadges: React.FC = () => {
           className="flex h-6 min-w-0 max-w-sm items-center gap-1.5 rounded-full bg-panel pl-2 text-[11px] tabular-nums text-ink/80"
         >
           <span className={`ui-dot ${focusedRisk.kind === 'contraflow' ? 'is-danger' : 'is-warning'}`} aria-hidden="true" />
-          <span className="truncate" title={focusedRisk.label}>
+          <span className="truncate" title={[focusedRisk.label, focusedRisk.kind === 'steep' && steepRiskDetails(focusedRisk)].filter(Boolean).join(' · ')}>
             {focusedRisk.label} · {(focusedRisk.startDistM / 1000).toFixed(1)}–
             {(focusedRisk.endDistM / 1000).toFixed(1)} km
           </span>
@@ -259,7 +254,7 @@ export const ElevationHeaderBadges: React.FC = () => {
 }
 
 export const ElevationChart: React.FC = () => {
-  const legs = useAppStore((s) => s.legs)
+  const legs = useAppStore(selectMeasuredLegs)
   const theme = useAppStore((s) => s.theme)
   const palette = useMemo(chartPalette, [theme])
   const { profileColor, focusColor, gradeColor } = palette
@@ -271,15 +266,14 @@ export const ElevationChart: React.FC = () => {
 
   const steepBands = useMemo(() => collectSteepBands(legs), [legs])
 
-  // Downsample elevation after measuring the full road. Preserve both ends and
-  // an explicit break between disjoint or missing-elevation stretches.
+  const [plotWidth, setPlotWidth] = useState(600)
+  const domain = useMemo(() => elevationDomain(measurements.profiles), [measurements])
+  const distanceM = Math.max(measurements.distanceM, domain?.endM ?? 0)
   const sampled = useMemo(() => {
-    const count = measurements.profiles.reduce((sum, profile) => sum + profile.length, 0)
-    const stride = Math.max(1, Math.ceil(count / 180))
-    return measurements.profiles.flatMap((profile, i): (ElevationSample | null)[] => [
-      ...(i ? [null] : []), ...profile.filter((_, j) => j % stride === 0 || j === profile.length - 1)
-    ])
-  }, [measurements])
+    const boundaries = measurements.ranges.flatMap(r => [r.startM, r.startM + (r.originalEndM - r.originalStartM)])
+    for (const band of steepBands) boundaries.push(band.startDistM, band.endDistM)
+    return sampleElevationBuckets(measurements.profiles, plotWidth, distanceM, boundaries)
+  }, [measurements, plotWidth, distanceM, steepBands])
 
   const overlayRef = useRef<OverlayPluginData>({
     steepBands,
@@ -292,6 +286,9 @@ export const ElevationChart: React.FC = () => {
   const overlayPlugin = useMemo<Plugin<'line'>>(
     () => ({
       id: 'roadplanSteepAndFocusOverlay',
+      afterLayout(chart) {
+        setPlotWidth(Math.max(1, Math.floor(chart.chartArea.width)))
+      },
       beforeDatasetsDraw(chart: Chart<'line'>) {
         const { steepBands: bands, focusedRisk: focused } = overlayRef.current
         const { ctx, chartArea, scales } = chart
@@ -431,7 +428,7 @@ export const ElevationChart: React.FC = () => {
     []
   )
 
-  if (!sampled.length) {
+  if (!domain || !sampled.length) {
     return (
       <div data-testid="elevation-empty" className="flex h-full items-center justify-center text-xs text-muted">
         {legs.some((leg) => leg.isPending) ? '等待算路' : legs.length ? '暂无可用海拔' : '添加途经点后显示海拔'}
@@ -439,7 +436,7 @@ export const ElevationChart: React.FC = () => {
     )
   }
 
-  const maxDistKm = measurements.distanceM / 1000
+  const maxDistKm = distanceM / 1000
 
   const data = {
     datasets: [
@@ -491,6 +488,7 @@ export const ElevationChart: React.FC = () => {
   const options = {
     responsive: true,
     maintainAspectRatio: false,
+    layout: { padding: { bottom: 3 } },
     animation: false as const,
     interaction: { mode: 'nearest' as const, axis: 'x' as const, intersect: false },
     onHover: (_event: unknown, elements: { index: number }[]) => {
@@ -548,7 +546,7 @@ export const ElevationChart: React.FC = () => {
             )
             const grade = s.gradePct === null ? '坡度未知' : `坡度 ${s.gradePct.toFixed(1)}%`
             const base = `海拔 ${Math.round(s.ele)} m · ${grade}`
-            return steepHit ? `${base} · ⚠ ${steepHit.risk.label}` : base
+            return steepHit ? [base, steepHit.risk.label, steepRiskDetails(steepHit.risk)].filter(Boolean) : base
           }
         }
       }
@@ -561,6 +559,8 @@ export const ElevationChart: React.FC = () => {
         ticks: {
           maxTicksLimit: 5,
           maxRotation: 0,
+          align: 'inner' as const,
+          padding: 6,
           callback: (val: string | number) => `${Number(val).toFixed(1)} km`,
           color: palette.text,
           font: { size: 10 }
@@ -569,6 +569,10 @@ export const ElevationChart: React.FC = () => {
         border: { dash: [3, 4] }
       },
       y: {
+        min: domain.min,
+        max: domain.max,
+        bounds: 'data' as const,
+        afterBuildTicks: (scale: Scale) => { scale.ticks = domain.ticks.map(value => ({ value })) },
         ticks: {
           maxTicksLimit: 5,
           callback: (val: string | number) => `${val}m`,

@@ -1,6 +1,7 @@
-import { completedRouteParts, computeDistanceAlongRouteMeters, computeElevationGain, fastHaversineMeters, sampleElevationProfile } from './geo'
-import { projectBends } from './route-bends'
-import { previewVertex } from './route-preview'
+import { analyzeElevations, completedRouteParts, computeDistanceAlongRouteMeters, computeGeodesicLengthMeters, computeRiskKey,
+  fastHaversineMeters, ROUTE_LEG_LIMIT_M } from './geo'
+import { elevationRuns } from './elevation-quality'
+import { editBends, projectBends, type BendProjection } from './route-bends'
 import { isCyclingMode } from './route-choices'
 import { ferryStatus, FERRY_LABELS } from './route-ferry'
 import type { Coord, ElevationSample, RouteLeg, RoadRole, SegmentKind } from './types'
@@ -33,7 +34,7 @@ interface RouteMeasurements {
 }
 
 // The sidebar, chart and chart header consume the same immutable planner snapshot.
-const measured = new WeakMap<RouteLeg[], RouteMeasurements>()
+const measured = new WeakMap<RouteLeg[], { result: RouteMeasurements; normalized: RouteLeg[] }>()
 
 /** Keep water crossings out of cycling footprints, including when a leg contains both. */
 export function footprintDraftRuns(leg: RouteLeg) {
@@ -56,33 +57,70 @@ export function footprintDraftRuns(leg: RouteLeg) {
   return runs
 }
 
-export function measureCompletedRoutes(legs: RouteLeg[]): RouteMeasurements {
+interface Section {
+  range: MeasuredRange
+  offset: number
+  legStartM: number
+}
+
+function analyzeRoute(legs: RouteLeg[]) {
   const cached = measured.get(legs)
   if (cached) return cached
   const result: RouteMeasurements = {
     legs: [], ranges: [], profiles: [], distanceM: 0, ascentM: 0, descentM: 0, partialElevation: false
   }
+  const normalized = legs.map(leg => ({ ...leg, coordinates: leg.coordinates.slice(),
+    risks: (leg.risks ?? []).filter(r => r.kind !== 'steep') }))
   let originalM = 0, chartM = 0
+  let chain: Coord[] = [], sections: Section[] = []
+  let gaps = new Set<number>(), protectedEdges = new Set<number>()
+
+  const finish = () => {
+    if (!chain.length) return
+    const edges = Object.assign(gaps, { protectedEdges })
+    const { line, samples, gains, risks } = analyzeElevations(chain, edges)
+    const origin = sections[0].range.startM
+    for (const sample of samples) sample.distanceM += origin
+    for (const { start, end } of elevationRuns(line, edges)) {
+      result.profiles.push(samples.slice(start, end + 1))
+    }
+
+    // Run the hysteresis filter across waypoints once, then credit each leg its share.
+    for (const { range, offset } of sections) {
+      const metrics = result.legs[range.legIndex]
+      for (let i = range.startIndex; i <= range.endIndex; i++) {
+        const j = offset + i - range.startIndex
+        normalized[range.legIndex].coordinates[i] = line[j]
+        if (i === range.startIndex) continue
+        if (gaps.has(j) || line[j - 1][2] === undefined || line[j][2] === undefined) {
+          result.partialElevation ||= samples[j].distanceM > samples[j - 1].distanceM
+        }
+        if (gains[j] > 0) metrics.ascentM += gains[j]
+        else metrics.descentM -= gains[j]
+      }
+    }
+    let section = 0
+    for (const risk of risks) {
+      const startM = origin + risk.startOffsetM!
+      while (section + 1 < sections.length && sections[section + 1].range.startM <= startM) section++
+      const { range } = sections[section]
+      const leg = normalized[range.legIndex]
+      risk.startOffsetM = startM - range.startM + range.originalStartM - sections[section].legStartM
+      leg.risks.push(risk)
+    }
+    chain = []
+    sections = []
+    gaps = new Set()
+    protectedEdges = new Set()
+  }
+
   for (const [legIndex, leg] of legs.entries()) {
     const parts = completedRouteParts(leg)
-    const startM = chartM
-    const startAscent = result.ascentM, startDescent = result.descentM
-    let partIndex = 0, edges = 0, runStartM = 0
-    let partialElevation = false, firstGradeUnknown = false
+    const startM = chartM, legStartM = originalM
+    let partIndex = 0, edges = 0
     let range: MeasuredRange | undefined
-    let elevations: Coord[] = []
-    const finishProfile = () => {
-      if (!elevations.length) return
-      const samples = sampleElevationProfile(elevations)
-      if (firstGradeUnknown) samples[0].gradePct = null
-      const { ascentM, descentM } = computeElevationGain(elevations)
-      for (const sample of samples) sample.distanceM += runStartM
-      result.profiles.push(samples)
-      result.ascentM += ascentM
-      result.descentM += descentM
-      elevations = []
-      firstGradeUnknown = false
-    }
+    result.legs.push({ distanceM: 0, ascentM: 0, descentM: 0, hasPath: false, complete: false })
+    if (!parts.length) finish()
     for (let i = 1; i < leg.coordinates.length; i++) {
       while (partIndex < parts.length && parts[partIndex].endIndex < i) partIndex++
       const part = parts[partIndex]
@@ -90,52 +128,67 @@ export function measureCompletedRoutes(legs: RouteLeg[]): RouteMeasurements {
       const edgeM = fastHaversineMeters(a[0], a[1], b[0], b[1])
       if (part && part.startIndex < i) {
         if (!range) {
+          const last = chain.at(-1)
+          if (last && (last[0] !== a[0] || last[1] !== a[1] || last[2] !== a[2])) finish()
+          if (!chain.length) chain.push(a)
           range = { legIndex, startIndex: i - 1, endIndex: i, originalStartM: originalM, originalEndM: originalM, startM: chartM }
           result.ranges.push(range)
+          sections.push({ range, offset: chain.length - 1, legStartM })
         }
         range.originalEndM = originalM + edgeM
         range.endIndex = i
-        if (part.gradeUnknown) {
-          partialElevation ||= edgeM > 0
-          if (!elevations.length && Number.isFinite(a[2])) {
-            runStartM = chartM
-            elevations.push(a)
-            firstGradeUnknown = true
-          }
-          finishProfile()
-          if (Number.isFinite(b[2])) {
-            runStartM = chartM + edgeM
-            elevations.push(b)
-            firstGradeUnknown = true
-          }
-        } else if (Number.isFinite(a[2]) && Number.isFinite(b[2])) {
-          if (!elevations.length) { runStartM = chartM; elevations.push(a) }
-          elevations.push(b)
-        } else {
-          partialElevation ||= edgeM > 0
-          finishProfile()
-        }
+        if (part.gradeUnknown) gaps.add(chain.length)
+        if (part.gradeCorrected) protectedEdges.add(chain.length)
+        chain.push(b)
         edges++
         chartM += edgeM
       } else {
         range = undefined
-        finishProfile()
+        finish()
       }
       originalM += edgeM
     }
-    finishProfile()
-    const complete = edges > 0 && edges === leg.coordinates.length - 1
-    const distanceM = complete ? leg.distanceM : Math.round(chartM - startM)
-    const completeElevation = complete && !partialElevation
-    result.legs.push({ distanceM, ascentM: completeElevation ? leg.ascentM : Math.round(result.ascentM - startAscent),
-      descentM: completeElevation ? leg.descentM : Math.round(result.descentM - startDescent), hasPath: edges > 0, complete })
-    result.distanceM += distanceM
-    result.partialElevation ||= partialElevation
+    const metrics = result.legs[legIndex]
+    metrics.hasPath = edges > 0
+    metrics.complete = metrics.hasPath && edges === leg.coordinates.length - 1
+    metrics.distanceM = metrics.complete ? leg.distanceM : Math.round(chartM - startM)
+    result.distanceM += metrics.distanceM
   }
-  result.ascentM = Math.round(result.ascentM)
-  result.descentM = Math.round(result.descentM)
-  measured.set(legs, result)
-  return result
+  finish()
+  let up = 0, down = 0
+  for (const [i, m] of result.legs.entries()) {
+    up += m.ascentM
+    down += m.descentM
+    m.ascentM = Math.round(up) - result.ascentM
+    m.descentM = Math.round(down) - result.descentM
+    result.ascentM += m.ascentM
+    result.descentM += m.descentM
+    normalized[i].ascentM = m.ascentM
+    normalized[i].descentM = m.descentM
+  }
+  const analysis = { result, normalized }
+  measured.set(legs, analysis)
+  measured.set(normalized, analysis)
+  return analysis
+}
+
+const visible = new WeakMap<RouteLeg[], { keys: readonly string[]; legs: RouteLeg[] }>()
+
+export function normalizeRouteElevations(legs: RouteLeg[], dismissed?: readonly string[]): RouteLeg[] {
+  const analysis = analyzeRoute(legs)
+  if (!dismissed?.length) return analysis.normalized
+  const hit = visible.get(legs)
+  if (hit?.keys === dismissed) return hit.legs
+  const keys = new Set(dismissed)
+  const filtered = analysis.normalized.map(leg => ({ ...leg,
+    risks: leg.risks?.filter(r => r.access || !keys.has(computeRiskKey(r))) }))
+  visible.set(legs, { keys: dismissed, legs: filtered })
+  measured.set(filtered, analysis)
+  return filtered
+}
+
+export function measureCompletedRoutes(legs: RouteLeg[]): RouteMeasurements {
+  return analyzeRoute(legs).result
 }
 
 /** Project onto an actual measured run. Gaps between runs never acquire a road location or mileage. */
@@ -158,9 +211,7 @@ export function projectOnCompletedRoute(legs: RouteLeg[], lon: number, lat: numb
 }
 
 /** Read the adjacent road anchors and locate a new bend among the existing hidden via points. */
-export function prepareLegBend(leg: RouteLeg, picked: [number, number], touchRadiusM = 15, handle?: number):
-  { viaIndex: number; replace: boolean; from: [number, number]; to: [number, number]
-    localFrom: [number, number]; localTo: [number, number] } | undefined {
+export function prepareLegBend(leg: RouteLeg, picked: [number, number], touchRadiusM = 15, handle?: number) {
   if (!isCyclingMode(leg.mode) || leg.isPending || leg.isDirectFallback || leg.coordinates.length < 2) return
   const controls = projectBends(leg.coordinates, leg.viaCoords ?? [])
   if (!controls) return
@@ -183,10 +234,60 @@ export function prepareLegBend(leg: RouteLeg, picked: [number, number], touchRad
   const following = controls[viaIndex + Number(replace)]
   const from: [number, number] = previous?.point ?? [leg.coordinates[0][0], leg.coordinates[0][1]]
   const to: [number, number] = following?.point ?? [leg.coordinates.at(-1)![0], leg.coordinates.at(-1)![1]]
-  const origin: [number, number] = [hit.snappedLon, hit.snappedLat]
-  return { viaIndex, replace, from, to,
-    localFrom: previewVertex(leg.coordinates, origin, hit.segmentEndIndex - 1, -1, from, hit.distanceM - (previous?.alongM ?? 0)),
-    localTo: previewVertex(leg.coordinates, origin, hit.segmentEndIndex, 1, to, (following?.alongM ?? Infinity) - hit.distanceM) }
+  return { viaIndex, replace, from, to, hit, controls }
+}
+
+type BendPoint = [number, number]
+export type BendEdit = { viaIndex: number; replace: boolean; controls?: BendProjection[] }
+
+export function bendSolvePoints(leg: RouteLeg, endpoints: [BendPoint, BendPoint], via: BendPoint[]): BendPoint[] {
+  if (!via.length || leg.isDirectFallback || leg.coordinates.length < 2) return [endpoints[0], ...via, endpoints[1]]
+  const start = leg.coordinates[0], end = leg.coordinates.at(-1)!
+  return [[start[0], start[1]], ...via, [end[0], end[1]]]
+}
+
+/** Preserve the same stops, snapping and section boundaries in preview and on release. */
+export function planLegBend(leg: RouteLeg, bend: BendEdit, target: BendPoint, context: {
+  endpoints: [BendPoint, BendPoint]
+  mergedStops: number[]
+  origin?: BendPoint
+  previousRoad?: Coord[]
+  radiusM: number
+}) {
+  const old = leg.viaCoords ?? [], line = leg.coordinates
+  const { replace, viaIndex: index } = bend
+  if (line.length < 2 || index < 0 || index > old.length ||
+    (replace && (index === old.length || context.mergedStops.includes(index)))) return
+  const controls = bend.controls ?? projectBends(line, old)
+  if (!controls) return
+  const { radiusM, origin, previousRoad } = context
+  const tolerance = Math.min(10, Math.max(2, radiusM / 3))
+  const restore = replace && ((origin && fastHaversineMeters(...origin, ...target) <= Math.max(5, Math.min(25, radiusM))) ||
+    (previousRoad && projectBends(previousRoad, [target], Math.min(5, tolerance))))
+  const via = editBends(old, index, replace, restore ? undefined : target, line[0], line.at(-1)!, tolerance, line)
+  if (!replace && via.length === old.length) return
+  const inserted = via.indexOf(target)
+  const returning = inserted < 0
+  const viaIndex = returning ? index : inserted
+  const points = bendSolvePoints(leg, context.endpoints, via)
+  const mergedStops = context.mergedStops.map(i => via.indexOf(old[i]))
+  const shapeIndices = via.flatMap((_, i) => mergedStops.includes(i) ? [] : [i])
+  const projection = (i: number) => controls[old.indexOf(via[i])]
+  const prev = projection(viaIndex - 1), next = projection(viaIndex + Number(!returning))
+  const last = line.length - 1
+  const split = mergedStops.length && (leg.mergedBreaks?.length || computeGeodesicLengthMeters(points) > ROUTE_LEG_LIMIT_M)
+  const start = split ? (mergedStops.filter(i => i < viaIndex).at(-1) ?? -1) + 1 : 0
+  const end = split ? (mergedStops.find(i => i >= viaIndex) ?? via.length) + 1 : points.length - 1
+  return {
+    points, shapeIndices, via, viaIndex, mergedStops, replace, returning,
+    from: prev?.point ?? points[0], to: next?.point ?? points.at(-1)!,
+    fromM: prev?.alongM ?? 0, toM: next?.alongM ?? leg.distanceM,
+    fastStartIndex: prev?.index ?? 0, fastEndIndex: next?.index ?? last,
+    waypoints: points.slice(start, end + 1),
+    sectionShapeIndices: shapeIndices.filter(i => i >= start && i < end - 1).map(i => i - start),
+    targetIndex: returning ? -1 : viaIndex + 1 - start,
+    startIndex: projection(start - 1)?.index ?? 0, endIndex: projection(end - 1)?.index ?? last
+  }
 }
 
 /** Convert the audit's original distance axis to the axis of calculated roads.
@@ -194,10 +295,17 @@ export function prepareLegBend(leg: RouteLeg, picked: [number, number], touchRad
 export function measuredRiskSpan<T extends { legIndex: number; startDistM: number; endDistM: number }>(
   risk: T, { ranges }: RouteMeasurements
 ): T | undefined {
-  const range = ranges.find((part) => part.legIndex === risk.legIndex &&
-    risk.startDistM >= part.originalStartM - 2 && risk.endDistM <= part.originalEndM + 2)
-  if (!range) return
+  const index = ranges.findIndex((part) => part.legIndex === risk.legIndex &&
+    risk.startDistM >= part.originalStartM - 2 && risk.startDistM <= part.originalEndM + 2)
+  if (index < 0) return
+  const range = ranges[index]
+  let last = index
+  while (risk.endDistM > ranges[last].originalEndM + 2) {
+    const next = ranges[last + 1]
+    if (!next || next.originalStartM > ranges[last].originalEndM + 1e-6) return
+    last++
+  }
   const offset = range.startM - range.originalStartM
   return { ...risk, startDistM: Math.max(range.startM, risk.startDistM + offset),
-    endDistM: Math.min(range.originalEndM + offset, risk.endDistM + offset) }
+    endDistM: Math.min(ranges[last].originalEndM + offset, risk.endDistM + offset) }
 }

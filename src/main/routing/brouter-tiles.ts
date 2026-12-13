@@ -425,8 +425,8 @@ export class BRouterTileCache {
     }).catch(() => undefined)
   }
 
-  async has(name: string): Promise<boolean> {
-    return Boolean(await this.find(name))
+  async has(name: string, touch = true): Promise<boolean> {
+    return Boolean(await this.find(name, touch))
   }
 
   async ensure(name: string, signal?: AbortSignal, onProgress?: TileProgressListener): Promise<string> {
@@ -492,7 +492,7 @@ export class BRouterTileCache {
     return this.version
   }
 
-  async find(name: string): Promise<string | undefined> {
+  async find(name: string, touch = true): Promise<string | undefined> {
     assertTileName(name)
     return this.serialize(async () => {
       for (const directory of [this.cacheDir, this.bundledDir]) {
@@ -507,7 +507,7 @@ export class BRouterTileCache {
             await validateTile(path, status.size, version)
             this.validated.set(path, fingerprint)
           }
-          if (directory === this.cacheDir && !this.protectedTiles.has(name)) {
+          if (touch && directory === this.cacheDir && !this.protectedTiles.has(name)) {
             await this.recordUse(name, status).catch(() => undefined)
           }
           return path

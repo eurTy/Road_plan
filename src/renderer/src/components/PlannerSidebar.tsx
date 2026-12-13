@@ -26,6 +26,7 @@ import {
   X
 } from 'lucide-react'
 import { wgs84ToGcj02Coord } from '@shared/coords'
+import { normalizeWaypointPlace } from '@shared/waypoint-place'
 import { canResolvePlace, exceedsSegmentLimit, hasProhibitedCrossing, navigationExportIssue, resolveRiskDistanceSpan, ROUTE_LEG_LIMIT_MESSAGE } from '@shared/geo'
 import { footprintDraftRuns, measureCompletedRoutes, measuredRiskSpan } from '@shared/route-measurements'
 import { ferryStatus } from '@shared/route-ferry'
@@ -33,7 +34,8 @@ import { canPrepareRoutingCoverage, isCyclingMode, lacksRoutingCoverage } from '
 import { LegFerry } from './LegFerry'
 import { CUE_TYPE_META, inferCueTypeFromText } from '@shared/opacity'
 import type { CuePoint, CyclingMode, RouteLeg, RouteRiskSegment, RouteWaypoint, RoutingIssue, RoutingMode } from '@shared/types'
-import { useAppStore } from '../store/useAppStore'
+import { hasEditableBends, selectMeasuredLegs, useAppStore } from '../store/useAppStore'
+import { steepRiskDetails } from './elevation-profile'
 import { LegRouteSource } from './RoutingDetails'
 import { RouteReviewCard } from './RouteReviewCard'
 
@@ -45,7 +47,7 @@ const STRATEGIES = [
 
 const LEG_LABELS: Record<RoutingMode, string> = {
   'cycle-frontage': '骑行 · 辅路优先',
-  'cycle-main': '骑行 · 顺畅主路',
+  'cycle-main': '骑行 · 大路优先',
   'cycle-low-climb': '骑行 · 最小爬坡',
   'cycle-shortest': '骑行 · 最近距离',
   ferry: '水上段（手绘）',
@@ -113,7 +115,7 @@ function StopTitle({ stop }: { stop: RouteWaypoint }) {
     }).catch(() => undefined).finally(() => { if (active) setPending(false) })
     return () => { active = false }
   }, [id, lon, lat, place, project, key, allowed])
-  const selected = allowed ? place : undefined
+  const selected = allowed && place ? normalizeWaypointPlace(place) : undefined
   const full = [selected?.title, selected?.subtitle, allowed && stop.label, stopCoordinates(stop), '右键复制坐标'].filter(Boolean).join(' · ')
   return <span title={full} className="block min-w-0" data-stop-coordinates={lat + ', ' + lon}>
     {selected ? <>
@@ -216,7 +218,10 @@ function RiskRows({ risks, index, showLeg }: { risks: RouteRiskSegment[]; index:
         className="flex min-w-0 flex-1 items-center gap-1.5 px-1 py-1.5 text-left hover:text-ink">
         <span aria-hidden="true" className={'ui-dot ' + (risk.access === 'prohibited' || kind === 'contraflow' ? 'is-danger' : 'is-warning')} />
         {showLeg && <span className="shrink-0 tabular-nums">第 {index + 1} 段</span>}
-        <span className="min-w-0 text-ink [overflow-wrap:anywhere]" title={label}>{label}</span>
+        <span className="min-w-0 text-ink [overflow-wrap:anywhere]" title={label}>
+          {label}
+          {kind === 'steep' && <span className="block text-muted">{steepRiskDetails(risk)}</span>}
+        </span>
       </button>
       {kind !== 'steep' && <button type="button" data-avoid-risk={kind}
         onClick={(e) => avoidRiskSegment(e, risk)}
@@ -241,7 +246,7 @@ function LegRisks({ risks, index }: { risks: RouteRiskSegment[]; index: number }
   return <div>
     <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
       className="flex w-full items-center gap-1 py-1 text-[11px] text-muted hover:text-ink">
-      风险明细{maxSteepPct > 0 && ` · 最大坡度 ${maxSteepPct.toFixed(1)}%`}
+      风险明细{maxSteepPct > 0 && ` · 最大窗口坡度 ${maxSteepPct.toFixed(1)}%`}
       <ChevronDown aria-hidden="true" className={'size-3 ' + (open ? 'rotate-180' : '')} />
     </button>
     {open && <div className="max-h-40 overflow-y-auto"><RiskRows risks={risks} index={index} /></div>}
@@ -262,7 +267,8 @@ export const PlannerSidebar: React.FC = () => {
   const dismissedRiskKeys = useAppStore((s) => s.dismissedRiskKeys)
   const restoreDismissedRisks = useAppStore((s) => s.restoreDismissedRisks)
   const waypoints = useAppStore((s) => s.waypoints)
-  const legs = useAppStore((s) => s.legs)
+  const legs = useAppStore(s => s.legs)
+  const measuredLegs = useAppStore(selectMeasuredLegs)
   const routeProgress = useAppStore((s) => s.routeProgress)
   const intendedModes = new Set(legs.filter((leg) => isCyclingMode(leg.mode)).map((leg) => leg.requestedMode ?? leg.mode))
   const allManual = strategyScope === 'all' && legs.length > 0 && !intendedModes.size
@@ -325,12 +331,12 @@ export const PlannerSidebar: React.FC = () => {
     return status === 'manual' || status === 'unknown'
   })
   const partialElevation = incomplete || measurements.partialElevation
-  const displayedRisks = React.useMemo(() => legs.map((leg, i) => {
+  const displayedRisks = React.useMemo(() => measuredLegs.map((leg, i) => {
     const visible = (leg.risks ?? []).filter(r => r.kind === 'steep' || r.kind === 'contraflow' || r.access === 'prohibited')
     if (measurements.legs[i].complete) return visible
     return visible.filter((risk) => risk.access || (measurements.legs[i].hasPath &&
       measuredRiskSpan({ ...resolveRiskDistanceSpan(legs, i, risk), legIndex: i }, measurements)))
-  }), [legs, measurements])
+  }), [legs, measuredLegs, measurements])
 
   const handleExport = async (format: 'gpx' | 'fit' | 'geojson') => {
     const currentPlan = getRoutePlan()
@@ -436,7 +442,7 @@ export const PlannerSidebar: React.FC = () => {
     for (const [i, l] of legs.entries()) {
       if (!l.isPending && l.isDirectFallback && !exceedsSegmentLimit(l)) {
         if (lacksRoutingCoverage(l.routingIssue)) missingCoverageCount++
-        else if (l.coordinates.length < 2) unconnectedCount++
+        else if (!measurements.legs[i].hasPath) unconnectedCount++
         else directFallbackCount++
       }
       if (l.isPending) pendingCount++
@@ -449,7 +455,7 @@ export const PlannerSidebar: React.FC = () => {
     }
     return { missingCoverageCount, unconnectedCount, directFallbackCount, pendingCount,
       contraflowCount, tunnelCount, bridgeCount, steepCount }
-  }, [legs, displayedRisks])
+  }, [legs, displayedRisks, measurements])
 
   const toggleLegForMerge = (idx: number) => {
     setSelectedLegIndices((prev) =>
@@ -503,7 +509,7 @@ export const PlannerSidebar: React.FC = () => {
           <div>
             <div>{partialElevation ? '已知下降' : '累计下降'}</div>
             <div data-testid="plan-descent" data-long={measurements.descentM >= 10000} className="tabular-nums">
-              {measurements.profiles.length ? <>−{measurements.descentM} <span className="text-[11px] font-normal text-muted">m</span></> : '—'}
+              {measurements.profiles.length ? <>{measurements.descentM > 0 && '−'}{measurements.descentM} <span className="text-[11px] font-normal text-muted">m</span></> : '—'}
             </div>
           </div>
         </div>
@@ -621,7 +627,7 @@ export const PlannerSidebar: React.FC = () => {
                 const leg = legs[legIndex]
                 const status = leg && legStatus(leg, measurements.legs[legIndex])
                 return <div key={wp.id} className="stop" onMouseEnter={() => {
-                  if (leg?.viaCoords?.length) useAppStore.setState({ activeBendLegId: leg.id })
+                  if (leg && hasEditableBends(leg)) useAppStore.setState({ activeBendLegId: leg.id })
                 }}>
                   <div
                     draggable
@@ -691,7 +697,7 @@ export const PlannerSidebar: React.FC = () => {
                     )}
                     <div className="leg-tools flex-wrap items-center justify-between gap-1" data-testid={leg.reviewPending ? `review-pending-${legIndex}` : undefined}>
                       <LegStrategy leg={leg} index={legIndex} />
-                      {!!leg.viaCoords?.length && isCyclingMode(leg.mode) && <button type="button"
+                      {hasEditableBends(leg) && isCyclingMode(leg.mode) && <button type="button"
                         data-testid={`clear-bends-${legIndex}`} className="text-[11px] text-muted hover:text-ink"
                         disabled={leg.isPending || useAppStore.getState().isLegRouting(leg.id)}
                         onClick={() => void useAppStore.getState().clearLegBends(leg)}>清除本段拖线改道</button>}
@@ -713,7 +719,7 @@ export const PlannerSidebar: React.FC = () => {
                       <button type="button" onClick={() => setPendingInsertLegIndex(legIndex)} aria-label="就近添加途经点"
                         className="rounded underline underline-offset-2 focus-visible:outline">就近加点</button>
                     </div>}
-                    <LegRouteSource leg={leg} index={legIndex} risks={displayedRisks[legIndex]}>
+                    <LegRouteSource leg={measuredLegs[legIndex]} index={legIndex} risks={displayedRisks[legIndex]}>
                       {!leg.isPending && leg.review && (
                         <RouteReviewCard legId={leg.id} review={leg.review} />
                       )}

@@ -668,7 +668,8 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Profile Migration & Nogo
     const seenObjectives: string[] = []
     mockBRouter((request, script) => {
       expect(script).toBeDefined()
-      if (script!.includes('顺畅主路')) {
+      if (!request.searchParams.has('profile:roadplan_strategy')) {
+        expect(script).toBe(fs.readFileSync(path.join(profilesDir, 'cycling-main-road.brf'), 'utf8'))
         seenObjectives.push('main-road')
         throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
       }

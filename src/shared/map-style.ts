@@ -196,9 +196,10 @@ function buildWorkbenchSources(): Record<string, maplibregl.SourceSpecification>
     'draft-segments': { type: 'geojson', data: EMPTY_FC },
     'road-candidates': { type: 'geojson', data: EMPTY_FC },
     'planner-nogos': { type: 'geojson', data: EMPTY_FC },
-    'planner-route': { type: 'geojson', data: EMPTY_FC },
+    'planner-route': { type: 'geojson', data: EMPTY_FC, promoteId: 'legIndex' },
     'planner-route-review': { type: 'geojson', data: EMPTY_FC },
-    'planner-risks': { type: 'geojson', data: EMPTY_FC },
+    'planner-risks': { type: 'geojson', data: EMPTY_FC, promoteId: 'legIndex' },
+    'planner-preview-retained': { type: 'geojson', data: EMPTY_FC },
     'planner-preview': { type: 'geojson', data: EMPTY_FC }
   }
 }
@@ -355,7 +356,7 @@ function buildHeatmapLayers(
 }
 
 function buildWorkbenchOverlayLayers(): maplibregl.LayerSpecification[] {
-  return [
+  const layers: maplibregl.LayerSpecification[] = [
     {
       id: 'privacy-zones-fill',
       type: 'fill',
@@ -548,9 +549,30 @@ function buildWorkbenchOverlayLayers(): maplibregl.LayerSpecification[] {
       type: 'line',
       source: 'planner-preview',
       filter: ['==', ['get', 'provisional'], true],
-      paint: { 'line-color': '#38bdf8', 'line-width': 3, 'line-opacity': 0.75, 'line-dasharray': [2, 2] }
+      paint: { 'line-color': '#8091a3', 'line-width': 2.5, 'line-opacity': 0.7, 'line-dasharray': [2, 2] }
+    },
+    {
+      id: 'planner-preview-retrace',
+      type: 'line',
+      source: 'planner-preview',
+      filter: ['==', ['get', 'retrace'], true],
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': '#cc933d', 'line-width': 5.5, 'line-opacity': 0.96 }
     }
   ]
+  // Dim only the active leg, then paint its untouched portions at normal opacity.
+  // Keep the original sources intact for hit testing, cancellation and undo.
+  return layers.flatMap((layer): maplibregl.LayerSpecification[] => {
+    if (layer.type !== 'line' || !['planner-route-casing', 'planner-route-line', 'planner-risks-line'].includes(layer.id)) return [layer]
+    const opacity = layer.paint?.['line-opacity']
+    const risk = layer.source === 'planner-risks'
+    return [
+      { ...layer, paint: { ...layer.paint, 'line-opacity': ['case', ['boolean', ['feature-state', 'bending'], false],
+        0.28, typeof opacity === 'number' ? opacity : 1] } },
+      { ...layer, id: layer.id + '-retained', source: 'planner-preview-retained',
+        filter: ['==', ['get', 'risk'], risk] }
+    ]
+  })
 }
 
 /**

@@ -16,7 +16,7 @@ import JSZip from 'jszip'
 import { booleanIntersects, lineString, polygon } from '@turf/turf'
 import {
   computeDistanceAlongRouteMeters,
-  computeElevationStats,
+  computeElevationGain,
   computeGeodesicLengthMeters,
   fastHaversineMeters,
   interpolateRouteCoordinate,
@@ -26,7 +26,8 @@ import {
   ROUTE_LEG_LIMIT_M,
   ROUTE_LEG_LIMIT_MESSAGE
 } from '../../shared/geo'
-import { projectBends, retracedBends } from '../../shared/route-bends'
+import { cleanElevations, isValidElevation } from '../../shared/elevation-quality'
+import { projectBends, measureRetraces, measurePreviewRetrace } from '../../shared/route-bends'
 import { PREVIEW_MAX_SPAN_M } from '../../shared/route-preview'
 import { AMAP_BICYCLING_PROFILE, canReconstructCorridor, isCyclingMode, routeGeometry } from '../../shared/route-choices'
 import { divergentRuns, graphGuide, type CorridorGuide } from './corridor-reconstruction'
@@ -37,6 +38,7 @@ import type {
   BRouterTarget,
   RouteDiagnostics, RouteReviewUpdate, ReviewIdentity, RouteTimings,
   PreviewSegment,
+  PreviewLegRequest,
   RoutePreview,
   BRouterOnlineCheck,
   BRouterStatus,
@@ -313,7 +315,8 @@ function markNationalRoadParts(parts: RoutePart[], anchors: MatchedRoutePoint[],
       if (endIndex <= startIndex) continue
       const previous = output[output.length - 1]
       if (previous?.endIndex === startIndex && previous.roadRef === roadRef && previous.source === part.source &&
-          previous.profile === part.profile && previous.warning === part.warning && previous.gradeUnknown === part.gradeUnknown) {
+          previous.profile === part.profile && previous.warning === part.warning && previous.gradeUnknown === part.gradeUnknown &&
+          previous.gradeCorrected === part.gradeCorrected) {
         previous.endIndex = endIndex
       } else {
         output.push({ ...part, startIndex, endIndex, roadRef })
@@ -386,7 +389,10 @@ function mapRouteRows(
   }
 }
 
-function applyStructureElevations(rows: readonly (StructureAuditRow | null)[], coordinates: Coord[]): void {
+function prepareRouteElevations(rows: (StructureAuditRow | null)[], raw: Coord[], inputParts: RoutePart[]) {
+  const coordinates = raw.slice()
+  const rowStarts = new Int32Array(rows.length).fill(-1)
+  const unknown = new Set<number>(), corrected = new Set<number>()
   let cursor = 0
   let roadEnd = -1
   let span: { kind: 'bridge' | 'tunnel'; entrance: number; exit: number; hasEntrance: boolean; slope?: number } | undefined
@@ -396,8 +402,8 @@ function applyStructureElevations(rows: readonly (StructureAuditRow | null)[], c
     const { entrance, exit, hasEntrance, slope } = span
     span = undefined
     const firstHeight = coordinates[entrance][2], lastHeight = coordinates[exit][2]
-    const startHeight = Number.isFinite(firstHeight) ? firstHeight : undefined
-    const endHeight = Number.isFinite(lastHeight) ? lastHeight : undefined
+    const startHeight = isValidElevation(firstHeight) ? firstHeight : undefined
+    const endHeight = isValidElevation(lastHeight) ? lastHeight : undefined
     const complete = hasEntrance && hasExit && startHeight !== undefined && endHeight !== undefined
     if ((!complete && slope === undefined) || (startHeight === undefined && endHeight === undefined)) {
       // A route may start or end on the structure, before reaching its real boundary.
@@ -413,12 +419,15 @@ function applyStructureElevations(rows: readonly (StructureAuditRow | null)[], c
     // The local engine can resolve the physical portals beyond the selected waypoints.
     const startFromExit = !hasEntrance && hasExit && endHeight !== undefined
     const base = startFromExit ? endHeight - grade * length : (startHeight ?? endHeight! - grade * length)
+    const reliable = isValidElevation(base) && isValidElevation(base + grade * length) &&
+      (Math.abs(grade) <= 0.35 || Math.abs(grade * length) <= 1.5)
     let distance = 0
     for (let i = entrance; i <= exit; i++) {
       const [lon, lat] = coordinates[i]
       if (i > entrance) {
         const previous = coordinates[i - 1]
         distance += fastHaversineMeters(previous[0], previous[1], lon, lat)
+        if (reliable) corrected.add(i)
       }
       if ((i !== entrance || !hasEntrance || startHeight === undefined) && (i !== exit || !hasExit || endHeight === undefined)) {
         coordinates[i] = [lon, lat, base + grade * distance]
@@ -426,10 +435,10 @@ function applyStructureElevations(rows: readonly (StructureAuditRow | null)[], c
     }
   }
 
-  for (const row of rows) {
-    const end = row && row.slice.length >= 2 ? coordinates.indexOf(row.slice[row.slice.length - 1], cursor + 1) : -1
+  for (const [index, row] of rows.entries()) {
+    const end = row && row.slice.length >= 2 ? raw.indexOf(row.slice[row.slice.length - 1], cursor + 1) : -1
     const start = end - (row?.slice.length ?? 0) + 1
-    const first = row?.slice[0], matched = coordinates[start]
+    const first = row?.slice[0], matched = raw[start]
     const matchesStart = first && matched && (first === matched || start === cursor &&
       fastHaversineMeters(first[0], first[1], matched[0], matched[1]) <= ROUTE_CHUNK_JOIN_M)
     if (!row || end < 0 || start < cursor || !matchesStart) {
@@ -438,6 +447,8 @@ function applyStructureElevations(rows: readonly (StructureAuditRow | null)[], c
       continue
     }
     cursor = end
+    rowStarts[index] = start
+    if (row.gradeUnknown) for (let i = start + 1; i <= end; i++) unknown.add(i)
     const tags = parseTags(row.tags)
     const isRoad = !tags.has('direct_segment') && tags.get('route') !== 'ferry'
     const kind = isRoad ? structureKind(tags) : undefined
@@ -450,27 +461,44 @@ function applyStructureElevations(rows: readonly (StructureAuditRow | null)[], c
     roadEnd = isRoad ? end : -1
   }
   finish(false)
+  const parts = markGradeParts(inputParts, unknown, corrected)
+  const unknownGrades = unknownGradeEdges(parts)
+  const cleaned = cleanElevations(coordinates, unknownGrades)
+  // Chunk rows can be shared by memoized solves. Align only this result's slices.
+  for (const [index, row] of rows.entries()) {
+    const start = rowStarts[index]
+    if (row && start >= 0 && row.slice.some((p, i) => p !== cleaned[start + i])) {
+      rows[index] = { ...row, slice: cleaned.slice(start, start + row.slice.length) }
+    }
+  }
+  return { coordinates: cleaned, parts, unknownGrades }
 }
 
 function hasRouteElevationGaps(coordinates: Coord[], parts: RoutePart[]): boolean {
-  return parts.some(({ source, startIndex, endIndex, gradeUnknown }) => source !== 'direct' &&
-    (gradeUnknown || coordinates.slice(startIndex, endIndex + 1).some((coord) => !Number.isFinite(coord[2]))))
+  return parts.some(({ source, startIndex, endIndex, gradeUnknown }) => {
+    if (source === 'direct') return false
+    if (gradeUnknown) return true
+    for (let i = startIndex; i <= endIndex; i++) if (!isValidElevation(coordinates[i][2])) return true
+    return false
+  })
 }
 
-function markUnknownGradeParts(coordinates: Coord[], parts: RoutePart[], rows: readonly (StructureAuditRow | null)[]): RoutePart[] {
-  const unknownEnds = new Set<Coord>()
-  for (const row of rows) {
-    if (row?.gradeUnknown) for (const end of row.slice.slice(1)) unknownEnds.add(end)
-  }
-  if (!unknownEnds.size) return parts
+function routeGain(coordinates: Coord[], unknown?: ReadonlySet<number>) {
+  const gain = computeElevationGain(coordinates, 0, coordinates.length - 1, unknown)
+  return { ascentM: Math.round(gain.ascentM), descentM: Math.round(gain.descentM) }
+}
+
+function markGradeParts(parts: RoutePart[], unknown: ReadonlySet<number>, corrected: ReadonlySet<number>): RoutePart[] {
+  if (!unknown.size && !corrected.size) return parts
   return parts.flatMap((part) => {
     if (part.source === 'direct') return [part]
     const runs: RoutePart[] = []
     for (let end = part.startIndex + 1; end <= part.endIndex; end++) {
-      const gradeUnknown = unknownEnds.has(coordinates[end]) ? true : undefined
+      const gradeUnknown = unknown.has(end) ? true : undefined
+      const gradeCorrected = !gradeUnknown && corrected.has(end) ? true : undefined
       const previous = runs.at(-1)
-      if (previous && previous.gradeUnknown === gradeUnknown) previous.endIndex = end
-      else runs.push({ ...part, startIndex: end - 1, endIndex: end, gradeUnknown })
+      if (previous && previous.gradeUnknown === gradeUnknown && previous.gradeCorrected === gradeCorrected) previous.endIndex = end
+      else runs.push({ ...part, startIndex: end - 1, endIndex: end, gradeUnknown, gradeCorrected })
     }
     return runs
   })
@@ -482,9 +510,10 @@ export function auditRouteRisks(
   _acceptedSegments?: FootprintSegment[]
 ): { risks: RouteRiskSegment[]; needsManualVerify: boolean; riskSummary?: string } {
   const { rows } = mapRouteRows(gj, coords)
-  const coordinates = [...coords]
-  applyStructureElevations(rows, coordinates)
-  return auditMappedRoute(rows, coordinates)
+  const { coordinates, unknownGrades } = prepareRouteElevations(rows, coords, [
+    { startIndex: 0, endIndex: coords.length - 1, source: 'online-brouter' }
+  ])
+  return auditMappedRoute(rows, coordinates, undefined, false, unknownGrades)
 }
 
 type RouteSpanResult = SingleRouteResult & {
@@ -500,6 +529,14 @@ type RouteSpanResult = SingleRouteResult & {
 
 const matchRoutedStops = (route: RouteSpanResult, points: [number, number][]) =>
   matchRouteWaypoints(route.coordinates, points, route.dynamicSnap ? MAX_DYNAMIC_SNAP_M : WAYPOINT_SNAP_RADIUS_M)
+
+function shapeRetraces(route: RouteSpanResult, points: [number, number][], shapes?: number[]) {
+  if (!shapes?.length || route.blockedByProhibition || route.routingIssue?.code === 'blocked-ferry' ||
+      route.risks?.some(risk => risk.access === 'prohibited') ||
+      route.auditRows?.some(row => row && taggedAccess(parseTags(row.tags)) === 'prohibited') ||
+      !matchRoutedStops(route, points)) return []
+  return measureRetraces(route.coordinates, points.slice(1, -1), route.parts, shapes)
+}
 
 const crossingAudits = new WeakMap<RouteSpanResult, RouteRiskSegment[]>()
 function unmarkedCrossings(route: RouteSpanResult): RouteRiskSegment[] {
@@ -529,7 +566,7 @@ function auditedGraphRoute(route: RouteSpanResult) {
 
 function completeGraphRoute(route: RouteSpanResult) {
   return auditedGraphRoute(route) && !route.auditIncomplete && !route.parts?.some((p) => p.gradeUnknown) &&
-    route.coordinates.every((p) => Number.isFinite(p[2]))
+    route.coordinates.every((p) => isValidElevation(p[2]))
 }
 
 function reviewCrossingGeometry(route: RouteSpanResult): RouteSpanResult {
@@ -581,6 +618,7 @@ function recordFailure(attempt: BRouterAttempt | undefined, error: unknown) {
 }
 
 interface RouteSearchOptions extends RouteComputeOptions {
+  preview?: boolean
   onlineAttempt?: BRouterAttempt
   restrictedRoadNogos?: NogoPoint[]
   background?: boolean
@@ -613,10 +651,17 @@ const complementaryMode = (mode: CyclingMode): CyclingMode =>
   mode === 'cycle-main' || mode === 'cycle-shortest' ? 'cycle-frontage' : 'cycle-main'
 
 const unknownBoarding = (route: RouteSpanResult) => route.parts?.some((p) => p.ferry?.bicycle === 'unknown') ? 1 : 0
+function compareAuditedClimbs(a: RouteSpanResult, b: RouteSpanResult): number {
+  const knownA = !!completeGraphRoute(a) && Number.isFinite(a.ascentM)
+  const knownB = !!completeGraphRoute(b) && Number.isFinite(b.ascentM)
+  return knownA && knownB && a.elevationSource && a.elevationSource === b.elevationSource
+    ? a.ascentM - b.ascentM : Number(knownB) - Number(knownA)
+}
+
 function compareAuditedRoutes(a: RouteSpanResult, b: RouteSpanResult, mode: CyclingMode): number {
   return Number(a.distanceM > ROUTE_LEG_LIMIT_M) - Number(b.distanceM > ROUTE_LEG_LIMIT_M) ||
     unknownBoarding(a) - unknownBoarding(b) ||
-    (mode === 'cycle-low-climb' ? Number(Boolean(a.auditIncomplete)) - Number(Boolean(b.auditIncomplete)) || a.ascentM - b.ascentM : 0) ||
+    (mode === 'cycle-low-climb' ? compareAuditedClimbs(a, b) : 0) ||
     a.distanceM - b.distanceM
 }
 
@@ -723,6 +768,7 @@ export class BRouterService {
   private localStartJob?: Promise<BRouterStatus>
   private localStopJob?: Promise<void>
   private previewAbort: AbortController | null = null
+  private readonly slowPreviewAnchors = new Map<string, number>()
   private activeRouteControllers = new Map<string | symbol, AbortController>()
   private routingInFlight = 0
   private readonly backgroundReviews = new Map<string, AbortController>()
@@ -1324,46 +1370,135 @@ export class BRouterService {
     })
   }
 
-  async previewLegs(
-    legs: { waypoints: [number, number][]; mode: RoutingMode }[],
-    options?: {
-      nogos?: NogoPoint[]
-      privacyZones?: PrivacyZone[] | null
+  /** Formal first pass and settled previews use the same snaps, audits and strategy comparison. */
+  private graphSearch(waypoints: [number, number][], mode: CyclingMode, zones?: PrivacyZone[] | null) {
+    const baseline = mode === 'cycle-frontage' ? mode : 'cycle-shortest'
+    let attempt: AbortController | undefined
+    let climb: Promise<RouteSpanResult | undefined> | undefined
+    const cancel = () => attempt?.abort()
+    const solve = (options: RouteSearchOptions, signal: AbortSignal) => {
+      cancel()
+      climb = undefined
+      if (mode === 'cycle-low-climb' && zones !== null) {
+        attempt = new AbortController()
+        const token = AbortSignal.any([signal, attempt.signal])
+        climb = timed(options.timings, 'strategySolveMs', () =>
+          this.routeWithChunking(waypoints, mode, token, false, options, zones)).catch(() => undefined)
+      }
+      return timed(options.timings, 'baselineSolveMs', () =>
+        this.routeWithChunking(waypoints, baseline, signal, false, options, zones))
     }
+    const inspect = async (base: RouteSpanResult, options: RouteSearchOptions, signal: AbortSignal) => {
+      const needsAudit = !base.aborted && (base.risks?.some(r => r.access) || (base.source !== 'direct' && base.accessDataMissing))
+      const checked = needsAudit
+        ? await this.resolveStructureAccess(waypoints, baseline, base, options, zones, signal) : base
+      const initialClimb = climb
+      const evaluate = (opts: RouteSearchOptions, token: AbortSignal) => mode === 'cycle-frontage'
+        ? this.applyLocalReviews(waypoints, mode, base, checked, opts, zones ?? undefined, token)
+        : this.selectCyclingRoute(waypoints, mode, base, checked, opts, zones ?? undefined, token, initialClimb)
+      const result = signal.aborted || zones === null && !exposedTunnels(checked).length
+        ? checked : await evaluate(options, signal)
+      return { checked, result, evaluate }
+    }
+    return { solve, inspect, cancel }
+  }
+
+  async previewLegs(
+    legs: PreviewLegRequest[], options?: { nogos?: NogoPoint[]; privacyZones?: PrivacyZone[] | null }
   ): Promise<RoutePreview> {
     this.cancelPreview()
+    if (this.activeRouteControllers.size || !legs.length || legs.length > 2) return { aborted: true, segments: [] }
     const controller = new AbortController()
     this.previewAbort = controller
-    const timer = setTimeout(() => controller.abort(), 4500)
-    const solve = async (leg: typeof legs[number]): Promise<PreviewSegment> => {
-      const points = leg.waypoints
-      if (points.length < 2) return { status: 'no-route', coordinates: [] }
-      if (!isCyclingMode(leg.mode)) return { status: 'ready', coordinates: points }
-      if (fastHaversineMeters(...points[0], ...points[points.length - 1]) > PREVIEW_MAX_SPAN_M) {
-        return { status: 'too-far', coordinates: [] }
+    const signal = controller.signal
+    const timer = setTimeout(() => controller.abort(), legs.some(leg => leg.precise) ? 880 : 4500)
+    const zones = options?.privacyZones
+    const graph: RouteSearchOptions = {
+      phase: 'first', preview: true, onlineAllowed: false, onlineFallback: 'never',
+      strictBikeAccess: true, nogos: options?.nogos, snapWaypoints: true, localSolves: new Map()
+    }
+    const known = new Map<string, Promise<boolean>>()
+    const covered = async (points: [number, number][]) => {
+      const tiles = this.tiles
+      if (!tiles) return true
+      const present = brouterTileNames(points).map(name => {
+        if (!known.has(name)) known.set(name, tiles.has(name, false).catch(() => false))
+        return known.get(name)!
+      })
+      return (await untilCancelled(Promise.all(present), signal)).every(Boolean)
+    }
+    const parts: (RoutePart[] | undefined)[] = []
+    let retrace: RoutePreview['retrace']
+    const solve = async (leg: PreviewLegRequest, side: number): Promise<PreviewSegment> => {
+      const { mode, precise, localAnchor } = leg
+      let points = leg.waypoints
+      const fail = (status: PreviewSegment['status']): PreviewSegment => ({ status, coordinates: [] })
+      if (points.length < 2 || points.some(([x, y]) => !(Math.abs(x) <= 180 && Math.abs(y) <= 90))) return fail('no-route')
+      if (!isCyclingMode(mode)) return { status: 'ready', coordinates: points }
+      const anchorIndex = leg.localAnchorIndex ?? (side ? 1 : 0)
+      const anchor = points[anchorIndex]
+      const key = [mode, anchorIndex, ...anchor].join('/')
+      const span = computeGeodesicLengthMeters(points)
+      const costly = (this.slowPreviewAnchors.get(key) ?? 0) > Date.now()
+      let local = false
+      const full = await covered(points)
+      if (!precise && localAnchor && points.length === 2 &&
+          (!full || span > ROUTE_LEG_LIMIT_M || costly && span > PREVIEW_MAX_SPAN_M)) {
+        points = points.slice()
+        points[anchorIndex] = localAnchor
+        local = true
+        if (!await covered(points)) return { ...fail('missing'), local, anchor: localAnchor }
+      } else if (!full) return fail('missing')
+      if (!precise && computeGeodesicLengthMeters(points) > ROUTE_LEG_LIMIT_M) return fail('too-far')
+      signal.throwIfAborted()
+      const started = performance.now()
+      let res: RouteSpanResult
+      if (precise) {
+        const search = this.graphSearch(points, mode, zones)
+        try {
+          const base = await search.solve(graph, signal)
+          signal.throwIfAborted()
+          res = reviewCrossingGeometry((await search.inspect(base, graph, signal)).result)
+        } finally {
+          search.cancel()
+        }
+      } else {
+        res = await this.routeWithChunking(points, mode, signal, true, graph, zones)
       }
-      const res = await this.routeWithChunking(points, leg.mode, controller.signal, true,
-        { nogos: options?.nogos, strictBikeAccess: true, onlineAllowed: false }, options?.privacyZones)
-      if (res.routingIssue?.code === 'blocked-ferry' || res.risks?.some((risk) => risk.access === 'prohibited') ||
-          res.auditRows?.some((row) => row && taggedAccess(parseTags(row.tags)) === 'prohibited')) {
-        return { status: 'blocked', coordinates: [] }
+      const detour = res.distanceM > Math.max(5000, 3.5 * computeGeodesicLengthMeters(points))
+      if (!precise && !local && (performance.now() - started > 350 || detour)) {
+        if (this.slowPreviewAnchors.size >= 16) this.slowPreviewAnchors.delete(this.slowPreviewAnchors.keys().next().value!)
+        this.slowPreviewAnchors.set(key, Date.now() + 5000)
       }
+      const anchorInfo = local ? { local, anchor: localAnchor } : {}
+      if (res.blockedByProhibition || res.routingIssue?.code === 'blocked-ferry' ||
+          res.risks?.some(risk => risk.access === 'prohibited') ||
+          res.auditRows?.some(row => row && taggedAccess(parseTags(row.tags)) === 'prohibited')) {
+        return fail('blocked')
+      }
+      if (signal.aborted || res.aborted) return { ...fail('timeout'), ...anchorInfo }
       if (!this.isResolvedRoute(res) || res.accessDataMissing) {
         const missing = res.routingIssue?.code === 'outside-coverage' || res.routingIssue?.code === 'missing-map'
-        return { status: res.aborted ? 'timeout' : missing ? 'missing' : 'no-route', coordinates: [] }
+        return { ...fail(missing ? 'missing' : 'no-route'), ...anchorInfo }
       }
-      // An advisory crossing can be drawn for comparison only. Release still triggers full routing.
-      const pending = res.risks?.some((risk) => risk.access === 'unverified') ||
+      parts[side] = res.parts
+      if (precise) {
+        const trace = shapeRetraces(res, points, leg.shapeIndices).sort((a, b) => b.extraM - a.extraM)[0]
+        if (trace) retrace = { extraM: trace.extraM, coordinates: res.coordinates.slice(trace.startIndex, trace.endIndex + 1) }
+      }
+      const pending = res.risks?.some(risk => risk.access === 'unverified') ||
         carriagewayReviewCrossings(res.auditRows ?? []).length > 0 || unmarkedCrossings(res).length > 0
-      return { status: pending ? 'review' : 'ready', coordinates: res.coordinates }
+      return { status: pending ? 'review' : 'ready', coordinates: res.coordinates, ...anchorInfo, detour: detour || undefined }
     }
     try {
       const settled = await Promise.allSettled(legs.map(solve))
       if (this.previewAbort !== controller) return { aborted: true, segments: [] }
-      // Preserve the completed side when another side exceeds the preview deadline.
       const segments = settled.map((r): PreviewSegment => r.status === 'fulfilled' ? r.value :
-        { status: controller.signal.aborted ? 'timeout' : 'no-route', coordinates: [] })
-      return { aborted: false, segments }
+        { status: signal.aborted ? 'timeout' : 'no-route', coordinates: [] })
+      if (segments.length === 2 && !legs.some(l => l.precise)) {
+        retrace = measurePreviewRetrace(segments[0].coordinates, segments[1].coordinates, parts[0], parts[1])
+      }
+      return { aborted: false, segments, retrace }
     } finally {
       clearTimeout(timer)
       if (this.previewAbort === controller) this.previewAbort = null
@@ -1505,7 +1640,7 @@ export class BRouterService {
       const alternative = addRouteAlternative([], reference, result, {
         id: 'corridor-' + choice.id, source: 'brouter', section: choice.section, reconstructedFrom: choice.id
       })
-      if (!alternative || alternative.path.coordinates.some(p => !Number.isFinite(p[2]))) {
+      if (!alternative || alternative.path.coordinates.some(p => !isValidElevation(p[2]))) {
         return { error: '未得到与原线同端点、无折返的独立 3D 方案' }
       }
       if (computeGeodesicLengthMeters(alternative.path.coordinates) > ROUTE_LEG_LIMIT_M) return { error: ROUTE_LEG_LIMIT_MESSAGE }
@@ -1541,19 +1676,20 @@ export class BRouterService {
     privacyZones: PrivacyZone[] | null | undefined,
     onProgress: ((stage: RouteProgressStage, tile?: RoutingTileProgress) => void) | undefined,
     onReview: ((update: RouteReviewUpdate) => void) | undefined,
-    remainingGets: number, started: number, retainPrivacy = false
+    remainingGets: number, started: number, retry?: { retainPrivacy: boolean }
   ): Promise<SingleRouteResult> {
     if (waypoints.length < 2 || !isCyclingMode(mode)) return directResult(waypoints)
     if (waypoints.some(([lon, lat]) => !Number.isFinite(lon) || !Number.isFinite(lat) ||
       Math.abs(lon) > 180 || Math.abs(lat) > 90)) return directResult([], '路线点位无效')
-    const cycling = isCyclingMode(mode)
-    const strategy = cycling && mode !== 'cycle-frontage' ? mode : undefined
-    const baselineMode = strategy ? 'cycle-shortest' : mode
-    const estimatedM = cycling ? computeGeodesicLengthMeters(waypoints) : 0
-    const overLimit = (distanceM: number): SingleRouteResult => ({
-      ...directResult([], ROUTE_LEG_LIMIT_MESSAGE), limitExceededM: distanceM
+    const strategy = mode !== 'cycle-frontage' ? mode : undefined
+    const shapes = new Set(input?.shapeIndices)
+    const mandatory = waypoints.filter((_, i) => i === 0 || i === waypoints.length - 1 || !shapes.has(i - 1))
+    const estimatedM = computeGeodesicLengthMeters(mandatory)
+    const overLimit = (distanceM: number, limitKind: 'routed' | 'mandatory' = 'routed'): SingleRouteResult => ({
+      ...directResult([], ROUTE_LEG_LIMIT_MESSAGE), limitExceededM: distanceM, limitKind
     })
-    if (estimatedM > ROUTE_LEG_LIMIT_M) return overLimit(estimatedM)
+    // The single cleanup retry only removes shapes. Its mandatory stops already passed this check.
+    if (!retry && estimatedM > ROUTE_LEG_LIMIT_M) return overLimit(estimatedM, 'mandatory')
     // Headless callers without an event channel still need a complete, synchronous result.
     const context = input?.reviewContext
     const identity = onReview && context && input?.requestKey ? {
@@ -1566,7 +1702,7 @@ export class BRouterService {
       timings, phase: identity ? 'first' : undefined, localSolves: identity ? new Map() : undefined,
       strictBikeAccess: Boolean(strategy)
     }
-    const privacy = retainPrivacy || privacyZones === null || waypoints.some((point) => isPrivateWaypoint(point, privacyZones))
+    const privacy = retry?.retainPrivacy || privacyZones === null || waypoints.some((point) => isPrivateWaypoint(point, privacyZones))
     const onlineAllowed = !this.offlineOnly && !privacy && onlineNetworkAvailable()
     const diagnostics: RouteDiagnostics = {
       policy: privacy ? 'privacy' : !onlineAllowed ? 'offline' : opts.onlineFallback === 'never' ? 'local-only' : 'covered',
@@ -1589,37 +1725,14 @@ export class BRouterService {
     const aborted = () => ({ ...directResult([]), aborted: true })
     const tiles = this.tiles
     let lease: ReturnType<BRouterTileCache['reserve']> | undefined
-    let climbAttempt: AbortController | undefined
-    let initialClimb: Promise<RouteSpanResult | undefined> | undefined
-
-    const solve = (routeOptions: RouteSearchOptions, signal: AbortSignal) => {
-      climbAttempt?.abort()
-      initialClimb = undefined
-      if (mode === 'cycle-low-climb' && privacyZones !== null) {
-        climbAttempt = new AbortController()
-        const climbSignal = AbortSignal.any([signal, climbAttempt.signal])
-        initialClimb = timed(timings, 'strategySolveMs', () => this.routeWithChunking(waypoints, mode, climbSignal,
-          false, routeOptions, privacyZones)).catch(() => undefined)
-      }
-      return timed(timings, 'baselineSolveMs', () =>
-        this.routeWithChunking(waypoints, baselineMode, signal, false, routeOptions, privacyZones))
-    }
+    const { solve, inspect, cancel } = this.graphSearch(waypoints, mode, privacyZones)
     // Only launch work belonging to the accepted graph. An online attempt can
     // lose to a later local retry, or a neighbouring tile can change the result.
     type Continuation = (signal: AbortSignal, scope?: number) => Promise<RouteSpanResult>
     const pending = new WeakMap<RouteSpanResult, Continuation>()
     const review = async (base: RouteSpanResult, routeOptions: RouteSearchOptions, signal: AbortSignal) => {
-      const needsAccessCheck = !base.aborted && (base.risks?.some((risk) => risk.access) ||
-        (base.source !== 'direct' && base.accessDataMissing))
-      const checked = needsAccessCheck
-        ? await this.resolveStructureAccess(waypoints, baselineMode, base, routeOptions, privacyZones, signal)
-        : base
-      if (signal.aborted || privacyZones === null && !exposedTunnels(checked).length) return checked
-      const climb = initialClimb
-      const evaluate = (options: RouteSearchOptions, token: AbortSignal) => strategy
-        ? this.selectCyclingRoute(waypoints, strategy, base, checked, options, privacyZones ?? undefined, token, climb)
-        : this.applyLocalReviews(waypoints, mode, base, checked, options, privacyZones ?? undefined, token)
-      const result = await evaluate(routeOptions, signal)
+      const { checked, result, evaluate } = await inspect(base, routeOptions, signal)
+      if (signal.aborted || privacyZones === null) return result
       if (identity && onlineAllowed && waypoints.every(isMainlandPoint) && this.isResolvedRoute(result)) {
         const national = mode === 'cycle-main' && this.nationalRoads && !privacyZones?.some(z => z.enabled) &&
           this.isNavigationCandidate(checked)
@@ -1647,13 +1760,17 @@ export class BRouterService {
       }
       return result
     }
-    const finalize = (route: RouteSpanResult): SingleRouteResult => {
+    const audit = (route: RouteSpanResult): RouteSpanResult => {
       const auditStart = performance.now()
-      let res = reviewCrossingGeometry(route)
+      const res = reviewCrossingGeometry(route)
       if (timings) timings.accessAuditMs += Math.round(performance.now() - auditStart)
       if (res.routingIssue?.code === 'blocked-ferry') return {
         ...directResult([], res.warning), routingIssue: res.routingIssue, blockedByProhibition: true, needsManualVerify: true, diagnostics
       }
+      return res
+    }
+    const finalize = (checked: RouteSpanResult): SingleRouteResult => {
+      let res = checked
       if (res.blockedByProhibition) return { ...res, diagnostics }
       if (this.isResolvedRoute(res)) {
         if (res.distanceM > ROUTE_LEG_LIMIT_M) return overLimit(res.distanceM)
@@ -1670,19 +1787,22 @@ export class BRouterService {
       return { ...result, diagnostics }
     }
     const finish = (route: RouteSpanResult): SingleRouteResult | Promise<SingleRouteResult> => {
-      const first = finalize(route)
-      if (input?.shapeIndices?.length && !controller.signal.aborted && this.isResolvedRoute(first) && !first.blockedByProhibition) {
+      const checked = audit(route)
+      if (!retry && input?.shapeIndices?.length && !controller.signal.aborted && this.isResolvedRoute(checked)) {
         const via = waypoints.slice(1, -1)
-        const remove = retracedBends(first.coordinates, via, first.parts).filter(i => input.shapeIndices!.includes(i))
+        const retraces = shapeRetraces(checked, waypoints, input.shapeIndices)
+        const remove = [...new Set(retraces.flatMap(trace => trace.indices))].filter(i => shapes.has(i)).sort((a, b) => a - b)
         if (remove.length) {
+          const retraceExtraM = retraces.reduce((total, trace) => total + trace.extraM, 0)
           const kept = via.filter((_, i) => !remove.includes(i))
           const stops = [waypoints[0], ...kept, waypoints.at(-1)!]
           // Drop all proven spikes in one pass, sharing the original GET budget. Only the final route may start review.
-          const retry: RouteComputeOptions = { ...input, shapeIndices: undefined, onlineFallback: privacy ? 'never' : input.onlineFallback }
-          return this.solveLeg(stops, mode, retry, privacyZones, onProgress, onReview, publicGraphs.remaining, started, privacy)
-            .then(result => ({ ...result, removedShapeIndices: remove }))
+          const options: RouteComputeOptions = { ...input, shapeIndices: undefined, onlineFallback: privacy ? 'never' : input.onlineFallback }
+          return this.solveLeg(stops, mode, options, privacyZones, onProgress, onReview, publicGraphs.remaining, started, { retainPrivacy: privacy })
+            .then(result => ({ ...result, removedShapeIndices: remove, retraceExtraM }))
         }
       }
+      const first = finalize(checked)
       if (!timings || !identity || !onReview) return first
       timings.firstRouteVisibleMs = Math.round(performance.now() - started)
       timings.finalReviewMs = timings.firstRouteVisibleMs
@@ -1693,7 +1813,7 @@ export class BRouterService {
       const names = new Set(brouterTileNames(waypoints))
       for (const [x, y] of first.coordinates) names.add(brouterTileName(x, y))
       this.scheduleReview(identity, first, timings, started, names,
-        async (token, scope) => finalize(await resume(token, scope)), onReview)
+        async (token, scope) => finalize(audit(await resume(token, scope))), onReview)
       return { ...first, reviewPending: identity }
     }
 
@@ -1768,7 +1888,7 @@ export class BRouterService {
         if (onlineResult) return finish(onlineResult)
       }
       if (controller.signal.aborted) return aborted()
-      climbAttempt?.abort()
+      cancel()
 
       const endpointTiles = new Set(waypoints.map(([lon, lat]) => brouterTileName(lon, lat)))
       const missingTiles = new Set<string>()
@@ -1892,7 +2012,7 @@ export class BRouterService {
       return finish(result)
     } finally {
       controller.abort()
-      climbAttempt?.abort()
+      cancel()
       await lease?.release()
       this.native?.end(opts.workerScope)
       if (this.activeRouteControllers.get(requestKey) === controller) {
@@ -2023,7 +2143,7 @@ export class BRouterService {
     const shortestIndex = measured.reduce((at, metrics, i) => metrics.distanceM < measured[at].distanceM ? i : at, 0)
     const shortest = eligible[shortestIndex], d0 = measured[shortestIndex]
     const other = eligible.filter((_, i) => i !== shortestIndex)
-    const candidateMetrics = other.map(cyclingRouteMetrics)
+    const candidateMetrics = measured.filter((_, i) => i !== shortestIndex)
     const main = mode === 'cycle-main' ? mainRoadSelection(d0, candidateMetrics) : undefined
     const index = main?.index ?? chooseCyclingStrategy(mode, d0, candidateMetrics)
     let selected = index ? other[index - 1] : shortest
@@ -2841,8 +2961,8 @@ export class BRouterService {
     const makeOption = (id: RouteReviewOption['id'], mode: RouteReviewOption['mode'], coordinates: Coord[], candidate?: RouteSpanResult): RouteReviewOption => ({
       id, mode, coordinates,
       distanceM: Math.round(computeGeodesicLengthMeters(coordinates)),
-      ascentM: !candidate?.parts?.some((part) => part.gradeUnknown) && coordinates.every((coord) => Number.isFinite(coord[2]))
-        ? computeElevationStats(coordinates).ascentM : undefined,
+      ascentM: !candidate?.parts?.some((part) => part.gradeUnknown) && coordinates.every((coord) => isValidElevation(coord[2]))
+        ? routeGain(coordinates, unknownGradeEdges(candidate?.parts)).ascentM : undefined,
       roadRef: nationalRoad && followedNationalRoad(coordinates, new Map([[nationalRoad.ref, nationalRoad.lines]]), nationalRoad.toleranceM,
         mainRoadStructureEnds(candidate?.auditRows)),
       hasFerry: candidate?.parts?.some((part) => part.ferry) || undefined
@@ -3207,8 +3327,8 @@ export class BRouterService {
       if (whole.aborted || this.isResolvedRoute(whole) || (whole.transientFailure && options?.onlineBase)) return whole
     }
 
-    const coordinates: Coord[] = []
-    const parts: RoutePart[] = []
+    const rawCoordinates: Coord[] = []
+    const rawParts: RoutePart[] = []
     const auditRows: (StructureAuditRow | null)[] = []
     const warnings = new Set<string>()
     let hasRoutedSpan = false
@@ -3246,23 +3366,23 @@ export class BRouterService {
       dynamicSnap ||= Boolean(result.dynamicSnap)
       if (result.warning) warnings.add(result.warning)
 
-      const previous = coordinates[coordinates.length - 1]
+      const previous = rawCoordinates[rawCoordinates.length - 1]
       const first = result.coordinates[0]
       const joined = Boolean(previous && first &&
         fastHaversineMeters(previous[0], previous[1], first[0], first[1]) <= ROUTE_CHUNK_JOIN_M)
-      const offset = coordinates.length - (joined ? 1 : 0)
+      const offset = rawCoordinates.length - (joined ? 1 : 0)
       if (previous && !joined) {
         const warning = '相邻路段的吸附点未接通，请核实连接'
-        parts.push({ startIndex: offset - 1, endIndex: offset, source: 'direct', warning })
+        rawParts.push({ startIndex: offset - 1, endIndex: offset, source: 'direct', warning })
         warnings.add(warning)
       }
       const spanParts = result.parts ?? [{
         startIndex: 0, endIndex: result.coordinates.length - 1, source: result.source, warning: result.warning
       }]
       for (const part of spanParts) {
-        parts.push({ ...part, startIndex: part.startIndex + offset, endIndex: part.endIndex + offset })
+        rawParts.push({ ...part, startIndex: part.startIndex + offset, endIndex: part.endIndex + offset })
       }
-      for (let j = joined ? 1 : 0; j < result.coordinates.length; j++) coordinates.push(result.coordinates[j])
+      for (let j = joined ? 1 : 0; j < result.coordinates.length; j++) rawCoordinates.push(result.coordinates[j])
 
       // A continuous risk can cross a routing chunk boundary.
       if (!joined || !result.auditRows?.length || spanParts[0].source === 'direct') auditRows.push(null)
@@ -3272,10 +3392,9 @@ export class BRouterService {
     }
 
     if (hasFailedSpan && hasRoutedSpan) warnings.add('部分路段未能连通，已局部退回直连')
-    applyStructureElevations(auditRows, coordinates)
+    const { coordinates, parts, unknownGrades } = prepareRouteElevations(auditRows, rawCoordinates, rawParts)
     auditIncomplete ||= !isPreview && hasRouteElevationGaps(coordinates, parts)
-    const unknownGrades = unknownGradeEdges(parts)
-    const elevation = computeElevationStats(coordinates, unknownGrades)
+    const elevation = routeGain(coordinates, unknownGrades)
     const accessRisks = auditStructureAccess(auditRows, coordinates)
     const audit = isPreview ? undefined : auditMappedRoute(auditRows, coordinates, accessRisks,
       Boolean(options?.strictBikeAccess || engineObjective(mode)), unknownGrades)
@@ -3368,21 +3487,20 @@ export class BRouterService {
       source: Exclude<RouteSource, 'direct'>,
       baseWarning?: string
     ): RouteSpanResult => {
-      const coordinates = [...coords]
       const baseParts: RoutePart[] = [{ startIndex: 0, endIndex: coords.length - 1, source, profile, warning: baseWarning }]
       const { rows, complete } = mapRouteRows(json, coords, source === 'local-brouter')
-      const accessParts = markFerryParts(coordinates, baseParts, rows)
+      const accessParts = markFerryParts(coords, baseParts, rows)
       if (!accessParts) {
         const deniedSailing = complete && rows.every((row) => row && /(?:^|\s)route=ferry(?:\s|$)/.test(row.tags))
-        return { ...directResult(coordinates, '轮渡未允许普通自行车登船，仅保存草稿'), deniedSailing,
+        return { ...directResult(coords, '轮渡未允许普通自行车登船，仅保存草稿'), deniedSailing,
           routingIssue: { code: 'blocked-ferry' } }
       }
-      const parts = markUnknownGradeParts(coordinates, accessParts, rows)
-      if (!deferAudit) applyStructureElevations(rows, coordinates)
-      const unknownGrades = unknownGradeEdges(parts)
-      const elevation = computeElevationStats(coordinates, unknownGrades)
+      const { coordinates, parts, unknownGrades } = deferAudit
+        ? { coordinates: coords, parts: accessParts, unknownGrades: undefined }
+        : prepareRouteElevations(rows, coords, accessParts)
+      const elevation = routeGain(coordinates, unknownGrades)
       const accessDataMissing = !complete
-      const accessRisks = deferAudit ? [] : auditStructureAccess(rows, coords)
+      const accessRisks = deferAudit ? [] : auditStructureAccess(rows, coordinates)
       const audit = isPreview || deferAudit ? undefined : auditMappedRoute(rows, coordinates, accessRisks,
         Boolean(options?.strictBikeAccess || objective), unknownGrades)
       if ((options?.strictBikeAccess || objective) && options?.nogos?.length && conflictsWithRouteLimits(coords, options.nogos, undefined)) {
@@ -3436,8 +3554,8 @@ export class BRouterService {
       if (this.isResolvedRoute(result) && !result.accessDataMissing) return { ...result, dynamicSnap: true }
     }
 
-    const background = options?.phase ? options.phase === 'review' : isPreview || options?.background
-    const review = options?.phase === 'review'
+    const review = options?.phase === 'review' || !!options?.preview
+    const background = options?.phase ? review : isPreview || options?.background
     const onlineBase = options?.onlineBase
     if (!onlineBase) {
       if (!this.localRunning) return isPreview ? directResult([]) : {
@@ -3466,7 +3584,7 @@ export class BRouterService {
               const coords = extractLineCoords(json)
               const result = finishMatched(json, coords, 'local-brouter')
               if (result) {
-                if (!isPreview) await this.tiles?.touch(brouterTileNames(coords.map(([lon, lat]) => [lon, lat])))
+                if (!isPreview && !options?.preview) await this.tiles?.touch(brouterTileNames(coords.map(([lon, lat]) => [lon, lat])))
                 return result
               }
               return { ...directResult(waypoints, '本地路线未覆盖全部途经点'), routingIssue: { code: 'no-route' } } as RouteSpanResult
@@ -3594,7 +3712,7 @@ function extractLineCoords(fc: GeoJSON.FeatureCollection): Coord[] {
       for (let i = previous ? 1 : 0; i < line.length; i++) {
         const [lon, lat, ele] = line[i]
         if (!Number.isFinite(lon) || !Number.isFinite(lat) || Math.abs(lon) > 180 || Math.abs(lat) > 90) return []
-        coords.push(Number.isFinite(ele) ? [lon, lat, ele] : [lon, lat])
+        coords.push(isValidElevation(ele) ? [lon, lat, ele] : [lon, lat])
       }
     }
   }

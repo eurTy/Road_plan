@@ -1129,6 +1129,9 @@ async function main() {
         return preview.features.length === 2 && preview.features.every((f) => f.properties.provisional === true && f.geometry.coordinates.length === 2)
       })
       assert.deepEqual(await allLegLines(), before, 'Dragging must not modify the original route while the road preview loads')
+      const bendingLayers = () => win.evaluate(id => ['planner-route', 'planner-risks'].map(source =>
+        window.__roadplanMap.getFeatureState({ source, id })?.bending === true), hit.legIndex)
+      assert.deepEqual(await bendingLayers(), [true, true], 'Dim only the active road and its risk overlay')
       assert.deepEqual(await explicitStops(), unchangedStops)
       releaseRouteGate()
       routeGate = undefined
@@ -1142,6 +1145,7 @@ async function main() {
       await win.mouse.up()
       await win.locator('[data-testid="route-map"][data-bending="true"]').waitFor({ state: 'detached' })
       await win.waitForFunction(async () => (await window.__roadplanMap.getSource('planner-preview').getData()).features.length === 0)
+      assert.deepEqual(await bendingLayers(), [false, false], 'Cancel and release both restore the normal opacity')
       assert.deepEqual(await explicitStops(), unchangedStops)
       if (finish === 'cancel') {
         assert.deepEqual(await allLegLines(), before, 'Escape must restore the road visible before the drag')

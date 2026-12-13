@@ -3,6 +3,7 @@ import { readFile, rename, writeFile } from 'node:fs/promises'
 import { wgs84ToGcj02Coord } from '../../shared/coords'
 import { canResolvePlace } from '../../shared/geo'
 import type { PrivacyZone, WaypointPlace } from '../../shared/types'
+import { normalizeWaypointPlace, placeFromLevels } from '../../shared/waypoint-place'
 import { geocoderFetch } from './geocoder-service'
 import { isMainlandPoint } from './local-route-review'
 import { onlineNetworkAvailable } from './net-fetch'
@@ -17,29 +18,16 @@ function name(...values: unknown[]) {
   return ''
 }
 
-const regionNames = new Map([
-  ['内蒙古自治区', '内蒙古'], ['广西壮族自治区', '广西'], ['西藏自治区', '西藏'],
-  ['宁夏回族自治区', '宁夏'], ['新疆维吾尔自治区', '新疆'],
-  ['香港特别行政区', '香港'], ['澳门特别行政区', '澳门']
-])
-
 export function administrativePlace(a?: Address): WaypointPlace | null {
   if (!a) return null
-  const province = name(a.province, a.state, a.region)
-  const municipality = name(a.city, a.municipality, a.town)
-  const area = regionNames.get(province) ?? province.replace(/[省市]$/, '')
-  const city = regionNames.get(municipality) ?? municipality.replace(/市$/, '')
+  const area = name(a.province, a.state, a.region).replace(/[省市]$/, '')
+  const city = name(a.city, a.municipality, a.town).replace(/市$/, '')
   const county = name(a.city_district, a.district, a.county)
   const community = name(a.township, a.village, a.suburb, a.neighbourhood, a.hamlet, a.locality,
     (a.neighborhood as Address)?.name, a.neighborhood,
     ['village', 'suburb', 'neighbourhood', 'hamlet', 'town', 'city', 'district', 'locality'].includes(name(a.osm_value)) ? a.name : '')
   if (!area && !city && !county && !community) return null
-  const upper = [area || name(a.country), city, county, community].filter(Boolean)
-  const levels = [...new Set(upper)]
-  const title = levels.pop()
-  if (!title) return null
-  const subtitle = levels.length < 2 ? levels.join('') : levels[0] + ' · ' + levels.slice(1).join(' ')
-  return { title, subtitle }
+  return placeFromLevels([area || name(a.country), city, county, community])
 }
 
 function bucket([lon, lat]: Point) {
@@ -95,7 +83,9 @@ export class ReverseGeocoder {
     try {
       const data: Record<string, WaypointPlace> = JSON.parse(await readFile(this.file, 'utf8'))
       for (const [id, p] of Object.entries(data).slice(-CACHE_SIZE)) {
-        if (/^[0-9a-f]{64}$/.test(id) && name(p?.title)) this.cache.set(id, { title: name(p.title), subtitle: name(p.subtitle) })
+        if (/^[0-9a-f]{64}$/.test(id) && name(p?.title)) {
+          this.cache.set(id, normalizeWaypointPlace({ title: name(p.title), subtitle: name(p.subtitle) }))
+        }
       }
     } catch { /* A missing or corrupt cache is a cache miss. */ }
   }

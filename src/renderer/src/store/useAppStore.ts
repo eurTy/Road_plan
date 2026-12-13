@@ -10,11 +10,13 @@
 import { create } from 'zustand'
 import {
   canResolvePlace,
+  analyzeElevations,
   computeDistanceAlongRouteMeters,
   computeElevationStats,
   computeGeodesicLengthMeters,
   computeRiskKey,
   detectSteepGradeRisks,
+  unknownGradeEdges,
   exceedsSegmentLimit,
   fastHaversineMeters,
   interpolateRouteCoordinate,
@@ -29,8 +31,9 @@ import { BASEMAPS } from '@shared/opacity'
 import { canReconstructCorridor, isCyclingMode, routeGeometry } from '@shared/route-choices'
 import { usesRestrictedCarriageway } from '@shared/route-alignment'
 import { ferryStatus } from '@shared/route-ferry'
-import { editBends, projectBends } from '@shared/route-bends'
-import { measureCompletedRoutes, projectOnCompletedRoute } from '@shared/route-measurements'
+import { projectBends } from '@shared/route-bends'
+import { bendSolvePoints, measureCompletedRoutes, normalizeRouteElevations, planLegBend, projectOnCompletedRoute,
+  type BendEdit } from '@shared/route-measurements'
 import type {
   AppMode,
   AuditReportSummary,
@@ -165,6 +168,10 @@ function filterDismissedRisks(
   if (!risks) return undefined
   if (dismissedSet.size === 0) return risks
   return risks.filter((r) => r.access || !dismissedSet.has(computeRiskKey(r)))
+}
+
+export function selectMeasuredLegs(state: Pick<AppState, 'legs' | 'dismissedRiskKeys'>) {
+  return normalizeRouteElevations(state.legs, state.dismissedRiskKeys)
 }
 
 interface ToastItem {
@@ -338,8 +345,36 @@ export function mergedStopIndices(leg: Pick<RouteLeg, 'viaCoords'>) {
   return leg.viaCoords?.flatMap((v, i) => bendOrigins.get(v) === 'stop' ? [i] : [])
 }
 
+export function hasEditableBends(leg: Pick<RouteLeg, 'viaCoords'>) {
+  return !!leg.viaCoords?.some(point => bendOrigins.get(point) !== 'stop')
+}
+
 export function restoreMergedStops(leg: RouteLeg, indices?: number[]) {
   for (const i of indices ?? []) if (leg.viaCoords?.[i]) bendOrigins.set(leg.viaCoords[i], 'stop')
+}
+
+export function planStoreBend(leg: RouteLeg, bend: BendEdit, target: BendPoint, picked?: BendPoint, radiusM = 15) {
+  const state = useAppStore.getState()
+  const from = state.waypoints[leg.fromIndex], to = state.waypoints[leg.toIndex]
+  if (!from || !to) return
+  const old = leg.viaCoords ?? []
+  const previous = bend.replace ? bendOrigins.get(old[bend.viaIndex]) : undefined
+  if (previous === 'stop') return
+  let previousRoad: Coord[] | undefined
+  if (bend.replace) {
+    const rest = old.filter((_, i) => i !== bend.viaIndex)
+    for (let i = state.undoStack.length - 1; i >= 0; i--) {
+      const before = state.undoStack[i].legs[leg.fromIndex]
+      if (before?.id !== leg.id || before.mode !== leg.mode || before.isDirectFallback ||
+          (before.viaCoords?.length ?? 0) !== rest.length || !keepsRoadEndpoints(before.coordinates, leg.coordinates) ||
+          rest.some(([x, y], j) => x !== before.viaCoords?.[j][0] || y !== before.viaCoords[j][1])) continue
+      previousRoad = before.coordinates
+      break
+    }
+  }
+  const plan = planLegBend(leg, bend, target, { radiusM, previousRoad, origin: previous,
+    endpoints: [[from.lon, from.lat], [to.lon, to.lat]], mergedStops: mergedStopIndices(leg) ?? [] })
+  return plan && { ...plan, origin: previous ?? picked }
 }
 
 const LEG_CACHE_MAX = 500
@@ -835,6 +870,23 @@ function consumeWaypointMode(points: RouteWaypoint[], index: number): RoutingMod
 
 type ComputedLeg = RouteLeg & Pick<RouteResult, 'aborted' | 'accessRerouted' | 'blockedByProhibition'>
 
+function bendFailure(leg: ComputedLeg): string {
+  const issue = leg.routingIssue?.code
+  if (issue === 'blocked-stop') return '目标点位于避让范围内，已保留原路线'
+  if (issue === 'blocked-ferry') return '该渡线禁止携车，已保留原路线'
+  if (leg.blockedByProhibition || issue === 'blocked-crossing' || leg.risks?.some(r => r.access === 'prohibited')) {
+    return '该走向存在明确禁骑路段，已保留原路线'
+  }
+  if (issue === 'missing-map' || issue === 'outside-coverage') return '附近离线路网不完整，已保留原路线'
+  if (leg.limitExceededM) {
+    if (leg.limitKind === 'mandatory') return '正式必经点间距超过 250 km，请增加途经点'
+    const km = (leg.limitExceededM / 1000).toFixed(leg.limitExceededM < ROUTE_LEG_LIMIT_M + 5 ? 3 : 2)
+    return `本段实际 ${km} km，超过 250 km，请增加途经点`
+  }
+  if (issue === 'timeout' || issue === 'unavailable') return '算路暂未完成，已保留原路线'
+  return '目标道路未找到可骑连接，已保留原路线'
+}
+
 async function computeLeg(
   from: RouteWaypoint,
   to: RouteWaypoint,
@@ -844,14 +896,14 @@ async function computeLeg(
   viaCoords: [number, number][] | undefined,
   preserveId: string,
   jobToken: number,
-  options?: RouteJobOptions & { bypassCache?: boolean; keepOnTransientFailure?: boolean }
+  options?: RouteJobOptions & { bypassCache?: boolean; keepOnTransientFailure?: boolean; onRetrace?: (extraM: number) => void }
 ): Promise<ComputedLeg> {
   const routePts: [number, number][] = [[from.lon, from.lat], ...(viaCoords ?? []), [to.lon, to.lat]]
   const cycling = isCyclingMode(mode)
-  const overLimit = (distanceM: number): RouteLeg => ({
+  const overLimit = (distanceM: number, limitKind: RouteResult['limitKind'] = 'routed'): RouteLeg => ({
     id: preserveId, fromIndex, toIndex, fromWaypointId: from.id, toWaypointId: to.id, mode,
     coordinates: [], distanceM: 0, ascentM: 0, descentM: 0, viaCoords, lockedGeometry: !!viaCoords?.length,
-    isDirectFallback: true, limitExceededM: distanceM, warning: ROUTE_LEG_LIMIT_MESSAGE
+    isDirectFallback: true, limitExceededM: distanceM, limitKind, warning: ROUTE_LEG_LIMIT_MESSAGE
   })
   const started = performance.now()
   const record = (leg: ComputedLeg) => {
@@ -862,7 +914,7 @@ async function computeLeg(
     return leg
   }
   const lowerBoundM = cycling ? computeGeodesicLengthMeters(routePts) : 0
-  const stops = cycling ? mergedStopIndices({ viaCoords }) : undefined
+  let stops = cycling ? mergedStopIndices({ viaCoords }) : undefined
   const solveSections = async (boundaries: number[]): Promise<ComputedLeg> => {
     const via = viaCoords ?? []
     const spans: ComputedLeg[] = []
@@ -871,7 +923,7 @@ async function computeLeg(
     const failed = (warning: string, part?: ComputedLeg): ComputedLeg => ({
       ...buildPendingLeg(preserveId, from, to, fromIndex, toIndex, mode, via),
       isPending: undefined, isDirectFallback: true, coordinates: [], distanceM: 0, warning,
-      routingIssue: part?.routingIssue ?? { code: 'disconnected' }, limitExceededM: part?.limitExceededM,
+      routingIssue: part?.routingIssue ?? { code: 'disconnected' }, limitExceededM: part?.limitExceededM, limitKind: part?.limitKind,
       blockedByProhibition: part?.blockedByProhibition || part?.routingIssue?.code === 'blocked-ferry' ||
         part?.routingIssue?.code === 'blocked-crossing' || part?.risks?.some(r => r.access === 'prohibited')
     })
@@ -897,7 +949,11 @@ async function computeLeg(
   }
   if (stops?.length && (lowerBoundM > ROUTE_LEG_LIMIT_M ||
       useAppStore.getState().legs.some(l => l.id === preserveId && l.mergedBreaks?.length))) return solveSections(stops)
-  if (lowerBoundM > ROUTE_LEG_LIMIT_M) return record(overLimit(lowerBoundM))
+  if (lowerBoundM > ROUTE_LEG_LIMIT_M) {
+    // Shape pins can be rejected as out-and-back spikes. Only the required endpoints bound this section.
+    const mandatoryM = computeGeodesicLengthMeters([routePts[0], routePts.at(-1)!])
+    if (mandatoryM > ROUTE_LEG_LIMIT_M) return record(overLimit(mandatoryM, 'mandatory'))
+  }
   if (!options?.bypassCache) {
     const cached = getCachedLeg(from, to, fromIndex, toIndex, mode, viaCoords, preserveId)
     // An explicit strategy switch must re-check dynamic crossing evidence.
@@ -911,8 +967,11 @@ async function computeLeg(
     res = await requestLegRoute(routePts, mode, preserveId, jobToken, cacheKey, options)
     const job = reviews.get(preserveId)
     if (viaCoords && res?.removedShapeIndices?.length && isLegJobActive(preserveId, jobToken)) {
-      const removed = new Set(res.removedShapeIndices)
+      const count = viaCoords.length
+      const removed = new Set(res.removedShapeIndices.filter(i => Number.isInteger(i) && i >= 0 && i < count && !stops?.includes(i)))
+      if (removed.size) options?.onRetrace?.(res.retraceExtraM ?? 0)
       viaCoords = viaCoords.filter((_, i) => !removed.has(i))
+      stops = mergedStopIndices({ viaCoords })
       legCache.delete(cacheKey)
       cacheKey = buildLegCacheKey(from, to, mode, viaCoords)
       const state = useAppStore.getState()
@@ -947,13 +1006,13 @@ async function computeLeg(
       forgetReview(preserveId, true)
       return solveSections(stops)
     }
-    return record(overLimit(res.limitExceededM ?? res.distanceM))
+    return record(overLimit(res.limitExceededM ?? res.distanceM, res.limitKind))
   }
   const rawRisks =
     res.risks !== undefined
       ? res.risks
       : currentDismissedRiskSet.size > 0
-        ? detectSteepGradeRisks(res.coordinates)
+        ? detectSteepGradeRisks(res.coordinates, unknownGradeEdges(res.parts))
         : undefined
   const filteredRisks = filterDismissedRisks(rawRisks, currentDismissedRiskSet)
   const isDirectFallback =
@@ -1092,9 +1151,7 @@ function buildMergedLeg(spans: RouteLeg[], from: RouteWaypoint, to: RouteWaypoin
   const summedM = spans.reduce((m, span) => m + span.distanceM, 0)
   const roundingM = ((leg.mergedBreaks?.length ?? 0) + 2) / 2
   const distanceM = summedM > ROUTE_LEG_LIMIT_M && Math.abs(leg.distanceM - summedM) <= roundingM ? summedM : leg.distanceM
-  return { ...leg, distanceM,
-    ascentM: spans.reduce((m, span) => m + span.ascentM, 0),
-    descentM: spans.reduce((m, span) => m + span.descentM, 0) }
+  return { ...leg, distanceM }
 }
 
 function buildLegFromPrecomputedCoords(
@@ -1107,10 +1164,10 @@ function buildLegFromPrecomputedCoords(
   viaCoords?: [number, number][],
   preserveId?: string
 ): RouteLeg {
-  const { coordinates } = geometry
+  const ele = analyzeElevations(geometry.coordinates, unknownGradeEdges(geometry.parts))
+  const coordinates = ele.line
   const distanceM = Math.round(computeGeodesicLengthMeters(coordinates))
-  const ele = computeElevationStats(coordinates)
-  const risks = filterDismissedRisks(geometry.risks, currentDismissedRiskSet)
+  const risks = filterDismissedRisks([...(geometry.risks ?? []).filter(r => r.kind !== 'steep'), ...ele.risks], currentDismissedRiskSet)
   return {
     ...geometry,
     mergedBreaks: distanceM > ROUTE_LEG_LIMIT_M ? geometry.mergedBreaks : undefined,
@@ -1124,8 +1181,8 @@ function buildLegFromPrecomputedCoords(
     mode,
     coordinates,
     distanceM,
-    ascentM: ele.ascentM,
-    descentM: ele.descentM,
+    ascentM: Math.round(ele.ascentM),
+    descentM: Math.round(ele.descentM),
     needsManualVerify: needsVerification(geometry, mode, risks),
     risks
   }
@@ -1543,7 +1600,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         endDistM: span.endDistM,
         midLon: span.midLon,
         midLat: span.midLat,
-        maxGradePct: risk.maxGradePct
+        maxGradePct: risk.maxGradePct,
+        elevationChangeM: risk.elevationChangeM
       }
     })
   },
@@ -1563,7 +1621,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         return { dismissedRiskKeys: currentDismissedRiskKeys }
       }
       const baseRisks =
-        target.risks !== undefined ? target.risks : detectSteepGradeRisks(target.coordinates)
+        target.risks !== undefined ? target.risks : detectSteepGradeRisks(target.coordinates, unknownGradeEdges(target.parts))
       const targetStart = risk.coordinates[0]
       let removedOnce = false
       const nextRisks = baseRisks.filter((r) => {
@@ -1611,7 +1669,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const updatedLegs = curr.legs.map((leg) => {
         if (leg.coordinates.length < 2) return leg
         const nonSteep = (leg.risks ?? []).filter((r) => r.kind !== 'steep')
-        const steep = detectSteepGradeRisks(leg.coordinates)
+        const steep = detectSteepGradeRisks(leg.coordinates, unknownGradeEdges(leg.parts))
         const combined = [...nonSteep, ...steep]
         return {
           ...leg,
@@ -2109,6 +2167,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const { segmentEndIndex, fraction } = projection
       const splitIdx = fraction === 0 ? segmentEndIndex - 1 : segmentEndIndex
       const splitPt = fraction === 0 || fraction === 1 ? coords[splitIdx]
+        : unknownGradeEdges(existingLeg.parts)?.has(splitIdx) ? [projection.snappedLon, projection.snappedLat] as Coord
         : interpolateRouteCoordinate(coords[splitIdx - 1], coords[splitIdx], fraction)
       const sampledLeg = fraction > 0 && fraction < 1 ? {
         ...existingLeg,
@@ -2412,59 +2471,54 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   isLegRouting: (legId) => activeLegTokens.has(legId),
   reshapeLeg: async (leg, viaIndex, replace, target, picked, radiusM = 15) => {
-    const via = leg.viaCoords ?? []
-    if (viaIndex < 0 || viaIndex > via.length || (replace && viaIndex === via.length)) return
-    const line = leg.coordinates
-    if (line.length < 2) return
-    const tolerance = Math.min(10, Math.max(2, radiusM / 3))
-    const previous = replace ? bendOrigins.get(via[viaIndex]) : undefined
-    const origin = previous && previous !== 'stop' ? previous : picked
-    let returning = replace && !!previous && previous !== 'stop' &&
-      fastHaversineMeters(...previous, ...target) <= Math.max(5, Math.min(25, radiusM))
-    if (replace && !returning && previous !== 'stop') {
-      const rest = via.filter((_, i) => i !== viaIndex)
-      const history = get().undoStack
-      for (let i = history.length - 1; i >= 0; i--) {
-        const before = history[i].legs[leg.fromIndex]
-        if (before?.id !== leg.id || before.mode !== leg.mode || before.isDirectFallback ||
-            (before.viaCoords?.length ?? 0) !== rest.length || !keepsRoadEndpoints(before.coordinates, line) ||
-            rest.some(([x, y], j) => x !== before.viaCoords?.[j][0] || y !== before.viaCoords[j][1])) continue
-        returning = !!projectBends(before.coordinates, [target], Math.min(5, tolerance))
-        break
-      }
-    }
-    if (previous === 'stop') bendOrigins.set(target, 'stop')
-    else if (origin) bendOrigins.set(target, origin)
-    const next = editBends(via, viaIndex, replace, returning ? undefined : target, line[0], line.at(-1)!, tolerance, line)
-    if (!replace && next.length === via.length) return
-    await get().updateLegBends(leg, next)
+    const plan = planStoreBend(leg, { viaIndex, replace }, target, picked, radiusM)
+    if (!plan) return
+    if (!plan.returning && plan.origin) bendOrigins.set(target, plan.origin)
+    await get().updateLegBends(leg, plan.via)
   },
   clearLegBends: async (leg, index) => {
-    if (!leg.viaCoords?.length || (index !== undefined && !leg.viaCoords[index])) return
-    await get().updateLegBends(leg, index === undefined ? [] : leg.viaCoords.filter((_, i) => i !== index), true)
+    if (!leg.viaCoords?.length) return
+    const kept = leg.viaCoords.filter((v, i) => bendOrigins.get(v) === 'stop' || (index !== undefined && i !== index))
+    if (kept.length !== leg.viaCoords.length) await get().updateLegBends(leg, kept, true)
   },
   updateLegBends: async (leg, via, clearing = false) => {
     const s = get()
     const index = s.legs.indexOf(leg)
     if (index < 0 || !isCyclingMode(leg.mode) || leg.isPending || activeLegTokens.has(leg.id)) return
+    if (leg.viaCoords?.some(point => bendOrigins.get(point) === 'stop' && !via.includes(point))) return
     const from = s.waypoints[index], to = s.waypoints[index + 1]
-    const start = leg.coordinates[0], end = leg.coordinates.at(-1)
     if (!from || !to) return
+    const points = bendSolvePoints(leg, [[from.lon, from.lat], [to.lon, to.lat]], via)
+    const start = points[0], end = points.at(-1)!
 
     const token = beginLegJob(leg.id)
     set({ isRouting: true, activeBendLegId: leg.id })
     const preserveRoute = () => get().pushToast('改道未接通，已保留原路线', 'warning')
     try {
-      const result = await computeLeg(via.length && start && !leg.isDirectFallback ? { ...from, lon: start[0], lat: start[1] } : from,
-        via.length && end && !leg.isDirectFallback ? { ...to, lon: end[0], lat: end[1] } : to,
-        index, index + 1, leg.requestedMode ?? leg.mode, via, leg.id, token, { dragEdit: true, bypassCache: !via.length })
+      let retraceM: number | undefined
+      const result = await computeLeg({ ...from, lon: start[0], lat: start[1] }, { ...to, lon: end[0], lat: end[1] },
+        index, index + 1, leg.requestedMode ?? leg.mode, via, leg.id, token, {
+          dragEdit: true, bypassCache: !via.length, onRetrace: meters => { retraceM = (retraceM ?? 0) + meters }
+        })
       if (result.aborted || !isLegJobActive(leg.id, token)) return
       const roadEndsMatch = leg.isDirectFallback || !via.length || keepsRoadEndpoints(leg.coordinates, result.coordinates)
       const removesProhibitedRoad = result.blockedByProhibition &&
         result.risks?.some((risk) => risk.access === 'prohibited' && affectsPreviousRoad(leg, risk))
       if (!removesProhibitedRoad && (result.isDirectFallback ? !clearing || !!result.limitExceededM : !roadEndsMatch)) {
-        if (result.limitExceededM) get().pushToast(ROUTE_LEG_LIMIT_MESSAGE, 'warning')
-        else preserveRoute()
+        get().pushToast(bendFailure(result), 'warning')
+        return
+      }
+      const previous = leg.viaCoords ?? [], remaining = result.viaCoords ?? []
+      if (retraceM !== undefined && !clearing && !result.isDirectFallback && !result.blockedByProhibition &&
+          result.accessRerouted !== 'prohibition' && !result.risks?.some(r => r.access === 'prohibited') &&
+          previous.length === remaining.length && previous.every(([x, y], i) =>
+            x === remaining[i][0] && y === remaining[i][1])) {
+        if (leg.reviewPending && result.reviewPending) {
+          set(curr => ({ legs: curr.legs.map(item => item === leg ? { ...leg, reviewPending: result.reviewPending } : item) }))
+        }
+        get().pushToast(retraceM >= 100
+          ? `该改道将额外往返约 ${(retraceM / 1000).toFixed(1)} km，已保留原路线`
+          : '目标道路需原路折返，已保留原路线', 'warning')
         return
       }
       if (result.isDirectFallback && result.warning) get().pushToast(result.warning, 'warning')
@@ -2847,12 +2901,11 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   getRoutePlan: () => {
     const s = get()
-    const legs = Object.keys(s.routeProgress).length ? s.legs.map((leg) => s.routeProgress[leg.id] ?
+    const current = Object.keys(s.routeProgress).length ? s.legs.map((leg) => s.routeProgress[leg.id] ?
       { ...leg, isPending: true } : leg) : s.legs
+    const legs = normalizeRouteElevations(current, s.dismissedRiskKeys)
     const measured = measureCompletedRoutes(legs)
-    const totalDistanceM = measured.distanceM
-    const totalAscentM = measured.legs.reduce((acc, l) => acc + l.ascentM, 0)
-    const totalDescentM = measured.legs.reduce((acc, l) => acc + l.descentM, 0)
+    const { distanceM: totalDistanceM, ascentM: totalAscentM, descentM: totalDescentM } = measured
     return {
       id: 'active_plan',
       name: s.routeName,
