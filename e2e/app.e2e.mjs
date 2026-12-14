@@ -1265,12 +1265,6 @@ async function main() {
     assert.equal(await layerTool.getAttribute('title'), '图层叠加控制')
     assert.equal(await win.getByRole('button', { name: /^算路提示/ }).count(), 0)
     assert.deepEqual(await legSelector(0).locator('option').allTextContents(), ['骑行 · 大路优先', '骑行 · 最小爬坡', '骑行 · 最近距离'])
-    await legSelector(0).selectOption('cycle-shortest')
-    await waitForLegModes(['cycle-shortest', 'cycle-main'])
-    await editLeg(0)
-    await legSelector(0).selectOption('cycle-main')
-    await waitForMode('cycle-main', 2)
-    console.log('E2E: exactly three per-segment strategies, shortest and main-road switching passed')
     const firstTwo = await allLegLines(), beforeNext = graphRequests
     await scope('next').click()
     await strategy('cycle-shortest').click()
@@ -1317,6 +1311,15 @@ async function main() {
     releaseRouteGate()
     routeGate = undefined
     await waitForMode('cycle-low-climb', 3)
+    const beforeReuse = graphRequests
+    await editLeg(0)
+    await legSelector(0).selectOption('cycle-main')
+    await waitForLegModes(['cycle-main', 'cycle-low-climb', 'cycle-low-climb'])
+    await editLeg(0)
+    await legSelector(0).selectOption('cycle-low-climb')
+    await waitForMode('cycle-low-climb', 3)
+    assert.equal(graphRequests, beforeReuse, 'Switching a completed leg back and forth must use its cached strategies')
+    console.log('E2E: exactly three per-segment strategies, cached main-road and low-climb switching passed')
     await strategy('cycle-shortest').click()
     await waitForMode('cycle-shortest', 3)
     await win.getByTitle('撤销 (Ctrl+Z)').click()
