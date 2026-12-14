@@ -27,6 +27,7 @@
     "src/renderer/src/store/routing-log.ts",
     "src/renderer/src/components/route-hit.ts",
     "src/renderer/src/components/terrain-view.ts",
+    "src/renderer/src/components/route-terrain.ts",
     "src/renderer/src/components/terrain-cache.ts",
     "src/renderer/src/components/terrain-channel.ts",
     "src/renderer/src/components/map-tile-progress.ts",

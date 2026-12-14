@@ -7,13 +7,14 @@ import { useAppStore } from '../store/useAppStore'
 import { passageLabels, resultLabels, time } from '../store/routing-log'
 import { hasProviderReview } from './RouteReviewCard'
 
-export function LegRouteSource({ leg, index, risks = leg.risks ?? [], children }: {
-  leg: RouteLeg; index: number; risks?: RouteRiskSegment[]; children?: ReactNode
+export function LegRouteSource({ leg, index, risks = leg.risks ?? [], estimatedAscentM, children }: {
+  leg: RouteLeg; index: number; risks?: RouteRiskSegment[]; estimatedAscentM?: number; children?: ReactNode
 }) {
   if (leg.isPending) return null
   const options = (leg.review?.alternatives ?? []).filter(a => a.path.coordinates.length >= 2)
   const selected = options.find(c => c.id === leg.selectedAlternativeId)
-  const ascent = !leg.isDirectFallback && leg.coordinates.length > 1 && !leg.auditIncomplete &&
+  const ascent = estimatedAscentM !== undefined ? '估算爬升 ' + estimatedAscentM + ' m' :
+    !leg.isDirectFallback && leg.coordinates.length > 1 && !leg.auditIncomplete &&
     leg.coordinates.every(c => Number.isFinite(c[2])) ? '爬升 ' + Math.round(leg.ascentM) + ' m' : ''
   const summary = [selected?.source === 'amap' ? '高德骑行' : selected?.reconstructedFrom ? '3D 路网' : '',
     ascent, options.length && options.length + ' 条备选', ferryStatus(leg) && '轮渡', risks.length && '风险明细'].filter(Boolean).join(' · ')

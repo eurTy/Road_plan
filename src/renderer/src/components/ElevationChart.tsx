@@ -22,7 +22,7 @@ import { Check, ChevronDown, ChevronUp, X } from 'lucide-react'
 import { detectSteepGradeRisks, resolveRiskDistanceSpan, unknownGradeEdges } from '@shared/geo'
 import { measureCompletedRoutes, measuredRiskSpan } from '@shared/route-measurements'
 import type { ElevationSample, FocusedRiskHighlight, RouteLeg, RouteRiskSegment } from '@shared/types'
-import { selectMeasuredLegs, useAppStore } from '../store/useAppStore'
+import { selectMeasuredLegs, selectTerrainLegs, useAppStore } from '../store/useAppStore'
 import { elevationDomain, sampleRouteElevation, steepRiskDetails, type ProfilePoint } from './elevation-profile'
 import { draggedPastThreshold } from './route-hit'
 
@@ -306,7 +306,9 @@ export function elevationPointerControls(
 }
 
 export const ElevationChart: React.FC = () => {
-  const legs = useAppStore(selectMeasuredLegs)
+  const roads = useAppStore(selectMeasuredLegs)
+  const terrain = useAppStore(selectTerrainLegs)
+  const legs = terrain ?? roads
   const theme = useAppStore((s) => s.theme)
   const palette = useMemo(chartPalette, [theme])
   const { profileColor, focusColor, gradeColor } = palette
@@ -316,7 +318,7 @@ export const ElevationChart: React.FC = () => {
   const setHoverCoord = useAppStore((s) => s.setHoverCoord)
   const focusRiskSegment = useAppStore((s) => s.focusRiskSegment)
 
-  const steepBands = useMemo(() => collectSteepBands(legs), [legs])
+  const steepBands = useMemo(() => collectSteepBands(roads), [roads])
 
   const [plotWidth, setPlotWidth] = useState(600)
   const domain = useMemo(() => elevationDomain(measurements.profiles), [measurements])
@@ -326,8 +328,8 @@ export const ElevationChart: React.FC = () => {
   const sampled = useMemo(() => {
     const boundaries = measurements.ranges.flatMap(r => [r.startM, r.startM + (r.originalEndM - r.originalStartM)])
     for (const band of steepBands) boundaries.push(band.startDistM, band.endDistM)
-    return sampleRouteElevation(legs, plotWidth, distanceM, boundaries)
-  }, [legs, measurements, plotWidth, distanceM, steepBands])
+    return sampleRouteElevation(legs, plotWidth, distanceM, boundaries, terrain && roads)
+  }, [legs, measurements, plotWidth, distanceM, steepBands, terrain, roads])
 
   const controls = useMemo(() => elevationPointerControls(event => {
     const chart = ChartJS.getChart(event.currentTarget)
@@ -508,8 +510,9 @@ export const ElevationChart: React.FC = () => {
   }
 
   const maxDistKm = distanceM / 1000
+  const estimated = (i: number) => sampled[i]?.estimated || sampled[i]?.terrain
   const estimatedEdge = ({ p0DataIndex, p1DataIndex }: ScriptableLineSegmentContext) =>
-    sampled[p0DataIndex]?.estimated || sampled[p1DataIndex]?.estimated
+    estimated(p0DataIndex) || estimated(p1DataIndex)
 
   const data = {
     datasets: [
@@ -534,7 +537,7 @@ export const ElevationChart: React.FC = () => {
           sampled[dataIndex] && !sampled[dataIndex - 1] && !sampled[dataIndex + 1] ? 3 : 0,
         pointHoverRadius: 4,
         pointHoverBackgroundColor: ({ dataIndex }: { dataIndex: number }) =>
-          sampled[dataIndex]?.estimated ? palette.text : profileColor,
+          estimated(dataIndex) ? palette.text : profileColor,
         cubicInterpolationMode: 'monotone' as const,
         spanGaps: false,
         segment: {
@@ -587,6 +590,7 @@ export const ElevationChart: React.FC = () => {
           label: (ctx: { dataIndex: number }) => {
             const s = sampled[ctx.dataIndex]
             if (!s) return ''
+            if (s.terrain) return `地形估算 ${Math.round(s.ele)} m · 道路坡度未知`
             if (s.estimated) return `估算海拔 ${Math.round(s.ele)} m · 坡度未知`
             const steepHit = steepBands.find(
               (b) => s.distanceM >= b.startDistM && s.distanceM <= b.endDistM

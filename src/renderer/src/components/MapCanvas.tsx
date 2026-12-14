@@ -50,6 +50,7 @@ import { movablePanel } from './movable-panel'
 import { steepRiskDetails } from './elevation-profile'
 import { mountTerrain, saveCamera, savedCamera, terrainRestriction, terrainTileAllowed } from './terrain-view'
 import { cachedTerrainTile } from './terrain-cache'
+import { terrainProfile, type ReadHeights } from './route-terrain'
 import { attachMapProgress } from './map-tile-progress'
 
 interface CueEditorState {
@@ -104,6 +105,7 @@ const EMPTY_FC: GeoJSON.FeatureCollection = { type: 'FeatureCollection', feature
 let workerInitialized = false
 let contourTilesUrl: string | undefined
 let demTilesUrl: string | undefined
+let readHeights: ReadHeights | undefined
 
 function checkTerrainRequest(url: string, neighbours: boolean) {
   if (window.roadplan.offlineRouting || !terrainTileAllowed(url, useAppStore.getState().project?.privacyZones, neighbours)) {
@@ -137,6 +139,7 @@ function ensureMapLibreWorker(): void {
     return { data }
   }
   demTilesUrl = 'dem-shared://{z}/{x}/{y}'
+  readHeights = async (url, signal) => new Float32Array((await load(url + '?heights', signal, false)).data)
   maplibregl.addProtocol('dem-shared', (req, controller) => load(req.url, controller.signal, false))
   // Invalidate derived contours only. Reuse previously downloaded source DEMs.
   contourTilesUrl = 'dem-contour://{z}/{x}/{y}?surface=5'
@@ -277,6 +280,27 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
   const isDrawingFreehand = useAppStore((s) => s.isDrawingFreehand)
   const isDrawingPrivacyPolygon = useAppStore((s) => s.isDrawingPrivacyPolygon)
   const pendingInsertLegIndex = useAppStore((s) => s.pendingInsertLegIndex)
+
+  useEffect(() => {
+    const zones = project?.privacyZones
+    if (!zones || window.roadplan.offlineRouting || !legs.some(l => l.parts?.some(p => p.source === 'amap-cycling'))) return
+    const controller = new AbortController()
+    const refresh = async () => {
+      const current = () => !controller.signal.aborted && useAppStore.getState().legs === legs &&
+        useAppStore.getState().project?.privacyZones === zones
+      if (!readHeights || !navigator.onLine || !current()) return
+      const profile = await terrainProfile(legs, useAppStore.getState().waypoints, zones, readHeights, controller.signal)
+      if (profile && current()) useAppStore.setState({ terrainProfile: { source: legs, zones, legs: profile } })
+    }
+    const timer = window.setTimeout(refresh, 180)
+    window.addEventListener('online', refresh)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+      window.removeEventListener('online', refresh)
+      if (useAppStore.getState().terrainProfile?.source === legs) useAppStore.setState({ terrainProfile: undefined })
+    }
+  }, [legs, project?.privacyZones])
 
   useEffect(() => {
     terrainContoursRef.current = terrainContours

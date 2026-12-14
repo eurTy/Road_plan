@@ -34,7 +34,7 @@ import { canPrepareRoutingCoverage, isCyclingMode, lacksRoutingCoverage } from '
 import { LegFerry } from './LegFerry'
 import { CUE_TYPE_META, inferCueTypeFromText } from '@shared/opacity'
 import { plannerMode, type CuePoint, type CyclingStrategy, type PlannerMode, type RouteLeg, type RouteRiskSegment, type RouteWaypoint, type RoutingIssue } from '@shared/types'
-import { canRematchTransfer, canSetTransfer, hasEditableBends, selectMeasuredLegs, useAppStore } from '../store/useAppStore'
+import { canRematchTransfer, canSetTransfer, hasEditableBends, selectMeasuredLegs, selectTerrainLegs, useAppStore } from '../store/useAppStore'
 import { steepRiskDetails } from './elevation-profile'
 import { LegRouteSource } from './RoutingDetails'
 import { RouteReviewCard } from './RouteReviewCard'
@@ -281,6 +281,7 @@ export const PlannerSidebar: React.FC = () => {
   const waypoints = useAppStore((s) => s.waypoints)
   const legs = useAppStore(s => s.legs)
   const measuredLegs = useAppStore(selectMeasuredLegs)
+  const terrain = useAppStore(selectTerrainLegs)
   const routeProgress = useAppStore((s) => s.routeProgress)
   const intendedModes = new Set(legs.filter((leg) => isCyclingMode(leg.mode)).map((leg) => leg.requestedMode ?? leg.mode))
   const allManual = strategyScope === 'all' && legs.length > 0 && !intendedModes.size
@@ -341,7 +342,9 @@ export const PlannerSidebar: React.FC = () => {
     const status = ferryStatus(leg)
     return status === 'manual' || status === 'unknown'
   })
-  const partialElevation = incomplete || measurements.partialElevation
+  const elevation = terrain ? measureCompletedRoutes(terrain) : measurements
+  const partialElevation = incomplete || elevation.partialElevation
+  const elevationLabel = terrain ? (partialElevation ? '部分估算' : '估算') : partialElevation ? '已知' : '累计'
   const displayedRisks = React.useMemo(() => measuredLegs.map((leg, i) => {
     const visible = (leg.risks ?? []).filter(r => r.kind === 'steep' || r.kind === 'contraflow' || r.access === 'prohibited')
     if (measurements.legs[i].complete) return visible
@@ -514,15 +517,15 @@ export const PlannerSidebar: React.FC = () => {
             </div>
           </div>
           <div>
-            <div>{partialElevation ? '已知爬升' : '累计爬升'}</div>
-            <div data-testid="plan-ascent" data-long={measurements.ascentM >= 10000} className="tabular-nums">
-              {measurements.profiles.length ? <>+{measurements.ascentM} <span className="text-[11px] font-normal text-muted">m</span></> : '—'}
+            <div>{elevationLabel}爬升</div>
+            <div data-testid="plan-ascent" data-long={elevation.ascentM >= 10000} className="tabular-nums">
+              {elevation.profiles.length ? <>+{elevation.ascentM} <span className="text-[11px] font-normal text-muted">m</span></> : '—'}
             </div>
           </div>
           <div>
-            <div>{partialElevation ? '已知下降' : '累计下降'}</div>
-            <div data-testid="plan-descent" data-long={measurements.descentM >= 10000} className="tabular-nums">
-              {measurements.profiles.length ? <>{measurements.descentM > 0 && '−'}{measurements.descentM} <span className="text-[11px] font-normal text-muted">m</span></> : '—'}
+            <div>{elevationLabel}下降</div>
+            <div data-testid="plan-descent" data-long={elevation.descentM >= 10000} className="tabular-nums">
+              {elevation.profiles.length ? <>{elevation.descentM > 0 && '−'}{elevation.descentM} <span className="text-[11px] font-normal text-muted">m</span></> : '—'}
             </div>
           </div>
         </div>
@@ -747,7 +750,8 @@ export const PlannerSidebar: React.FC = () => {
                       <button type="button" onClick={() => setPendingInsertLegIndex(legIndex)} aria-label="就近添加途经点"
                         className="rounded underline underline-offset-2 focus-visible:outline">就近加点</button>
                     </div>}
-                    {leg.mode !== 'transfer' && <LegRouteSource leg={measuredLegs[legIndex]} index={legIndex} risks={displayedRisks[legIndex]}>
+                    {leg.mode !== 'transfer' && <LegRouteSource leg={measuredLegs[legIndex]} index={legIndex} risks={displayedRisks[legIndex]}
+                      estimatedAscentM={terrain && terrain[legIndex] !== leg ? elevation.legs[legIndex].ascentM : undefined}>
                       {!leg.isPending && leg.review && (
                         <RouteReviewCard legId={leg.id} review={leg.review} />
                       )}

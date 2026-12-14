@@ -2,7 +2,7 @@ import { fastHaversineMeters } from '@shared/geodesic'
 import { measureCompletedRoutes, normalizeRouteElevations } from '@shared/route-measurements'
 import type { ElevationSample, RouteLeg, RouteRiskSegment } from '@shared/types'
 
-export type ProfilePoint = ElevationSample & { estimated?: true }
+export type ProfilePoint = ElevationSample & { estimated?: true; terrain?: true }
 
 export function steepRiskDetails(risk: Pick<RouteRiskSegment, 'maxGradePct' | 'elevationChangeM'>): string {
   const { maxGradePct, elevationChangeM } = risk
@@ -49,7 +49,7 @@ export function sampleElevationBuckets(
     let bucket = -1, low = 0, high = 0
     for (let i = 0; i < profile.length; i++) {
       const point = profile[i]
-      if (i && point.estimated !== profile[i - 1].estimated) keep.add(i - 1).add(i)
+      if (i && (point.estimated !== profile[i - 1].estimated || point.terrain !== profile[i - 1].terrain)) keep.add(i - 1).add(i)
       const next = Math.floor(point.distanceM * perMeter)
       if (bucket !== next) {
         keep.add(low).add(high)
@@ -89,9 +89,9 @@ function fillGap(points: ProfilePoint[], left: number, right: number) {
 }
 
 /** Reuse measured points. Only the chart owns the estimates, all with unknown grade. */
-export function sampleRouteElevation(legs: RouteLeg[], width: number, distanceM: number, boundaries: number[]) {
+export function sampleRouteElevation(legs: RouteLeg[], width: number, distanceM: number, boundaries: number[], roads?: RouteLeg[]) {
   const measured = measureCompletedRoutes(legs)
-  if (!measured.profiles.length || (!measured.partialElevation && !measured.legs.some(l => l.gradeGaps?.size))) {
+  if (!measured.profiles.length || (!roads && !measured.partialElevation && !measured.legs.some(l => l.gradeGaps?.size))) {
     return sampleElevationBuckets(measured.profiles, width, distanceM, boundaries)
   }
   const normalized = normalizeRouteElevations(legs)
@@ -133,6 +133,8 @@ export function sampleRouteElevation(legs: RouteLeg[], width: number, distanceM:
       } else {
         const source = measured.profiles[profile]
         point = source[sample++]
+        if (roads && roads[legIndex].coordinates[i][2] === undefined) point = { ...point, gradePct: null, terrain: true }
+        else if (prev?.terrain) point = { ...point, gradePct: null }
         if (sample === source.length) { profile++; sample = 0 }
       }
       if (prev && (prev.estimated || point.estimated || measured.legs[legIndex].gradeGaps?.has(i))) {

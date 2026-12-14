@@ -87,6 +87,8 @@ self.onmessage = serveTile(async (url, controller) => {
   if (url.startsWith('dem-shared://')) {
     const { data } = await manager.fetchTile(z, x, y, controller)
     controller.signal.throwIfAborted()
+    // The transferable must not detach the tile shared by the mesh and contours.
+    if (url.endsWith('?heights')) return decoded.get(data)!.data.slice().buffer
     if (!url.endsWith('?shade')) return data.arrayBuffer()
     let image = shading.get(data)
     if (!image) {

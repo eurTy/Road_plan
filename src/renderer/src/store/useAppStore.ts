@@ -187,6 +187,11 @@ export function selectMeasuredLegs(state: Pick<AppState, 'legs' | 'dismissedRisk
   return normalizeRouteElevations(state.legs, state.dismissedRiskKeys)
 }
 
+export function selectTerrainLegs(state: Pick<AppState, 'legs' | 'project' | 'terrainProfile'>) {
+  const view = state.terrainProfile
+  return view && view.source === state.legs && view.zones === state.project?.privacyZones ? view.legs : undefined
+}
+
 interface ToastItem {
   id: string
   message: string
@@ -205,6 +210,7 @@ export interface RouteHit { legId: string; choiceId?: string; active?: boolean }
 export interface ChoicePoint { x: number; y: number }
 
 interface AppState {
+  terrainProfile?: { source: RouteLeg[]; zones: PrivacyZone[]; legs: RouteLeg[] }
   choicePrompt: { hits: RouteHit[]; at?: ChoicePoint } | null
   corridorJobs: Record<string, { key: string; choiceId: string; leg: RouteLeg; revision: number; pins: string }>
   reconstructCorridor: (legId: string, choiceId: string) => Promise<void>
