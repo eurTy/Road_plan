@@ -1,4 +1,4 @@
-# Meridian · 子午线 v1.1.0
+# Meridian · 子午线 v1.1.3
 
 Windows x64 安装版与便携版沿用 RoadPlan Studio 的应用标识和用户数据目录。原有的 `.gpkg` 项目、高德 Key 和离线路网缓存均可继续使用。
 

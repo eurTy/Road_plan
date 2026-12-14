@@ -2,9 +2,9 @@
 
 Windows 桌面端 **二合一骑行路线规划与个人历史足迹重建工作台**，基于 Electron 35 + React 19 + TypeScript + Tailwind CSS v4 + MapLibre GL 构建。
 
-Windows x64 提供便携版和安装版。[已发布版本](https://github.com/eurTy/Road_plan/releases/latest) · [v1.1.0 更新说明](release-notes.zh-CN.md)
+Windows x64 提供便携版和安装版。[已发布版本](https://github.com/eurTy/Road_plan/releases/latest) · [v1.1.3 更新说明](release-notes.zh-CN.md)
 
-## v1.1.0 快速上手
+## v1.1.3 快速上手
 
 - **双主题工作台**　点击左上角的 Meridian 字标可收起侧栏。右上角的月亮或太阳可切换日间与深色主题，应用会记住选择。顶部和右侧工具栏、底部海拔卡片采用透明玻璃样式，深色模式下工具栏文字和图标带轻微黑色描影。
 - **算路与缓存**　每次启动默认在线优先，联网时自动检测并预热 BRouter，失败时回退本地。引擎、耗时和回退原因集中在独立的「算路明细日志」，侧栏只保留路线信息。
@@ -152,7 +152,7 @@ node e2e/app.e2e.mjs --progressive-stress
 node e2e/brouter-preferences.e2e.mjs
 node e2e/brouter-profile-weights.e2e.mjs
 
-# 打包 Windows 单文件便携版（dist/RoadPlan-Studio-1.1.0-Portable.exe）
+# 打包 Windows 单文件便携版（dist/RoadPlan-Studio-1.1.3-Portable.exe）
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win:portable
 
@@ -160,7 +160,7 @@ npm run build:win:portable
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win:dir
 
-# 打包 Windows NSIS 安装程序（dist/RoadPlan-Studio-Setup-1.1.0.exe）和便携版
+# 打包 Windows NSIS 安装程序（dist/RoadPlan-Studio-Setup-1.1.3.exe）和便携版
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win -- --publish never
 ```
