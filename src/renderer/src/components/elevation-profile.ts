@@ -1,4 +1,8 @@
-import type { ElevationSample, RouteRiskSegment } from '@shared/types'
+import { fastHaversineMeters } from '@shared/geodesic'
+import { measureCompletedRoutes, normalizeRouteElevations } from '@shared/route-measurements'
+import type { ElevationSample, RouteLeg, RouteRiskSegment } from '@shared/types'
+
+export type ProfilePoint = ElevationSample & { estimated?: true }
 
 export function steepRiskDetails(risk: Pick<RouteRiskSegment, 'maxGradePct' | 'elevationChangeM'>): string {
   const { maxGradePct, elevationChangeM } = risk
@@ -32,11 +36,11 @@ export function elevationDomain(profiles: ElevationSample[][]) {
 }
 
 export function sampleElevationBuckets(
-  profiles: ElevationSample[][], width: number, distanceM: number, boundaries: number[]
-): (ElevationSample | null)[] {
+  profiles: ProfilePoint[][], width: number, distanceM: number, boundaries: number[]
+): (ProfilePoint | null)[] {
   const perMeter = Math.max(1, Math.floor(width)) / Math.max(1, distanceM)
   const edges = boundaries.slice().sort((a, b) => a - b)
-  const result: (ElevationSample | null)[] = []
+  const result: (ProfilePoint | null)[] = []
   let edge = 0
   for (const profile of profiles) {
     if (!profile.length) continue
@@ -45,6 +49,7 @@ export function sampleElevationBuckets(
     let bucket = -1, low = 0, high = 0
     for (let i = 0; i < profile.length; i++) {
       const point = profile[i]
+      if (i && point.estimated !== profile[i - 1].estimated) keep.add(i - 1).add(i)
       const next = Math.floor(point.distanceM * perMeter)
       if (bucket !== next) {
         keep.add(low).add(high)
@@ -63,4 +68,88 @@ export function sampleElevationBuckets(
     for (const i of [...keep].sort((a, b) => a - b)) result.push(profile[i])
   }
   return result
+}
+
+// Match the slopes at the two shoulders where possible. Limiting the Hermite
+// tangents keeps every estimate between the observed heights, even at a crest.
+function fillGap(points: ProfilePoint[], left: number, right: number) {
+  const a = points[left] ?? points[right], b = points[right] ?? a
+  const span = b.distanceM - a.distanceM, rise = b.ele - a.ele
+  const tangent = (anchor: ProfilePoint, neighbor?: ProfilePoint) => {
+    if (!neighbor || neighbor.estimated || !rise || neighbor.distanceM === anchor.distanceM) return 0
+    const slope = (neighbor.ele - anchor.ele) / (neighbor.distanceM - anchor.distanceM)
+    return Math.max(0, Math.min(2, slope * span / rise))
+  }
+  const start = tangent(a, points[left - 1]), end = tangent(b, points[right + 1])
+  for (let i = left + 1; i < right; i++) {
+    const t = span > 0 ? (points[i].distanceM - a.distanceM) / span : 0
+    const fraction = t * t * (3 - 2 * t) + t * (1 - t) * ((1 - t) * start - t * end)
+    points[i].ele = a.ele + rise * fraction
+  }
+}
+
+/** Reuse measured points. Only the chart owns the estimates, all with unknown grade. */
+export function sampleRouteElevation(legs: RouteLeg[], width: number, distanceM: number, boundaries: number[]) {
+  const measured = measureCompletedRoutes(legs)
+  if (!measured.profiles.length || (!measured.partialElevation && !measured.legs.some(l => l.gradeGaps?.size))) {
+    return sampleElevationBuckets(measured.profiles, width, distanceM, boundaries)
+  }
+  const normalized = normalizeRouteElevations(legs)
+  const profiles: ProfilePoint[][] = []
+  let chain: ProfilePoint[] = []
+  const finish = () => {
+    let left = -1
+    for (let i = 0; i < chain.length; i++) {
+      if (chain[i].estimated) continue
+      if (i > left + 1) fillGap(chain, left, i)
+      left = i
+    }
+    if (left >= 0) {
+      if (left + 1 < chain.length) fillGap(chain, left, chain.length)
+      profiles.push(chain)
+    }
+    chain = []
+  }
+  let profile = 0, sample = 0
+  let previous: typeof measured.ranges[number] | undefined
+  const perMeter = width / Math.max(1, distanceM)
+  for (const range of measured.ranges) {
+    const { legIndex, startIndex, endIndex } = range
+    const line = normalized[legIndex].coordinates, first = line[startIndex]
+    const last = previous && normalized[previous.legIndex].coordinates
+    const tail = last && previous?.endIndex === last.length - 1 ? last.at(-1) : undefined
+    // An omitted part or transfer can share the same chart mileage as its neighbors.
+    const joined = previous && tail && previous.legIndex + 1 === legIndex && !startIndex &&
+      first[0] === tail[0] && first[1] === tail[1] &&
+      (first[2] === tail[2] || first[2] === undefined || tail[2] === undefined)
+    if (!joined) finish()
+    for (let i = startIndex; i <= endIndex; i++) {
+      if (i === startIndex && joined && first[2] === tail?.[2]) continue
+      const [lon, lat, ele] = line[i], prev = chain.at(-1)
+      let point: ProfilePoint
+      if (ele === undefined) {
+        const d = prev ? prev.distanceM + fastHaversineMeters(prev.lon, prev.lat, lon, lat) : range.startM
+        point = { lon, lat, distanceM: d, ele: NaN, gradePct: null, estimated: true }
+      } else {
+        const source = measured.profiles[profile]
+        point = source[sample++]
+        if (sample === source.length) { profile++; sample = 0 }
+      }
+      if (prev && (prev.estimated || point.estimated || measured.legs[legIndex].gradeGaps?.has(i))) {
+        // Use each road edge separately so the map cursor follows bends. Even a
+        // short gap between two known portals needs an interior gray point.
+        const span = point.distanceM - prev.distanceM
+        const steps = Math.max(prev.estimated || point.estimated ? 1 : 2, Math.ceil(span * perMeter / 2))
+        for (let k = 1; k < steps; k++) {
+          const t = k / steps
+          chain.push({ lon: prev.lon + t * (lon - prev.lon), lat: prev.lat + t * (lat - prev.lat),
+            distanceM: prev.distanceM + t * span, ele: NaN, gradePct: null, estimated: true })
+        }
+      }
+      chain.push(point)
+    }
+    previous = range
+  }
+  finish()
+  return sampleElevationBuckets(profiles, width, distanceM, boundaries)
 }

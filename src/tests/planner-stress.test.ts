@@ -905,6 +905,34 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     expect(useAppStore.getState().waypoints[3].nextMode).toBe('cycle-main')
   })
 
+  it('does not turn an inserted waypoint into another height observation on a sparse DEM spike', async () => {
+    const store = useAppStore.getState()
+    const at = (m: number) => 10 + m * 180 / (6371008.8 * Math.PI)
+    const coordinates: Coord[] = [[0, 511.5], [83.8, 526], [605.2, 598.5], [882, 611.75],
+      [1223.9, 513.25], [1260.5, 506], [1450.2, 488.75]].map(([m, z]) => [at(m), 0, z])
+    await store.addWaypoint(at(0), 0)
+    await store.addWaypoint(at(1450.2), 0)
+    const [leg] = useAppStore.getState().legs
+    useAppStore.setState({ legs: [{ ...leg, coordinates, parts: [
+      { source: 'local-brouter', startIndex: 0, endIndex: coordinates.length - 1 }
+    ] }] })
+    const verify = () => {
+      const plan = store.getRoutePlan()
+      expect(plan.totalAscentM).toBe(0)
+      expect(plan.legs.flatMap(l => l.risks?.filter(r => r.kind === 'steep'))).toEqual([])
+    }
+    verify()
+    await store.insertWaypointAtLeg(0, at(1052.95), 0)
+    expect(useAppStore.getState().legs).toHaveLength(2)
+    expect(store.getRoutePlan().legs[0].coordinates.at(-1)).toHaveLength(2)
+    verify()
+    expect(store.mergeLegs(0, 1)).toBe(true)
+    verify()
+    store.undoPlanner()
+    verify()
+    expect(computeRouteCalls).toBe(1)
+  })
+
   it('preserves unknown approach grades through on-route insertion, merge and undo', async () => {
     const store = useAppStore.getState()
     await store.addWaypoint(10, 0)

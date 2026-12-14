@@ -12,6 +12,7 @@ import path from 'path'
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { computeGeodesicLengthMeters, navigationExportIssue } from '../shared/geo'
 import { IPC } from '../shared/ipc'
+import { resolveAmapKey } from './routing/amap-key'
 import type {
   BRouterStatus,
   Coord,
@@ -362,12 +363,13 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
     return fetchParallelRoadCandidates(bbox)
   })
 
+  ipcMain.handle(IPC.AMAP_DEFAULT_AVAILABLE, () => !!resolveAmapKey())
   ipcMain.handle(IPC.PLACE_REVERSE, async (_ev, point: [number, number], projectPath: string, amapKey?: string) => {
     if (!projectPath || projectPath !== store.getFilePath()) return null
-    return geocoder.resolve(point, amapKey || process.env.AMAP_WEB_SERVICE_KEY)
+    return geocoder.resolve(point, resolveAmapKey(amapKey))
   })
   ipcMain.handle(IPC.PLACE_SEARCH, async (_ev, query: string, options) => {
-    return searchPlaces(query, options)
+    return searchPlaces(query, { ...options, amapKey: resolveAmapKey(options?.amapKey) })
   })
 
   ipcMain.handle(

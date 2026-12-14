@@ -222,6 +222,7 @@ interface AppState {
   showLegend: boolean
   showElevationDrawer: boolean
   showHeatmapOverlay: boolean
+  showContours: boolean
   showRouteAlternatives: boolean
 
   // Project GeoPackage state
@@ -274,7 +275,7 @@ interface AppState {
   setBasemapId: (id: BasemapId) => void
   setCustomTileUrl: (url: string) => void
   setHeatmapTileUrl: (url: string) => void
-  toggleLayer: (key: 'showOfficialFootprints' | 'showDraftLayer' | 'showRawTracks' | 'showPrivacyZones' | 'showLegend' | 'showElevationDrawer' | 'showHeatmapOverlay' | 'showRouteAlternatives') => void
+  toggleLayer: (key: 'showOfficialFootprints' | 'showDraftLayer' | 'showRawTracks' | 'showPrivacyZones' | 'showLegend' | 'showElevationDrawer' | 'showHeatmapOverlay' | 'showContours' | 'showRouteAlternatives') => void
   setActiveModal: (modal: AppState['activeModal'], coverageLegId?: string) => void
   setProject: (project: ProjectStatePayload) => void
   addImportedTracks: (tracks: ParsedTrack[]) => void
@@ -1581,6 +1582,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   showLegend: true,
   showElevationDrawer: true,
   showHeatmapOverlay: false,
+  showContours: getStorage()?.getItem('meridian_contours') !== '0',
   showRouteAlternatives: true,
   choicePrompt: null,
   corridorJobs: {},
@@ -1645,7 +1647,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     set({ heatmapTileUrl })
   },
-  toggleLayer: (key) => set((s) => ({ [key]: !s[key] })),
+  toggleLayer: (key) => set((s) => {
+    const visible = !s[key]
+    if (key === 'showContours') {
+      try { getStorage()?.setItem('meridian_contours', visible ? '1' : '0') } catch {}
+    }
+    return { [key]: visible }
+  }),
   setActiveModal: (activeModal, coverageLegId) => set({ activeModal, coverageLegId }),
   setProject: (project) => {
     const previous = get().project
@@ -2341,7 +2349,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       return null
     }
     const snap = createSnapshot(s)
-    const existingLeg = s.legs[legIndex]
+    const existingLeg = normalizeRouteElevations(s.legs)[legIndex]
     const mode = existingLeg.requestedMode ?? existingLeg.mode
     cancelLegJob(existingLeg.id)
 
@@ -2376,7 +2384,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const { segmentEndIndex, fraction } = projection
       const splitIdx = fraction === 0 ? segmentEndIndex - 1 : segmentEndIndex
       const splitPt = fraction === 0 || fraction === 1 ? coords[splitIdx]
-        : unknownGradeEdges(existingLeg.parts)?.has(splitIdx) ? [projection.snappedLon, projection.snappedLat] as Coord
+        : measureCompletedRoutes(s.legs).legs[legIndex].gradeGaps?.has(splitIdx) ? [projection.snappedLon, projection.snappedLat] as Coord
         : interpolateRouteCoordinate(coords[splitIdx - 1], coords[splitIdx], fraction)
       const sampledLeg = fraction > 0 && fraction < 1 ? {
         ...existingLeg,

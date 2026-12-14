@@ -14,6 +14,7 @@ ipcRenderer.on(IPC.ROUTE_PROGRESS, (_event, payload: { requestKey: string; stage
 })
 
 const api: RoadPlanAPI = {
+  offlineRouting: process.argv.includes('--offline-routing'),
   ...(process.platform === 'win32' ? {
     windowAction: (action) => ipcRenderer.send(IPC.WINDOW_ACTION, action),
     onWindowState: (listener) => {
@@ -75,6 +76,7 @@ const api: RoadPlanAPI = {
   fetchRoadCandidates: (bbox) => ipcRenderer.invoke(IPC.ROUTE_ROAD_CANDIDATES, bbox),
   reversePlace: (point, projectPath, amapKey) => ipcRenderer.invoke(IPC.PLACE_REVERSE, point, projectPath, amapKey),
   searchPlace: (query, options) => ipcRenderer.invoke(IPC.PLACE_SEARCH, query, options),
+  hasDefaultAmapKey: () => ipcRenderer.invoke(IPC.AMAP_DEFAULT_AVAILABLE),
   openStravaHeatmapWindow: (view) => ipcRenderer.invoke(IPC.STRAVA_OPEN_HEATMAP, view),
 
   getLocalRoutingStatus: () => ipcRenderer.invoke(IPC.LOCAL_ROUTING_STATUS),

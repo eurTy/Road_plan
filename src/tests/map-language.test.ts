@@ -38,6 +38,7 @@ describe('Map Style Validation & Global Bilingual Localization Rules', () => {
       const layerIds = new Set(style.layers.map((l) => l.id))
       if (id === 'cyclosm') {
         expect(layerIds.has('terrain-hillshade')).toBe(true)
+        expect(style.sources['terrain-dem']).toMatchObject({ tiles: [demUrl + '?shade'] })
         expect(layerIds.has('contour-lines')).toBe(true)
         expect(layerIds.has('contour-labels')).toBe(true)
         const hillshadeIdx = style.layers.findIndex((l) => l.id === 'terrain-hillshade')
@@ -79,6 +80,18 @@ describe('Map Style Validation & Global Bilingual Localization Rules', () => {
       expect(label.value.evaluate({ zoom: 14 }, line)).toBe(`${ele} m`)
     }
   })
+
+  it.each([[undefined, 'visible'], [false, 'none'], [true, 'visible']] as const)(
+    'uses clear CyclOSM contour defaults and respects the saved preference %s', (showContours, visibility) => {
+      const { layers } = buildUnifiedMapStyle({
+        initialBasemapId: 'cyclosm', customTileUrl: '', heatmapTileUrl: '', showHeatmapOverlay: false,
+        contourTilesUrl: 'dem-contour://{z}/{x}/{y}', showContours
+      })
+      for (const id of ['contour-lines', 'contour-labels']) {
+        const layer = layers.find(item => item.id === id)
+        expect(layer && 'layout' in layer && layer.layout?.visibility).toBe(visibility)
+      }
+    })
 
   it('classifies China vs foreign cities accurately in CHINA_LABEL_POLYGON', () => {
     const insideChina: [string, number, number][] = [

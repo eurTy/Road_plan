@@ -1,10 +1,85 @@
 import { describe, expect, it } from 'vitest'
-import { elevationDomain, sampleElevationBuckets, steepRiskDetails } from '../renderer/src/components/elevation-profile'
-import type { ElevationSample, RouteRiskSegment } from '../shared/types'
+import { elevationDomain, sampleElevationBuckets, sampleRouteElevation, steepRiskDetails } from '../renderer/src/components/elevation-profile'
+import { computeGeodesicLengthMeters } from '../shared/geo'
+import { measureCompletedRoutes, normalizeRouteElevations } from '../shared/route-measurements'
+import type { Coord, ElevationSample, RouteLeg, RouteRiskSegment } from '../shared/types'
 
 function sample(distanceM: number, ele: number): ElevationSample {
   return { ele, distanceM, gradePct: null, lon: 0, lat: 0 }
 }
+
+describe('display-only elevation estimates', () => {
+  const at = (m: number, z?: number): Coord => {
+    const lon = m * 180 / (6371008.8 * Math.PI)
+    return z === undefined ? [lon, 0] : [lon, 0, z]
+  }
+  const leg = (...coordinates: Coord[]): RouteLeg => ({
+    id: 'test', fromIndex: 0, toIndex: 1, mode: 'cycle-main', coordinates,
+    distanceM: Math.round(computeGeodesicLengthMeters(coordinates)), ascentM: 0, descentM: 0
+  })
+  const plot = (legs: RouteLeg[], width = 600) =>
+    sampleRouteElevation(legs, width, measureCompletedRoutes(legs).distanceM, [])
+
+  it('smooths by distance, preserving trusted heights, grade and measured gains across a waypoint', () => {
+    const legs = [leg(at(0, 18), at(100, 20), at(150)), leg(at(150), at(300, 40), at(400, 42))]
+    const measurements = measureCompletedRoutes(legs), before = structuredClone(measurements)
+    const out = plot(legs)
+    expect(out).not.toContain(null)
+    expect(out.find(p => Math.abs(p!.distanceM - 150) < 1e-5)!.ele).toBeCloseTo(23.5)
+    expect(out.filter(p => p!.estimated).every(p => p!.gradePct === null && p!.ele >= 20 && p!.ele <= 40)).toBe(true)
+    expect(out.filter(p => !p!.estimated)).toEqual(measurements.profiles.flat())
+    expect(measurements).toEqual(before)
+    expect(measurements.ascentM).toBe(4)
+    expect(normalizeRouteElevations(legs).flatMap(l => l.risks)).toEqual([])
+    expect(legs[0].coordinates.at(-1)).toHaveLength(2)
+  })
+
+  it('follows each road edge around a bend without overshooting at a change of slope', () => {
+    const route = leg([0, 0, 40], [.001, 0, 45], [.001, .001], [.003, .001, 10], [.004, .001, 15])
+    const gray = plot([route]).filter(p => p?.estimated)
+    expect(gray.some(p => p!.lon === .001 && p!.lat === .001)).toBe(true)
+    expect(gray.every(p => p!.lon === .001 || p!.lat === .001)).toBe(true)
+    expect(gray.every((p, i) => p!.ele >= 10 && p!.ele <= (i ? gray[i - 1]!.ele : 45))).toBe(true)
+  })
+
+  it('keeps both portals and a gray interior point even inside one pixel', () => {
+    const route = leg(at(0, 10), at(100, 12), at(104, 30), at(200, 33))
+    route.parts = [
+      { startIndex: 0, endIndex: 1, source: 'local-brouter' },
+      { startIndex: 1, endIndex: 2, source: 'local-brouter', gradeUnknown: true },
+      { startIndex: 2, endIndex: 3, source: 'local-brouter' }
+    ]
+    const out = plot([route], 1)
+    expect(out.map(p => p?.estimated ? 'gray' : p?.ele)).toEqual([10, 12, 'gray', 30, 33])
+    expect(plot([leg(at(0, 0), at(300, 64.8))]).some(p => p?.estimated)).toBe(true)
+  })
+
+  it('extends one known height at either end without turning it into zero grade', () => {
+    const out = plot([leg(at(0), at(100, -12), at(200))])
+    expect(out.every(p => p?.ele === -12 && p.gradePct === null)).toBe(true)
+    expect(out[0]).toMatchObject({ estimated: true, distanceM: 0 })
+    expect(out.at(-1)!.distanceM).toBeCloseTo(200)
+    expect(out.at(-1)!.estimated).toBe(true)
+    expect(plot([leg(at(0), at(200))])).toEqual([])
+  })
+
+  it('never connects disconnected roads, omitted parts, or the two ends of a transfer', () => {
+    const a = leg(at(0, 10), at(100)), b = leg(at(200), at(300, 60))
+    const omitted = leg(...a.coordinates, ...b.coordinates)
+    omitted.parts = [
+      { startIndex: 0, endIndex: 1, source: 'local-brouter' },
+      { startIndex: 1, endIndex: 2, source: 'direct' },
+      { startIndex: 2, endIndex: 3, source: 'local-brouter' }
+    ]
+    const transfer: RouteLeg = { ...leg(at(100), at(100)), mode: 'transfer' }
+    for (const route of [[a, b], [omitted], [a, transfer, leg(at(100), at(200, 60))]]) {
+      const out = plot(route), split = out.indexOf(null)
+      expect(split).toBeGreaterThan(0)
+      expect(out.slice(0, split).every(p => p?.ele === 10)).toBe(true)
+      expect(out.slice(split + 1).every(p => p?.ele === 60)).toBe(true)
+    }
+  })
+})
 
 describe('elevation display range', () => {
   it.each([[-1, 350], [-6, 1320], [-430, -120], [1700, 2500]])('fits %d to %d m without expanding to distant ticks', (low, high) => {

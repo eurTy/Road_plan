@@ -95,6 +95,7 @@ function createWindow(): void {
     backgroundColor: '#1e1f22',
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
+      ...(process.argv.includes('--offline-routing') ? { additionalArguments: ['--offline-routing'] } : {}),
       ...(hiddenFixture ? { backgroundThrottling: false } : {}),
       contextIsolation: true,
       nodeIntegration: false,

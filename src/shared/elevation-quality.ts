@@ -59,9 +59,56 @@ function extremeSlope(line: readonly Coord[], d: Float64Array, a: number, b: num
   return false
 }
 
-export function cleanElevations(coords: readonly Coord[], unknown?: GradeEdges,
-  protectedEdges = unknown?.protectedEdges, d = alongTrack(coords)): Coord[] {
+// Several windows inside a long edge still represent only two observations.
+// Look for independent support on either side before trusting an extreme grade.
+function unsupportedGrade(line: readonly Coord[], d: Float64Array, i: number, start: number, end: number) {
+  const length = d[i] - d[i - 1]
+  if (Math.round(length) < 200) return false
+  const slope = (line[i][2]! - line[i - 1][2]!) / length
+  if (Math.abs(slope) <= .20) return false
+  for (const step of [-1, 1]) {
+    const anchor = step < 0 ? i - 1 : i
+    for (let j = anchor + step; j >= start && j <= end; j += step) {
+      const span = d[j] - d[anchor]
+      const change = line[j][2]! - line[anchor][2]!
+      if (Math.abs(span) < 20 || (Math.abs(span) < 50 && Math.abs(change) < 5)) continue
+      const ratio = change / span / slope
+      if (ratio >= .75 && ratio <= 1 / .75) return false
+      break
+    }
+  }
+  return true
+}
+
+function sparseExcursion(line: readonly Coord[], d: Float64Array, a: number, peak: number, b: number,
+  unsupported: ReadonlySet<number>) {
+  const [x, y] = line[a], [u, v] = line[b]
+  if (fastHaversineMeters(x, y, u, v) < .9 * (d[b] - d[a])) return false
+  let sparseLeft = 0, sparseRight = 0, dominant = false
+  let leftError = 0, rightError = 0
+  for (let j = a + 1; j <= b; j++) {
+    const anchor = j <= peak ? a : b
+    const relief = line[peak][2]! - line[anchor][2]!
+    const expected = line[anchor][2]! + relief * (d[j] - d[anchor]) / (d[peak] - d[anchor])
+    const error = Math.abs((line[j][2]! - expected) / relief)
+    if (j <= peak) leftError = Math.max(leftError, error)
+    else rightError = Math.max(rightError, error)
+    const span = d[j] - d[j - 1]
+    if (span < 100) continue
+    if (j <= peak) sparseLeft += span
+    else sparseRight += span
+    if (unsupported.has(j) && Math.abs(line[j][2]! - line[j - 1][2]!) >= .6 * Math.abs(relief)) dominant = true
+  }
+  // Never erase a regular ramp on either side just because the opposite
+  // side has poor coverage. Require inconsistent observations on both sides.
+  return dominant && Math.min(leftError, rightError) > .1 &&
+    sparseLeft >= .5 * (d[peak] - d[a]) && sparseRight >= .5 * (d[b] - d[peak])
+}
+
+export function assessElevations(coords: readonly Coord[], unknown?: GradeEdges,
+  protectedEdges = unknown?.protectedEdges, d = alongTrack(coords)) {
   let line = coords as Coord[]
+  let unsupported: Set<number> | undefined
   function replace(i: number, z?: number) {
     if (line === coords) line = coords.slice()
     const [lon, lat] = coords[i]
@@ -84,15 +131,21 @@ export function cleanElevations(coords: readonly Coord[], unknown?: GradeEdges,
         replace(i, left + right > 0 ? a + (b - a) * left / (left + right) : a)
       }
     }
-    // Search both shoulders of a short excursion. A steep edge alone is never grounds for removal.
+    for (let i = start + 1; i <= end; i++) {
+      if (!unsupportedGrade(line, d, i, start, end)) continue
+      unsupported ??= new Set<number>()
+      unsupported.add(i)
+    }
+    // An uncorroborated edge by itself only breaks grade windows. Discard heights
+    // only for a return to the same baseline with independent evidence of a spike.
     for (let i = start + 1; i < end; i++) {
       const z = line[i][2]!
       if (z === undefined || line[i - 1][2] === undefined) continue
       const sign = Math.sign(z - line[i - 1][2]!)
       if (!sign || sign * (line[i + 1][2]! - z) > 0) continue
-      const shoulder = (step: number) => {
+      const shoulder = (step: number, span: number) => {
         let best = i
-        for (let j = i + step; j >= start && j <= end && Math.abs(d[j] - d[i]) <= 400; j += step) {
+        for (let j = i + step; j >= start && j <= end && Math.abs(d[j] - d[i]) <= span; j += step) {
           const h = line[j][2]
           if (h === undefined) break
           const change = sign * (line[best][2]! - h)
@@ -102,15 +155,30 @@ export function cleanElevations(coords: readonly Coord[], unknown?: GradeEdges,
         }
         return best
       }
-      const a = shoulder(-1), b = shoulder(1)
-      if (b - a < 3 || a === i || b === i) continue
-      const left = line[a][2]!, right = line[b][2]!
-      const prominence = Math.min(sign * (z - left), sign * (z - right))
-      if (prominence < 18 || Math.abs(left - right) > Math.max(6, .35 * prominence) ||
-          !extremeSlope(line, d, a, b)) continue
+      const excursion = (a: number, b: number, wide: boolean) => {
+        if (b - a < 3 || a === i || b === i) return false
+        const left = line[a][2]!, right = line[b][2]!
+        const prominence = Math.min(sign * (z - left), sign * (z - right))
+        if (prominence < (wide ? 40 : 18) || Math.abs(left - right) > Math.max(6, .35 * prominence)) return false
+        return wide ? sparseExcursion(line, d, a, i, b, unsupported!) : extremeSlope(line, d, a, b)
+      }
+      let a = shoulder(-1, 400), b = shoulder(1, 400)
+      if (!excursion(a, b, false)) {
+        // Pay for the wider shoulder search only at an unsupported edge.
+        if (!unsupported?.has(i) && !unsupported?.has(i + 1)) continue
+        a = shoulder(-1, 1500)
+        b = shoulder(1, 1500)
+        if (!excursion(a, b, true)) continue
+      }
       for (let j = a + 1; j < b; j++) replace(j)
       i = b
     }
   }
-  return line
+  if (unsupported && unknown) for (const edge of unknown) unsupported.add(edge)
+  return { line, d, unknown, gradeGaps: unsupported ?? unknown }
+}
+
+export function cleanElevations(coords: readonly Coord[], unknown?: GradeEdges,
+  protectedEdges = unknown?.protectedEdges, d = alongTrack(coords)): Coord[] {
+  return assessElevations(coords, unknown, protectedEdges, d).line
 }

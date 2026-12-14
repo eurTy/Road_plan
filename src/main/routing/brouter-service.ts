@@ -12,6 +12,7 @@ import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import { promisify } from 'util'
+import { resolveAmapKey } from './amap-key'
 import JSZip from 'jszip'
 import { booleanIntersects, lineString, polygon } from '@turf/turf'
 import {
@@ -1783,7 +1784,7 @@ export class BRouterService {
       attempts: []
     }
     opts.onlineAllowed = onlineAllowed
-    const amapKey = (opts.amapReviewKey || process.env.AMAP_WEB_SERVICE_KEY)?.trim()
+    const amapKey = resolveAmapKey(opts.amapReviewKey)
     const amapAvailable = Boolean(onlineAllowed && amapKey && waypoints.every(isMainlandPoint))
     const requestKey = opts.requestKey ?? Symbol()
     this.cancelPreview()
@@ -2176,10 +2177,10 @@ export class BRouterService {
     const nationalCandidate = opts.phase !== 'first' && mayCompare && mode === 'cycle-main' && this.nationalRoads && !this.offlineOnly &&
       opts.onlineAllowed !== false && waypoints.every(isMainlandPoint) && !zones?.some((zone) => zone.enabled)
       ? this.preferNationalRoad(frozen, base, { ...opts, reserveEndpoints: !!opts.onlineBase &&
-          !!(opts.amapReviewKey || process.env.AMAP_WEB_SERVICE_KEY)?.trim() && unmarkedCrossings(base).length > 0 }, zones, signal) : undefined
+          !!resolveAmapKey(opts.amapReviewKey) && unmarkedCrossings(base).length > 0 }, zones, signal) : undefined
     const compareMain = () => {
       if (mode === 'cycle-main' || !mayCompare || signal.aborted) return
-      const reserve = opts.onlineBase && (tunnels.length || (opts.amapReviewKey || process.env.AMAP_WEB_SERVICE_KEY)?.trim()) ? 2 : 0
+      const reserve = opts.onlineBase && (tunnels.length || resolveAmapKey(opts.amapReviewKey)) ? 2 : 0
       if (opts.onlineBase && (opts.publicGraphs?.remaining ?? 0) <= reserve) return
       return timed(opts.timings, 'strategySolveMs', () => this.routeWithChunking(frozen, 'cycle-main', signal, false,
         { ...opts, background: true, reserveEndpoints: !!reserve }, zones))
@@ -2325,7 +2326,7 @@ export class BRouterService {
     const prohibitedRoads = new Set<Coord[]>()
     const conditionalRoads = new Set<Coord[]>()
     const providersAllowed = options.phase !== 'first' && !this.offlineOnly && options.onlineAllowed !== false
-    const canReviewUnmarked = providersAllowed && Boolean((options.amapReviewKey || process.env.AMAP_WEB_SERVICE_KEY)?.trim())
+    const canReviewUnmarked = providersAllowed && Boolean(resolveAmapKey(options.amapReviewKey))
     let advisoryReviews = 0
     const retainProhibitions = (route: RouteSpanResult) => {
       for (const risk of route.risks ?? []) if (risk.access === 'prohibited') prohibitedRoads.add(risk.coordinates)
@@ -2525,7 +2526,7 @@ export class BRouterService {
     let recommendations = 0
     let processed = 0, reviewIndex = 0, triedNogos = -1, triedMatchedProfile = false
     if (stops && anchors && (this.isResolvedRoute(base) || this.isResolvedRoute(original))) {
-      const amapKey = options.amapReviewKey || process.env.AMAP_WEB_SERVICE_KEY
+      const amapKey = resolveAmapKey(options.amapReviewKey)
       const endpointChecks = new Map<string, Promise<{ provider: RouteReviewOption[]; choices: RouteReviewOption[]; amapCheck: RouteReview['amapCheck'] }>>()
       // One unambiguous dispute spanning both pins has the same lookup intent
       // even when the graph snapped the pins a few metres along the approaches.
@@ -3080,7 +3081,7 @@ export class BRouterService {
       add(makeOption('current', mode, window.coordinates))
     }
 
-    const key = options.amapReviewKey || process.env.AMAP_WEB_SERVICE_KEY
+    const key = resolveAmapKey(options.amapReviewKey)
     const verify = () => verifyAmapCycling(window, mode, choices, key, signal, providerPaths, bypassedPortions,
       undefined, this.native, options.providerQueryCache, !localChoices)
     const amapCheck: RouteReview['amapCheck'] = options.phase === 'first' || this.offlineOnly || options.onlineAllowed === false

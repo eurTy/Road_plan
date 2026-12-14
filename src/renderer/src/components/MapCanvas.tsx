@@ -11,7 +11,9 @@ import React, { useEffect, useRef, useState } from 'react'
 import { X } from 'lucide-react'
 import * as maplibregl from 'maplibre-gl'
 import maplibreWorkerCode from 'maplibre-gl/dist/maplibre-gl-worker.mjs?raw'
-import mlcontour from 'maplibre-contour'
+import { lowReliefUrl } from '@shared/contour-quality'
+import TerrainWorker from './terrain.worker?worker&inline'
+import { requestTile, serveTile } from './terrain-channel'
 import { TerraDraw, TerraDrawLineStringMode, TerraDrawPolygonMode } from 'terra-draw'
 import { TerraDrawMapLibreGLAdapter } from 'terra-draw-maplibre-gl-adapter'
 import { gcj02ToWgs84Coord, transformGeoJSONForDisplay, transformLineCoordsForDisplay, wgs84ToGcj02Coord } from '@shared/coords'
@@ -46,7 +48,9 @@ import { routeChoiceAt, draggedPastThreshold, DRAG_THRESHOLD_PX } from './route-
 import { RouteChoicePrompt } from './RouteChoicePrompt'
 import { movablePanel } from './movable-panel'
 import { steepRiskDetails } from './elevation-profile'
-import { watchMapActivity } from './map-activity'
+import { mountTerrain, saveCamera, savedCamera, terrainRestriction, terrainTileAllowed } from './terrain-view'
+import { cachedTerrainTile } from './terrain-cache'
+import { attachMapProgress } from './map-tile-progress'
 
 interface CueEditorState {
   x: number
@@ -101,41 +105,64 @@ let workerInitialized = false
 let contourTilesUrl: string | undefined
 let demTilesUrl: string | undefined
 
+function checkTerrainRequest(url: string, neighbours: boolean) {
+  if (window.roadplan.offlineRouting || !terrainTileAllowed(url, useAppStore.getState().project?.privacyZones, neighbours)) {
+    throw new DOMException('AbortError', 'AbortError')
+  }
+}
+
 function ensureMapLibreWorker(): void {
   if (workerInitialized) return
   const blob = new Blob([maplibreWorkerCode], { type: 'text/javascript' })
   maplibregl.setWorkerUrl(URL.createObjectURL(blob))
-  const demSource = new mlcontour.DemSource({
-    url: 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png',
-    encoding: 'terrarium',
-    maxzoom: 15,
-    worker: true,
-    cacheSize: 100,
-    timeoutMs: 12000
-  })
-  demSource.setupMaplibre(maplibregl as unknown as Parameters<typeof demSource.setupMaplibre>[0])
-  contourTilesUrl = demSource.contourProtocolUrl({
-    multiplier: 1,
-    thresholds: {
-      10: [100, 500],
-      11: [50, 200],
-      12: [20, 100],
-      13: [10, 50],
-      14: [10, 50],
-      15: [10, 50]
-    },
-    elevationKey: 'ele',
-    levelKey: 'level',
-    contourLayer: 'contours'
-  })
-  demTilesUrl = demSource.sharedDemProtocolUrl
   workerInitialized = true
+  if (window.roadplan.offlineRouting) return
+  const worker = new TerrainWorker()
+  const send = (url: string, port: MessagePort) => worker.postMessage(url, [port])
+  worker.onmessage = serveTile(async (url, controller) => {
+    const tile = /^dem-shared:\/\/(\d+\/\d+\/\d+)$/.exec(url)
+    if (!tile) throw new Error('地形瓦片地址错误')
+    const result = await cachedTerrainTile(url, controller.signal, () => checkTerrainRequest(url, false), async signal => {
+      const response = await fetch('https://s3.amazonaws.com/elevation-tiles-prod/terrarium/' + tile[1] + '.png',
+        { signal })
+      if (!response.ok) throw new Error('地形数据暂不可用')
+      return { data: await response.arrayBuffer(), cacheControl: response.headers.get('cache-control') }
+    })
+    return result.data
+  })
+  const load = async (url: string, signal: AbortSignal, neighbours: boolean) => {
+    checkTerrainRequest(url, neighbours)
+    const data = await requestTile(send, url, signal)
+    checkTerrainRequest(url, neighbours)
+    return { data }
+  }
+  demTilesUrl = 'dem-shared://{z}/{x}/{y}'
+  maplibregl.addProtocol('dem-shared', (req, controller) => load(req.url, controller.signal, false))
+  // Invalidate derived contours only. Reuse previously downloaded source DEMs.
+  contourTilesUrl = 'dem-contour://{z}/{x}/{y}?surface=5'
+  const detailTemplate = contourTilesUrl + '&detail'
+  maplibregl.addProtocol('dem-contour', async (req, { signal }) => {
+    const read = (url: string) =>
+      cachedTerrainTile(url, signal, () => checkTerrainRequest(url, true), () => load(url, signal, true))
+    const normal = await read(req.url)
+    const detail = lowReliefUrl(req.url, normal.data, detailTemplate)
+    return detail ? read(detail) : normal
+  })
 }
 
-export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitialFrame }) => {
+interface MapCanvasProps {
+  onInitialFrame?: () => void
+  terrainContours: boolean
+  onTerrainChange: (active: boolean) => void
+}
+
+export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainContours, onTerrainChange }) => {
   const containerRef = useRef<HTMLDivElement | null>(null)
-  const progressRef = useRef<HTMLDivElement | null>(null)
   const mapRef = useRef<maplibregl.Map | null>(null)
+  const terrainRef = useRef<ReturnType<typeof mountTerrain> | null>(null)
+  const terrainContoursRef = useRef(terrainContours)
+  const leaveTerrainRef = useRef<(() => void) | null>(null)
+  const restoreCameraRef = useRef<(() => void) | null>(null)
   const waypointMarkersRef = useRef<Map<string, WaypointMarkerEntry>>(new Map())
   const cueMarkersRef = useRef<maplibregl.Marker[]>([])
   const nogoMarkersRef = useRef<maplibregl.Marker[]>([])
@@ -246,9 +273,15 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
   const showRawTracks = useAppStore((s) => s.showRawTracks)
   const showPrivacyZones = useAppStore((s) => s.showPrivacyZones)
   const showHeatmapOverlay = useAppStore((s) => s.showHeatmapOverlay)
+  const showContours = useAppStore((s) => s.showContours)
   const isDrawingFreehand = useAppStore((s) => s.isDrawingFreehand)
   const isDrawingPrivacyPolygon = useAppStore((s) => s.isDrawingPrivacyPolygon)
   const pendingInsertLegIndex = useAppStore((s) => s.pendingInsertLegIndex)
+
+  useEffect(() => {
+    terrainContoursRef.current = terrainContours
+    terrainRef.current?.setContours(terrainContours)
+  }, [terrainContours])
 
   // Initialize MapLibre GL map once with rich localized style and non-blocking event handlers
   useEffect(() => {
@@ -261,6 +294,7 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
       customTileUrl: initState.customTileUrl,
       heatmapTileUrl: initState.heatmapTileUrl,
       showHeatmapOverlay: initState.showHeatmapOverlay,
+      showContours: initState.showContours,
       contourTilesUrl,
       demTilesUrl
     })
@@ -279,7 +313,6 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
       attributionControl: { compact: true }
     })
 
-    const stopActivity = watchMapActivity(map, progressRef.current!)
     map.getCanvas().addEventListener('webglcontextlost', (e) => {
       e.preventDefault()
       useAppStore.getState().pushToast('地图 WebGL 上下文短暂中断，正在尝试恢复...', 'warning')
@@ -303,21 +336,110 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
     map.addControl(new maplibregl.ScaleControl({ maxWidth: 120, unit: 'metric' }), 'bottom-right')
     const canvas = map.getCanvas()
     const compass = map.getContainer().querySelector<HTMLButtonElement>('.maplibregl-ctrl-compass')
+    const terrainButton = document.createElement('button')
+    const viewGroup = document.createElement('div')
+    viewGroup.className = 'maplibregl-ctrl maplibregl-ctrl-group top-down-control'
+    viewGroup.append(terrainButton)
+    const progress = attachMapProgress(map, viewGroup)
+    let activePath: string | undefined
+    let meshReady = false
+    const terrainLabel = (active: boolean) => {
+      progress.reset()
+      terrainButton.textContent = active ? '2D' : '3D'
+      terrainButton.title = active ? '俯视（U）' : '开启 3D 地形'
+      terrainButton.setAttribute('aria-label', terrainButton.title)
+      terrainButton.setAttribute('aria-pressed', String(active))
+      onTerrainChange(active)
+    }
+    const returnToPlane = () => {
+      if (terrainRef.current) {
+        terrainRef.current.destroy()
+        terrainRef.current = null
+        terrainLabel(false)
+      }
+      map.setPitch(0)
+    }
+    leaveTerrainRef.current = returnToPlane
+    const unavailable = (reason: string) => {
+      returnToPlane()
+      useAppStore.getState().pushToast(reason, 'warning')
+    }
+    const restriction = (center = map.getCenter().wrap().toArray(), basemap = useAppStore.getState().basemapId) => {
+      const st = useAppStore.getState()
+      return terrainRestriction(basemap, !!window.roadplan.offlineRouting || !navigator.onLine,
+        st.project?.privacyZones, center, st.waypoints, st.legs)
+    }
+    const rememberCamera = () => {
+      const st = useAppStore.getState()
+      if (!activePath || activePath !== st.project?.filePath || appliedBasemapRef.current !== st.basemapId ||
+          !styleLoadedRef.current || (terrainRef.current && !meshReady)) return
+      const center = map.getCenter().wrap().toArray()
+      if (restriction(center)) return
+      saveCamera(activePath, { center, basemap: st.basemapId, zoom: map.getZoom(), bearing: map.getBearing(),
+        pitch: map.getPitch(), terrain: !!terrainRef.current })
+    }
+    const checkTerrain = () => {
+      if (!terrainRef.current) return
+      const reason = restriction()
+      if (reason) unavailable(reason)
+    }
+    const stopWatching = useAppStore.subscribe((next, prev) => {
+      if (next.project?.privacyZones !== prev.project?.privacyZones || next.waypoints !== prev.waypoints || next.legs !== prev.legs) {
+        checkTerrain()
+      }
+    })
+    map.on('moveend', checkTerrain)
+    map.on('moveend', rememberCamera)
+    window.addEventListener('pagehide', rememberCamera)
+    window.addEventListener('offline', checkTerrain)
+    const enableTerrain = (restorePitch?: number) => {
+      const reason = restriction()
+      if (reason || !styleLoadedRef.current || !demTilesUrl || !contourTilesUrl) {
+        useAppStore.getState().pushToast(reason ?? '底图正在加载，请稍后再试', 'warning')
+        return
+      }
+      try {
+        meshReady = false
+        terrainRef.current = mountTerrain(map, {
+          dem: demTilesUrl, contours: contourTilesUrl, showContours: terrainContoursRef.current,
+          basemap: useAppStore.getState().basemapId, onFailure: unavailable, restorePitch,
+          onReady: () => { meshReady = true; rememberCamera() }
+        })
+        terrainLabel(true)
+      } catch {
+        unavailable('3D 地形未能启动，已回到二维地图')
+      }
+    }
+    restoreCameraRef.current = () => {
+      const state = useAppStore.getState()
+      const path = state.project?.filePath
+      if (!styleLoadedRef.current || !path) return
+      if (activePath === path) {
+        if (state.basemapId === 'amap-road' || state.basemapId === 'custom') saveCamera(path)
+        else rememberCamera()
+        return
+      }
+      if (terrainRef.current) returnToPlane()
+      const view = savedCamera(path)
+      if (view && !restriction(view.center, view.basemap)) {
+        if (state.basemapId !== view.basemap) return state.setBasemapId(view.basemap)
+        map.jumpTo({ center: view.center, zoom: view.zoom, bearing: view.bearing, pitch: view.terrain ? 0 : view.pitch })
+        if (view.terrain) enableTerrain(view.pitch)
+      }
+      activePath = path
+    }
     if (compass) {
       compass.dataset.testid = 'map-north-up'
       compass.setAttribute('aria-keyshortcuts', 'N')
-      const topDown = document.createElement('button')
-      topDown.type = 'button'
-      topDown.dataset.testid = 'map-top-down'
-      topDown.title = '俯视（U）'
-      topDown.setAttribute('aria-label', topDown.title)
-      topDown.setAttribute('aria-keyshortcuts', 'U')
-      topDown.textContent = '2D'
-      topDown.style.fontWeight = '600'
-      topDown.addEventListener('click', () => map.setPitch(0))
-      const viewGroup = document.createElement('div')
-      viewGroup.className = 'maplibregl-ctrl maplibregl-ctrl-group top-down-control'
-      viewGroup.append(topDown)
+      terrainButton.type = 'button'
+      terrainButton.dataset.testid = 'map-top-down'
+      terrainButton.setAttribute('aria-keyshortcuts', 'U')
+      terrainButton.style.fontWeight = '600'
+      terrainLabel(false)
+      terrainButton.addEventListener('click', () => {
+        if (terrainRef.current) return returnToPlane()
+        enableTerrain()
+      })
       compass.parentElement?.after(viewGroup)
     }
     const viewKey = (event: KeyboardEvent) => {
@@ -328,7 +450,7 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
       if (key !== 'n' && key !== 'u') return
       event.preventDefault()
       if (key === 'n') map.setBearing(0)
-      else map.setPitch(0)
+      else returnToPlane()
     }
     const mapContainer = map.getContainer()
     mapContainer.addEventListener('keydown', viewKey)
@@ -630,9 +752,18 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
 
     mapRef.current = map
     return () => {
-      stopActivity()
       styleLoadedRef.current = false
       appliedBasemapRef.current = null
+      window.removeEventListener('offline', checkTerrain)
+      stopWatching()
+      progress.destroy()
+      map.off('moveend', checkTerrain)
+      map.off('moveend', rememberCamera)
+      window.removeEventListener('pagehide', rememberCamera)
+      restoreCameraRef.current = null
+      terrainRef.current?.destroy()
+      terrainRef.current = null
+      leaveTerrainRef.current = null
       removeDragWatcher()
       mapContainer.removeEventListener('keydown', viewKey)
       controls.forEach(release => release?.())
@@ -663,6 +794,7 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
     const map = mapRef.current
     if (!map) return
     if (appliedBasemapRef.current !== basemapId) {
+      if (terrainRef.current) leaveTerrainRef.current?.()
       appliedBasemapRef.current = basemapId
       styleLoadedRef.current = false
       const st = useAppStore.getState()
@@ -672,6 +804,7 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
           customTileUrl: st.customTileUrl,
           heatmapTileUrl: st.heatmapTileUrl,
           showHeatmapOverlay: st.showHeatmapOverlay,
+          showContours: st.showContours,
           contourTilesUrl,
           demTilesUrl
         })
@@ -687,6 +820,19 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
       }
     }
   }, [basemapId, activeCrs])
+
+  useEffect(() => { restoreCameraRef.current?.() }, [project?.filePath, styleEpoch])
+
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || !styleLoadedRef.current || terrainRef.current || basemapId !== 'cyclosm') return
+    const visibility = showContours ? 'visible' : 'none'
+    for (const id of ['contour-lines', 'contour-labels']) {
+      if (map.getLayer(id) && map.getLayoutProperty(id, 'visibility') !== visibility) {
+        map.setLayoutProperty(id, 'visibility', visibility)
+      }
+    }
+  }, [showContours, basemapId, styleEpoch])
 
   // Toggle heatmap overlay layers immediately without resetting style
   useEffect(() => {
@@ -1581,7 +1727,6 @@ export const MapCanvas: React.FC<{ onInitialFrame?: () => void }> = ({ onInitial
 
   return (
     <div ref={containerRef} className="w-full h-full relative" data-testid="route-map" data-bending={isBending || undefined}>
-      <div ref={progressRef} className="map-activity" data-testid="map-activity" role="progressbar" hidden />
       <MapRouteChoices map={mapRef.current} legs={legs} crs={activeCrs} styleEpoch={styleEpoch}
         enabled={mode === 'planner' && showRouteAlternatives} interactive={!isDrawingFreehand && !isDrawingPrivacyPolygon && !isBending && pendingInsertLegIndex === null} />
 

@@ -190,7 +190,7 @@ async function exerciseBends(app, win, baseline) {
   // The bundled offline graph contains two spurs and a through road near the fixture.
   const actual = []
   for (const [pin, spur] of [
-    [[118.100175, 24.471063], true], [[118.096740, 24.480758], true], [[118.088190, 24.468442], false]
+    [[118.100175, 24.471063], true], [[118.099244, 24.480842], true], [[118.088190, 24.468442], false]
   ]) {
     const stops = [xiamen[0], pin, xiamen[1]]
     const { result: explicit } = await compute(win, stops, 'explicit-stop')
@@ -204,12 +204,22 @@ async function exerciseBends(app, win, baseline) {
     if (spur) assert(explicit.distanceM > edited.distanceM)
     actual.push({ before: explicit.distanceM, after: edited.distanceM, removed: spur })
   }
+  const distant = [xiamen[0], [118.096740, 24.480758], xiamen[1]]
+  const { result: explicit } = await compute(win, distant, 'distant-stop')
+  assert.equal(explicit.source, 'local-brouter')
+  const dragMiss = await win.evaluate(stops => window.roadplan.computeRoute(stops, 'cycle-shortest', {
+    requestKey: 'distant-drag', shapeIndices: [0], dragEdit: true
+  }), distant)
+  assert.equal(dragMiss.routingIssue?.code, 'no-nearby-road')
+  assert.equal(dragMiss.routingIssue?.stop, 2)
+  assert.equal(dragMiss.coordinates.length, 0)
 
   await app.evaluate(({ ipcMain, BrowserWindow }) => {
     BrowserWindow.getAllWindows()[0].webContents.setBackgroundThrottling(false)
     ipcMain.removeHandler('route:compute')
+    globalThis.bendInputs = []
     ipcMain.handle('route:compute', (_, points, mode, options) => {
-      globalThis.bendInput = { points, mode, shapes: options?.shapeIndices ?? [] }
+      globalThis.bendInputs.push({ points, mode, shapes: options?.shapeIndices ?? [] })
       const coordinates = points.map(p => [...p, 30])
       return { source: 'local-brouter', coordinates, distanceM: 1000, ascentM: 0, descentM: 0,
         parts: [{ source: 'local-brouter', startIndex: 0, endIndex: points.length - 1 }] }
@@ -225,10 +235,16 @@ async function exerciseBends(app, win, baseline) {
   const count = async n => {
     await win.waitForFunction(n => document.querySelectorAll('[data-testid="bend-handle"]').length === n, n, { timeout: 4500 })
     assert.equal(await win.locator('[data-waypoint-index]').count(), 2)
-    const input = await app.evaluate(() => globalThis.bendInput)
-    assert.equal(input.points.length, 2 + n)
-    assert.equal(input.shapes.length, n)
-    return input.points
+    // A cache hit restores a previous geometry without making another IPC request.
+    const screen = await win.evaluate(async () => {
+      const data = await window.__roadplanMap.getSource('planner-route').getData()
+      return data.features[0].geometry.coordinates.map(p => p.slice(0, 2))
+    })
+    assert.equal(screen.length, 2 + n)
+    const request = await app.evaluate((_, points) => globalThis.bendInputs.findLast(
+      input => JSON.stringify(input.points) === JSON.stringify(points)), screen)
+    assert.deepEqual(request?.shapes, Array.from({ length: n }, (_, index) => index))
+    return screen
   }
   const onRoad = async (x, y) => win.waitForFunction(([x, y]) => {
     const map = window.__roadplanMap
@@ -296,7 +312,10 @@ try {
         console.log('Offline bend edits', JSON.stringify(report.bends))
       }
       if (!exe && !i && process.argv.includes('--corridor')) {
-        report.corridor = await exerciseCorridor(app, win, result)
+        // Bend editing installs its own compute handler and leaves a plan on the map.
+        report.corridor = report.bends
+          ? await withApp(newProfile(), 'offline', ({ app: freshApp, win: freshWin }) => exerciseCorridor(freshApp, freshWin, result))
+          : await exerciseCorridor(app, win, result)
         console.log('Offline 3D trial', JSON.stringify(report.corridor))
       }
       return { startupMs, ...metrics }

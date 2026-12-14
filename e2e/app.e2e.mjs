@@ -688,6 +688,7 @@ async function main() {
         await clickReviewStops([[9, 49.6], [9.16, 49.6]])
         const bar = win.getByTestId('leg-progress-0')
         await bar.waitFor()
+        assert.equal(await win.getByTestId('map-activity').count(), 0)
         assert.equal(await bar.getAttribute('role'), 'progressbar')
         assert.match(await bar.innerText(), /^\d+%$/)
         assert.equal(parseInt(await bar.innerText()), Number(await bar.getAttribute('aria-valuenow')))
@@ -735,7 +736,7 @@ async function main() {
       await stationary(held)
       await assertIsolated()
       assert.deepEqual(runtimeErrors, [])
-      console.log('E2E PASS: activity bar, hover stationary, press and drag linked to map, release and blur stop tracking', first, hit, dragged)
+      console.log('E2E PASS: per-leg progress, hover stationary, press and drag linked to map, release and blur stop tracking', first, hit, dragged)
       return
     }
     if (process.argv.includes('--long-drag')) {
@@ -1136,9 +1137,29 @@ async function main() {
       return { center: map.getCenter().toArray(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing() }
     })
     const initialCamera = await readCamera()
+    const terrainControl = win.getByTestId('map-top-down')
+    assert.equal(await win.locator('.top-down-control button').count(), 1)
+    const [buttonWidth, buttonHeight] = await terrainControl.evaluate(el => [el.offsetWidth, el.offsetHeight])
+    assert(buttonWidth > 0 && buttonWidth === buttonHeight, 'Terrain progress follows a square button')
+    const corners = await win.getByTestId('terrain-progress').locator('path').evaluate(path => {
+      const length = path.getTotalLength()
+      return [0, 25, 50, 75, 100].map(percent => {
+        const { x, y } = path.getPointAtLength(length * percent / path.pathLength.baseVal)
+        return [Math.round(x), Math.round(y)]
+      })
+    })
+    assert.deepEqual(corners, [[4, 34], [4, 4], [34, 4], [34, 34], [4, 34]],
+      'Map loading traces the button clockwise from its bottom-left corner')
     for (const shortcut of [false, true]) {
       for (const action of ['north', 'top']) {
         await win.evaluate(() => window.__roadplanMap.jumpTo({ bearing: 52, pitch: 43 }))
+        if (action === 'top') {
+          assert.equal(await terrainControl.innerText(), '3D')
+          await terrainControl.click()
+          await win.waitForFunction(() => window.__roadplanMap.getTerrain()?.source === 'terrain-mesh')
+          assert.equal(await terrainControl.innerText(), '2D')
+          assert.equal(await terrainControl.getAttribute('aria-pressed'), 'true')
+        }
         if (shortcut) {
           await canvas.focus()
           await win.keyboard.press(action === 'north' ? 'n' : 'u')
@@ -1150,6 +1171,11 @@ async function main() {
           return !map.isMoving() && Math.abs(action === 'north' ? map.getBearing() : map.getPitch()) < .01
         }, action)
         const observed = await readCamera()
+        if (action === 'top') {
+          assert.equal(await terrainControl.innerText(), '3D')
+          assert.equal(await terrainControl.getAttribute('aria-pressed'), 'false')
+          assert.equal(await win.evaluate(() => !!window.__roadplanMap.getSource('terrain-mesh')), false)
+        }
         assert(Math.abs(action === 'north' ? observed.pitch - 43 : observed.bearing - 52) < .01)
         assert(Math.abs(observed.zoom - initialCamera.zoom) < .001)
         assert(observed.center.every((axis, i) => Math.abs(axis - initialCamera.center[i]) < .000001))
@@ -2017,6 +2043,21 @@ async function main() {
     for (const id of ['cyclosm', 'strava-heatmap', 'esri-sat', 'amap-road', 'custom', 'osm']) {
       await basemapSelect.selectOption(id)
       await win.waitForTimeout(250)
+      if (id === 'cyclosm') {
+        await layerTool.click()
+        const contours = win.getByRole('checkbox', { name: '精简等高线' })
+        assert.equal(await contours.isChecked(), true)
+        for (const visible of [false, true, false]) {
+          await contours.setChecked(visible)
+          await win.waitForFunction(on => {
+            const map = window.__roadplanMap
+            return map.getLayer('terrain-hillshade') &&
+              ['contour-lines', 'contour-labels'].every(key => map.getLayoutProperty(key, 'visibility') === (on ? 'visible' : 'none'))
+          }, visible)
+        }
+        assert.equal(await win.evaluate(() => localStorage.getItem('meridian_contours')), '0')
+        await layerTool.click()
+      }
       if (id === 'strava-heatmap') {
         const layers = win.getByRole('button', { name: '图层叠加控制' })
         await layers.click()

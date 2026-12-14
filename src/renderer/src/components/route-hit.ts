@@ -40,5 +40,8 @@ export function routeChoiceAt(map: RoadMap, point: Point): RouteHit[] | undefine
   }
   const sorted = [...hits.values()].sort((a, b) => a.distance - b.distance)
   const near = sorted.filter((item) => item.distance <= sorted[0].distance + 1.5).map(({ hit }) => hit)
-  if (near.some((hit) => !hit.active || hit.choiceId)) return near
+  if (!near.some((hit) => !hit.active || hit.choiceId)) return
+  // Clicking the selected alternative and clicking the original both restore the same leg.
+  const restoring = new Set(near.filter(hit => hit.active && hit.choiceId).map(hit => hit.legId))
+  return near.filter(hit => hit.choiceId || !restoring.has(hit.legId))
 }

@@ -65,6 +65,60 @@ describe('elevation observations and quality boundaries', () => {
     expect(cleanElevations(noReturn)).toEqual(noReturn)
   })
 
+  // Only distances and heights from the regression, translated to a synthetic line.
+  const ridge = [at(0, 511.5), at(83.8, 526), at(605.2, 598.5), at(882, 611.75),
+    at(1223.9, 513.25), at(1260.5, 506), at(1450.2, 488.75)]
+
+  it.each([1, -1])('rejects the unsupported 568 m anomaly in both travel directions, sign %i', sign => {
+    const line = ridge.map(([x, y, z]) => [x, y, 500 + (z! - 500) * sign] as Coord)
+    for (const input of [line, line.slice().reverse()]) {
+      const cleaned = cleanElevations(input)
+      expect(cleaned.map(p => p.slice(0, 2))).toEqual(input.map(p => p.slice(0, 2)))
+      expect(cleaned.slice(1, -1).every(p => p.length === 2)).toBe(true)
+      expect(cleanElevations(cleaned)).toEqual(cleaned)
+      expect(detectSteepGradeRisks(input)).toEqual([])
+      expect(measureCompletedRoutes([leg(input.slice(0, 4)), leg(input.slice(3), 1)]))
+        .toMatchObject({ partialElevation: true, ascentM: 0, descentM: 0 })
+    }
+  })
+
+  it('keeps elevation endpoints but does not multiply a single edge into independent steep windows', () => {
+    const line = ridge.slice(3)
+    const stats = computeElevationStats(line)
+    expect(stats.descentM).toBe(123)
+    expect(stats.samples[1]).toMatchObject({ gradePct: null, ele: 513.25 })
+    expect(detectSteepGradeRisks(line)).toMatchObject([{ averageGradePct: 10.8, distanceM: 226 }])
+    expect(measureCompletedRoutes([leg(line)]).profiles.map(part => part.length)).toEqual([1, 3])
+    expect(cleanElevations(line)).toEqual(line)
+    const corrected = unknownGradeEdges([{ startIndex: 3, endIndex: 4, gradeCorrected: true, source: 'local-brouter' }])
+    expect(cleanElevations(ridge, corrected)).toEqual(ridge)
+    expect(sampleElevationProfile(ridge, corrected)[4].gradePct).toBeCloseTo(-28.81, 1)
+    expect(cleanElevations(ridge, new Set([4]))).toEqual(ridge)
+  })
+
+  it('preserves an independently supported ramp when the other side is sparse', () => {
+    for (const span of [199.9, 200.1]) {
+      const lone = [at(0, 0), at(span, span * .216)]
+      expect(detectSteepGradeRisks(lone)).toEqual([])
+      expect(detectSteepGradeRisks([...lone, at(span + 40, (span + 40) * .216)]))
+        .toMatchObject([{ averageGradePct: 21.6, distanceM: 240 }])
+    }
+    const hill = [at(0, 0), at(150, 32.4), at(300, 64.8), at(600, 0)]
+    expect(cleanElevations(hill)).toEqual(hill)
+    expect(detectSteepGradeRisks(hill)).toMatchObject([{ averageGradePct: 21.6, distanceM: 300 }])
+  })
+
+  it('retains switchbacks, dense 21.6% ramps, and sparse steep ramps with supporting observations', () => {
+    const bend = ridge.map(([x, y, z], i) => i <= 3 ? ridge[i] : [2 * ridge[3][0] - x, y + .00015, z] as Coord)
+    expect(cleanElevations(bend)).toEqual(bend)
+    const dense = series(Array.from({ length: 13 }, (_, i) => i * 10.8))
+    const corroborated = [at(0, 0), at(300, 64.8), at(400, 86.4), at(600, 129.6)]
+    for (const line of [dense, corroborated]) {
+      expect(detectSteepGradeRisks(line)[0]).toMatchObject({ averageGradePct: 21.6, distanceM: 600 })
+      expect(detectSteepGradeRisks(line.slice().reverse())[0].label).toBe('陡下坡 21.6% · 600 m')
+    }
+  })
+
   it('removes the short urban DEM crest in the 15-point Beichen Road regression without flattening the road', () => {
     const line: Coord[] = [
       [113.575523,22.567438,8.25],[113.576005,22.567995,9.75],[113.576503,22.568019,18.25],

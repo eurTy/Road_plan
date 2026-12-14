@@ -1,12 +1,12 @@
 import { expect, it } from 'vitest'
 import { draggedPastThreshold, routeChoiceAt } from '../renderer/src/components/route-hit'
 
-function pick(lines: [string, number, boolean?][]) {
+function pick(lines: [string, number, boolean?, string?][]) {
   const map = {
     getLayer: () => true,
     project: ([x, y]: number[]) => ({ x, y }),
-    queryRenderedFeatures: () => lines.map(([choiceId, y, active]) => ({
-      properties: { legId: 'leg', choiceId },
+    queryRenderedFeatures: () => lines.map(([choiceId, y, active, legId = 'leg']) => ({
+      properties: { legId, choiceId },
       layer: { id: active ? 'planner-route-line' : 'planner-route-review-line' },
       geometry: { type: 'LineString', coordinates: [[0, y], [100, y]] }
     }))
@@ -25,4 +25,13 @@ it('deduplicates clipped features, offers tied alternatives and honors an unambi
   expect(pick([['', 0, true], ['a', 4]])).toBeUndefined()
   expect(pick([['a', 0, true]])).toMatchObject([{ active: true, choiceId: 'a' }])
   expect(pick([['a', 8]])).toBeUndefined()
+})
+it('offers restore only once per leg, keeping other alternatives and independent legs', () => {
+  expect(pick([['a', 0, true], ['', 1]])).toEqual([{ legId: 'leg', choiceId: 'a', active: true }])
+  expect(pick([['', 0], ['a', 1, true], ['b', 1], ['', 1, false, 'other']]))
+    .toEqual([
+      { legId: 'leg', choiceId: 'a', active: true },
+      { legId: 'leg', choiceId: 'b', active: false },
+      { legId: 'other', choiceId: undefined, active: false }
+    ])
 })

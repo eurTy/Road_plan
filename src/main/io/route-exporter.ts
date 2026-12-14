@@ -356,7 +356,7 @@ export function buildRouteFitBytes(input: RoutePlan, startTime = new Date()): Ui
     totalElapsedTime: Math.max(1, Math.round(cumDistM / assumedSpeedMps)),
     totalTimerTime: Math.max(1, Math.round(cumDistM / assumedSpeedMps)),
     totalDistance: cumDistM,
-    ...(profiles.some(profile => profile.length > 1) ? { totalAscent: ascentM, totalDescent: descentM } : {})
+    ...(ascentM || descentM || profiles.some(profile => profile.length > 1) ? { totalAscent: ascentM, totalDescent: descentM } : {})
   } as Parameters<Encoder['writeMesg']>[0])
 
   return encoder.close()

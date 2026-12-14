@@ -16,6 +16,7 @@ interface MeasuredRange {
 }
 
 interface LegMeasurement {
+  gradeGaps?: Set<number>
   distanceM: number
   ascentM: number
   descentM: number
@@ -78,10 +79,10 @@ function analyzeRoute(legs: RouteLeg[]) {
   const finish = () => {
     if (!chain.length) return
     const edges = Object.assign(gaps, { protectedEdges })
-    const { line, samples, gains, risks } = analyzeElevations(chain, edges)
+    const { line, samples, gains, risks, gradeGaps } = analyzeElevations(chain, edges)
     const origin = sections[0].range.startM
     for (const sample of samples) sample.distanceM += origin
-    for (const { start, end } of elevationRuns(line, edges)) {
+    for (const { start, end } of elevationRuns(line, gradeGaps)) {
       result.profiles.push(samples.slice(start, end + 1))
     }
 
@@ -92,6 +93,7 @@ function analyzeRoute(legs: RouteLeg[]) {
         const j = offset + i - range.startIndex
         normalized[range.legIndex].coordinates[i] = line[j]
         if (i === range.startIndex) continue
+        if (gradeGaps?.has(j)) (metrics.gradeGaps ??= new Set()).add(i)
         if (gaps.has(j) || line[j - 1][2] === undefined || line[j][2] === undefined) {
           result.partialElevation ||= samples[j].distanceM > samples[j - 1].distanceM
         }

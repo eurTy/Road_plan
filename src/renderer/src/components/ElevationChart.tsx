@@ -14,6 +14,7 @@ import {
   Tooltip,
   type Chart,
   type Plugin,
+  type ScriptableLineSegmentContext,
   type Scale
 } from 'chart.js'
 import { Line } from 'react-chartjs-2'
@@ -22,7 +23,7 @@ import { detectSteepGradeRisks, resolveRiskDistanceSpan, unknownGradeEdges } fro
 import { measureCompletedRoutes, measuredRiskSpan } from '@shared/route-measurements'
 import type { ElevationSample, FocusedRiskHighlight, RouteLeg, RouteRiskSegment } from '@shared/types'
 import { selectMeasuredLegs, useAppStore } from '../store/useAppStore'
-import { elevationDomain, sampleElevationBuckets, steepRiskDetails } from './elevation-profile'
+import { elevationDomain, sampleRouteElevation, steepRiskDetails, type ProfilePoint } from './elevation-profile'
 import { draggedPastThreshold } from './route-hit'
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Filler, Tooltip)
@@ -257,12 +258,12 @@ export const ElevationHeaderBadges: React.FC = () => {
 type ChartPointer = React.PointerEvent<HTMLCanvasElement>
 
 export function elevationPointerControls(
-  sampleAt: (event: ChartPointer) => ElevationSample | null | undefined,
+  sampleAt: (event: ChartPointer) => ProfilePoint | null | undefined,
   locate: (coord: [number, number] | null) => void,
   focusAt: (distanceM: number) => void
 ) {
   let press: { id: number; x: number; y: number; dragged: boolean } | undefined
-  let cursor: ElevationSample | undefined
+  let cursor: ProfilePoint | undefined
   const reset = () => {
     press = undefined
     if (cursor) locate(null)
@@ -295,7 +296,7 @@ export function elevationPointerControls(
         if (!press || event.pointerId !== press.id) return
         const click = !press.dragged && !draggedPastThreshold(event.clientX - press.x, event.clientY - press.y)
         press = undefined
-        if (click && cursor) focusAt(cursor.distanceM)
+        if (click && cursor && !cursor.estimated) focusAt(cursor.distanceM)
       },
       onPointerLeave: cancel,
       onPointerCancel: cancel,
@@ -319,12 +320,14 @@ export const ElevationChart: React.FC = () => {
 
   const [plotWidth, setPlotWidth] = useState(600)
   const domain = useMemo(() => elevationDomain(measurements.profiles), [measurements])
-  const distanceM = Math.max(measurements.distanceM, domain?.endM ?? 0)
+  const last = measurements.ranges.at(-1)
+  const roadEndM = last ? last.startM + (last.originalEndM - last.originalStartM) : 0
+  const distanceM = Math.max(measurements.distanceM, domain?.endM ?? 0, roadEndM)
   const sampled = useMemo(() => {
     const boundaries = measurements.ranges.flatMap(r => [r.startM, r.startM + (r.originalEndM - r.originalStartM)])
     for (const band of steepBands) boundaries.push(band.startDistM, band.endDistM)
-    return sampleElevationBuckets(measurements.profiles, plotWidth, distanceM, boundaries)
-  }, [measurements, plotWidth, distanceM, steepBands])
+    return sampleRouteElevation(legs, plotWidth, distanceM, boundaries)
+  }, [legs, measurements, plotWidth, distanceM, steepBands])
 
   const controls = useMemo(() => elevationPointerControls(event => {
     const chart = ChartJS.getChart(event.currentTarget)
@@ -505,6 +508,8 @@ export const ElevationChart: React.FC = () => {
   }
 
   const maxDistKm = distanceM / 1000
+  const estimatedEdge = ({ p0DataIndex, p1DataIndex }: ScriptableLineSegmentContext) =>
+    sampled[p0DataIndex]?.estimated || sampled[p1DataIndex]?.estimated
 
   const data = {
     datasets: [
@@ -528,10 +533,14 @@ export const ElevationChart: React.FC = () => {
         pointRadius: ({ dataIndex }: { dataIndex: number }) =>
           sampled[dataIndex] && !sampled[dataIndex - 1] && !sampled[dataIndex + 1] ? 3 : 0,
         pointHoverRadius: 4,
+        pointHoverBackgroundColor: ({ dataIndex }: { dataIndex: number }) =>
+          sampled[dataIndex]?.estimated ? palette.text : profileColor,
         cubicInterpolationMode: 'monotone' as const,
         spanGaps: false,
         segment: {
-          borderColor: (ctx: { p0DataIndex: number; p1DataIndex: number }) => {
+          backgroundColor: (ctx: ScriptableLineSegmentContext) => estimatedEdge(ctx) ? palette.text + '30' : undefined,
+          borderColor: (ctx: ScriptableLineSegmentContext) => {
+            if (estimatedEdge(ctx)) return palette.text
             const a = sampled[ctx.p0DataIndex]
             const b = sampled[ctx.p1DataIndex]
             if (!a || !b) return profileColor
@@ -578,6 +587,7 @@ export const ElevationChart: React.FC = () => {
           label: (ctx: { dataIndex: number }) => {
             const s = sampled[ctx.dataIndex]
             if (!s) return ''
+            if (s.estimated) return `估算海拔 ${Math.round(s.ele)} m · 坡度未知`
             const steepHit = steepBands.find(
               (b) => s.distanceM >= b.startDistM && s.distanceM <= b.endDistM
             )

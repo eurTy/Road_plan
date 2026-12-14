@@ -500,7 +500,8 @@ describe('BRouter China Cycling Profiles, Risk Auditor, Profile Migration & Nogo
     const service = new BRouterService(os.tmpdir(), profilesDir)
     const result = await service.route([[20.000, 45], [20.022, 45]], 'cycle-frontage')
 
-    expect(computeElevationStats(coords).samples[2].gradePct).toBeLessThan(-25)
+    // Raw terrain across the canyon has no independent support for a road grade.
+    expect(computeElevationStats(coords).samples[2]).toMatchObject({ ele: 20, gradePct: null })
     expect(result).toMatchObject({ ascentM: 12, descentM: 24 })
     expect(result.coordinates[2][2]).toBeCloseTo(126, 8)
     expect(result.coordinates[3]).toEqual([20.011, 45, 132])

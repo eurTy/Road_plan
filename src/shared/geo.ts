@@ -18,7 +18,7 @@ import type {
   TrackAnomaly,
   TrackPoint
 } from './types'
-import { alongTrack, cleanElevations, elevationRuns, isValidElevation, pointAtDistance, type GradeEdges } from './elevation-quality'
+import { assessElevations as prepareTrack, elevationRuns, isValidElevation, pointAtDistance, type GradeEdges } from './elevation-quality'
 import { ferryStatus } from './route-ferry'
 import { isCyclingMode, lacksRoutingCoverage, ROUTE_LEG_LIMIT_M } from './route-choices'
 
@@ -128,10 +128,6 @@ export function unknownGradeEdges(parts?: readonly RoutePart[]): GradeEdges | un
   return gaps.size ? gaps : undefined
 }
 
-function prepareTrack(coords: readonly Coord[], unknown?: GradeEdges) {
-  const d = alongTrack(coords)
-  return { line: cleanElevations(coords, unknown, unknown?.protectedEdges, d), d, unknown }
-}
 type Track = ReturnType<typeof prepareTrack>
 
 export function computeElevationGain(coords: readonly Coord[], start = 0, end = coords.length - 1, unknown?: GradeEdges) {
@@ -170,10 +166,10 @@ export function sampleElevationProfile(coords: readonly Coord[], unknown?: Grade
   return sampleTrack(prepareTrack(coords, unknown))
 }
 
-function sampleTrack({ line, d, unknown }: Track): ElevationSample[] {
+function sampleTrack({ line, d, gradeGaps }: Track): ElevationSample[] {
   const samples: ElevationSample[] = line.map(([lon, lat, ele], i) =>
     ({ distanceM: d[i], lon, lat, ele: ele ?? NaN, gradePct: null }))
-  for (const { start, end } of elevationRuns(line, unknown)) {
+  for (const { start, end } of elevationRuns(line, gradeGaps)) {
     for (let i = start + 1; i <= end; i++) {
       const width = Math.min(50, d[end] - d[start])
       if (width < 3) continue
@@ -196,7 +192,7 @@ export function analyzeElevations(coords: Coord[], unknown?: GradeEdges) {
   const track = prepareTrack(coords, unknown)
   const gains = new Float64Array(coords.length)
   const totals = sumGain(track, 0, coords.length - 1, gains)
-  return { line: track.line, gains, ...totals, samples: sampleTrack(track), risks: steepIntervals(track) }
+  return { line: track.line, gradeGaps: track.gradeGaps, gains, ...totals, samples: sampleTrack(track), risks: steepIntervals(track) }
 }
 
 /**
@@ -511,10 +507,10 @@ export function detectSteepGradeRisks(coords: Coord[], unknown?: GradeEdges): Ro
   return steepIntervals(prepareTrack(coords, unknown))
 }
 
-function steepIntervals({ line, d, unknown }: Track): RouteRiskSegment[] {
+function steepIntervals({ line, d, gradeGaps }: Track): RouteRiskSegment[] {
   const risks: RouteRiskSegment[] = []
   const width = 100, threshold = 8
-  for (const { start, end } of elevationRuns(line, unknown)) {
+  for (const { start, end } of elevationRuns(line, gradeGaps)) {
     if (d[end] - d[start] < 199.5) continue
     const point = (x: number) => pointAtDistance(line, d, start, end, x)
     let first = 0, last = 0, peak = 0, sign = 0, cursor = start

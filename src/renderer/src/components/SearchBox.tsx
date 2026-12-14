@@ -3,7 +3,7 @@
  * @description 顶部多功能地名与坐标检索框。
  * 支持输入地名/经纬度坐标、检索历史记录管理、高德 Key 配置，以及一键设为起点、途经点或插入指定分段。
  */
-import React, { useLayoutEffect, useRef, useState } from 'react'
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Clock, Loader2, MapPin, Navigation, Plus, Search, SlidersHorizontal, Trash2, X } from 'lucide-react'
 import { gcj02ToWgs84Coord, wgs84ToGcj02Coord } from '@shared/coords'
 import type { SearchPlaceResult } from '@shared/types'
@@ -45,6 +45,10 @@ export const SearchBox: React.FC<SearchBoxProps> = ({ suspended = false, onDismi
   const [query, setQuery] = useState('')
   const [searching, setSearching] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
+  const [hasDefaultKey, setHasDefaultKey] = useState(false)
+  useEffect(() => {
+    void window.roadplan.hasDefaultAmapKey().then(setHasDefaultKey).catch(() => setHasDefaultKey(false))
+  }, [])
   const [showDropdown, setShowDropdown] = useState(false)
   const containerRef = useRef<HTMLDivElement | null>(null)
   const request = useRef(0)
@@ -234,7 +238,7 @@ export const SearchBox: React.FC<SearchBoxProps> = ({ suspended = false, onDismi
           aria-expanded={showSettings}
           className={`ui-icon-btn ${showSettings ? 'bg-hover text-ink' : ''}`}
         >
-          <SlidersHorizontal className={`size-4 ${amapKey ? 'text-ink' : ''}`} />
+          <SlidersHorizontal className={`size-4 ${amapKey || hasDefaultKey ? 'text-ink' : ''}`} />
         </button>
         <button
           type="submit"
@@ -257,7 +261,7 @@ export const SearchBox: React.FC<SearchBoxProps> = ({ suspended = false, onDismi
             aria-label="高德 Web 服务 Key"
             value={amapKey}
             onChange={(e) => setAmapKey(e.target.value)}
-            placeholder="输入 Key，重算后自动核对存疑路段"
+            placeholder={hasDefaultKey ? '••••••••  已内置，可输入个人 Key' : '输入 Key，重算后自动核对存疑路段'}
             className="h-8 w-full rounded-md border border-line bg-panel px-2 text-ink placeholder:text-muted focus:border-accent focus:outline-none"
           />
         </div>

@@ -527,7 +527,46 @@ html[data-theme="dark"] .routing-dialog input::placeholder { color: rgb(245 251 
 }
 .maplibregl-map .maplibregl-ctrl-group button:first-child,
 .maplibregl-map .maplibregl-ctrl-group button:last-child { height: calc(var(--tool) - 1px); }
-.maplibregl-map .maplibregl-ctrl-group button:only-child { height: calc(var(--tool) - 2px); }
+.maplibregl-map .maplibregl-ctrl-group button:only-of-type { height: calc(var(--tool) - 2px); }
+.maplibregl-map .top-down-control { position: relative; }
+.maplibregl-map .top-down-control button { border-radius: inherit; }
+.maplibregl-map .top-down-control button:has(+ .map-load-progress:not([hidden])) {
+  color: transparent;
+  text-shadow: none;
+}
+.map-load-progress:not([hidden]) {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--map-ink);
+  pointer-events: none;
+  font: 650 12px/1 system-ui, sans-serif;
+  letter-spacing: -.3px;
+  font-variant-numeric: tabular-nums;
+}
+.map-load-progress::after { content: attr(aria-valuenow) '%'; }
+.map-load-progress[aria-valuenow="100"]::after { font-size: 11px; }
+.map-load-progress svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  stroke-width: 2;
+}
+.map-load-progress rect { stroke: var(--key-edge); }
+.map-load-progress path {
+  stroke: var(--color-accent);
+  stroke-linecap: round;
+  stroke-dasharray: 100;
+  stroke-dashoffset: calc(100 - var(--loaded));
+  transition: stroke-dashoffset 100ms linear;
+}
+.map-load-progress[aria-valuenow="0"] path { visibility: hidden; }
+.map-load-progress[aria-valuenow="100"] path { stroke-dasharray: none; }
+@starting-style {
+  .map-load-progress path { stroke-dashoffset: 100; }
+}
 .maplibregl-map .maplibregl-ctrl-group button:hover { background-color: var(--color-hover); }
 .maplibregl-ctrl-group .maplibregl-ctrl-icon { opacity: .9; }
 .maplibregl-map .maplibregl-ctrl-group button .maplibregl-ctrl-icon {
@@ -569,37 +608,4 @@ html[data-theme="dark"] .routing-dialog input::placeholder { color: rgb(245 251 
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
-}
-
-.map-activity {
-  position: absolute;
-  top: 4px;
-  left: var(--map-left);
-  right: 12px;
-  margin-inline: auto;
-  width: min(168px, 22vw);
-  height: 2px;
-  z-index: 5;
-  pointer-events: none;
-  border-radius: 99px;
-  overflow: hidden;
-  background: var(--slot);
-  box-shadow: 0 0 0 1px var(--map-rim);
-}
-.map-activity::before {
-  content: '';
-  display: block;
-  width: 44%;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--color-accent);
-  opacity: .85;
-  transform: translateX(64%);
-}
-@media (prefers-reduced-motion: no-preference) {
-  .map-activity::before { animation: map-sweep 1s ease-in-out alternate infinite; }
-}
-@keyframes map-sweep {
-  from { transform: translateX(0); }
-  to { transform: translateX(127%); }
 }

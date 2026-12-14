@@ -1,6 +1,6 @@
 {
   "name": "roadplan-studio",
-  "version": "1.1.3",
+  "version": "1.1.4",
   "description": "RoadPlan Studio (迹路工作台) - Windows 2-in-1 Route Planner & Personal Footprint Workbench",
   "main": "./out/main/index.js",
   "author": "RoadPlan Studio",
@@ -21,6 +21,7 @@
   "dependencies": {
     "@garmin/fitsdk": "^21.223.0",
     "@mapbox/vector-tile": "^3.0.0",
+    "@maplibre/vt-pbf": "^4.3.3",
     "@tmcw/togeojson": "^7.1.4",
     "@turf/turf": "^7.5.1",
     "@xmldom/xmldom": "^0.9.8",

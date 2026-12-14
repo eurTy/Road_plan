@@ -1,10 +1,18 @@
 import { resolve } from 'path'
+import { existsSync, readFileSync } from 'node:fs'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 
+// Local opt-in. Never expose the credential via VITE_*, preload or renderer globals.
+const localConfig = resolve('.env.meridian.local')
+const defaultAmapKey = process.env.MERIDIAN_PRIVATE_BUILD === '1' && existsSync(localConfig)
+  ? readFileSync(localConfig, 'utf8').match(/^MERIDIAN_DEFAULT_AMAP_KEY=([a-f0-9]{32})$/im)?.[1]
+  : undefined
+
 export default defineConfig({
   main: {
+    define: { __MERIDIAN_DEFAULT_AMAP_KEY__: JSON.stringify(defaultAmapKey ?? '') },
     plugins: [externalizeDepsPlugin()],
     resolve: {
       alias: {

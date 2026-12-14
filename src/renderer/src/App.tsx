@@ -40,6 +40,7 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
   const showLegend = useAppStore((s) => s.showLegend)
   const showElevationDrawer = useAppStore((s) => s.showElevationDrawer)
   const showHeatmapOverlay = useAppStore((s) => s.showHeatmapOverlay)
+  const showContours = useAppStore((s) => s.showContours)
   const showAlternatives = useAppStore((s) => s.showRouteAlternatives)
   const alternativesAction = showAlternatives ? '隐藏备选' : '显示备选'
   const hasAlternatives = useAppStore((s) => s.legs.some((leg) =>
@@ -58,6 +59,10 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
   const pushToast = useAppStore((s) => s.pushToast)
 
   const [showLayerMenu, setShowLayerMenu] = useState(false)
+  const [terrainActive, setTerrainActive] = useState(false)
+  const [terrainContours, setTerrainContours] = useState(() => {
+    try { return localStorage.getItem('meridian_terrain_contours') !== '0' } catch { return true }
+  })
 
   const [collapsed, setCollapsed] = useState(false)
   const [mapFullscreen, setMapFullscreen] = useState(false)
@@ -150,7 +155,8 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
   return (
     <main ref={surface} data-map-surface="" className="atlas" data-collapsed={collapsed} data-map-fullscreen={mapFullscreen}
       data-edge-tools={mapFullscreen && edgeTools || undefined}>
-      <MapCanvas onInitialFrame={onReady && !mapRendered ? firstFrame : undefined} />
+      <MapCanvas onInitialFrame={onReady && !mapRendered ? firstFrame : undefined}
+        terrainContours={terrainContours} onTerrainChange={setTerrainActive} />
       {window.roadplan.windowAction && <WindowControls />}
 
       <aside id="workbench" className="ui-glass workbench" data-map-toolbar={collapsed ? undefined : ''} inert={collapsed}
@@ -273,6 +279,18 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
                 onChange={() => toggleLayer('showRawTracks')}
               />
             </label>
+            {(terrainActive || basemapId === 'cyclosm') && (
+              <label className="flex items-center justify-between cursor-pointer">
+                <span>精简等高线</span>
+                <input type="checkbox" checked={terrainActive ? terrainContours : showContours}
+                  onChange={event => {
+                    if (!terrainActive) return toggleLayer('showContours')
+                    const visible = event.currentTarget.checked
+                    setTerrainContours(visible)
+                    try { localStorage.setItem('meridian_terrain_contours', visible ? '1' : '0') } catch {}
+                  }} />
+              </label>
+            )}
             <label className="flex items-center justify-between cursor-pointer">
               <span>叠加骑行历史热图 (Strava 蓝)</span>
               <input

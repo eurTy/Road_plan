@@ -74,11 +74,14 @@ async function test() {
       import { ElevationChart } from './src/renderer/src/components/ElevationChart'
       import { useAppStore } from './src/renderer/src/store/useAppStore'
       const root = createRoot(document.querySelector('.elevation-body'))
-      window.plot = (theme, min, max) => {
+      window.plot = (theme, min, max, coordinates = [[116, 35, min], [116.1, 35, max]], distanceM = 9120) => {
         document.documentElement.dataset.theme = theme
-        const coordinates = [[116, 35, min], [116.1, 35, max]]
-        useAppStore.setState({theme, legs: [{ id:'profile', mode:'cycle-main', coordinates, distanceM:9120, risks:[] }]})
+        useAppStore.setState({theme, legs: [{ id:'profile', mode:'cycle-main', coordinates, distanceM, risks:[] }]})
         root.render(<ElevationChart />)
+      }
+      window.mapState = () => {
+        const {hoverCoord, focusedRisk} = useAppStore.getState()
+        return {hoverCoord, focusedRisk}
       }
       window.getChart = () => Chart.getChart(document.querySelector('canvas'))
       window.originalAxes = current => {
@@ -128,6 +131,48 @@ async function test() {
             assert(state.bottomPx > before.bottomPx && state.cornerGapPx > before.cornerGapPx)
           }
         }
+        await page.evaluate(theme => window.plot(theme, 10, 37, [
+          [0, 0, 10], [.002, 0, 30], [.002, .001], [.004, .001, 35], [.005, .001, 37]
+        ], 667), theme)
+        await page.waitForFunction(() => window.getChart()?.data.datasets[0].data.at(-1).y === 37)
+        const gray = await page.evaluate(() => {
+          const chart = window.getChart()
+          const meta = chart.getDatasetMeta(0), data = chart.data.datasets[0].data
+          const color = getComputedStyle(document.documentElement).getPropertyValue('--color-muted').trim()
+          const segment = meta.dataset.segments.find(s => s.style?.borderColor === color)
+          if (!segment) return null
+          const index = Math.floor((segment.start + segment.end) / 2)
+          const {x, y} = meta.data[index]
+          const dpr = chart.currentDevicePixelRatio
+          const fill = [...chart.ctx.getImageData(Math.round(x * dpr), Math.round((y + 9) * dpr), 1, 1).data]
+          const bounds = chart.canvas.getBoundingClientRect()
+          const xAt = fraction => bounds.left + chart.scales.x.getPixelForValue(fraction * chart.scales.x.max)
+          return { color, fill, background: segment.style.backgroundColor, startX: xAt(2.5 / 6), endX: xAt(4 / 6),
+            y: bounds.top + chart.chartArea.top + chart.chartArea.height / 2, continuous: data.every(p => Number.isFinite(p.y)),
+            shoulders: [data[segment.start].y, data[segment.end].y] }
+        })
+        assert(gray?.continuous, 'The missing profile should be continuous and gray')
+        assert.deepEqual(gray.shoulders, [30, 35])
+        assert.equal(gray.background, gray.color + '30')
+        assert(gray.fill[3] > 20 && gray.fill[3] < 100, 'The gray segment should have a translucent fill')
+        await page.mouse.move(gray.startX, gray.y)
+        await page.waitForFunction(() => /估算海拔 .*坡度未知/.test(window.getChart().tooltip.body?.[0]?.lines[0]), null, { timeout: 3000 })
+        await page.mouse.click(gray.startX, gray.y)
+        const { hoverCoord: start, focusedRisk } = await page.evaluate(() => window.mapState())
+        assert.equal(focusedRisk, null)
+        await page.mouse.down()
+        await page.mouse.move(gray.endX, gray.y, { steps: 4 })
+        await page.mouse.up()
+        const { hoverCoord: end } = await page.evaluate(() => window.mapState())
+        assert(Math.abs(start[0] - .002) < 1e-8 && Math.abs(start[1] - .0005) < .00005)
+        assert(Math.abs(end[0] - .003) < .00005 && Math.abs(end[1] - .001) < 1e-8)
+        console.log(JSON.stringify({ theme, scale, gray, start, end }))
+        await page.evaluate(theme => window.plot(theme, 9, undefined, [[0, 0, 9], [.005, 0]], 500), theme)
+        await page.waitForFunction(() => window.getChart()?.data.datasets[0].data.at(-1).y === 9)
+        assert(await page.evaluate(() => {
+          const chart = window.getChart(), data = chart.data.datasets[0].data
+          return chart.scales.x.max > .55 && data.at(-1).x <= chart.scales.x.max && data.every(p => p.y === 9)
+        }), 'A missing tail should extend to the actual road end, even with a shorter reported length')
         await page.evaluate(theme => window.plot(theme, undefined, undefined), theme)
         await page.getByTestId('elevation-empty').getByText('暂无可用海拔').waitFor({ timeout: 5000 })
       }

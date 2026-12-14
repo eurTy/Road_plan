@@ -158,6 +158,7 @@ export interface UnifiedStyleOptions {
   customTileUrl: string
   heatmapTileUrl: string
   showHeatmapOverlay: boolean
+  showContours?: boolean
   contourTilesUrl?: string
   demTilesUrl?: string
 }
@@ -212,7 +213,7 @@ function buildTerrainSources(
   if (demTilesUrl) {
     sources['terrain-dem'] = {
       type: 'raster-dem',
-      tiles: [demTilesUrl],
+      tiles: [demTilesUrl + '?shade'],
       encoding: 'terrarium',
       tileSize: 256,
       maxzoom: 15
@@ -222,13 +223,14 @@ function buildTerrainSources(
     sources['contour-source'] = {
       type: 'vector',
       tiles: [contourTilesUrl],
+      minzoom: 10,
       maxzoom: 15
     }
   }
   return sources
 }
 
-function buildTerrainGroundLayers(hasDem: boolean, hasContours: boolean): maplibregl.LayerSpecification[] {
+function buildTerrainGroundLayers(hasDem: boolean, hasContours: boolean, showContours = true): maplibregl.LayerSpecification[] {
   const layers: maplibregl.LayerSpecification[] = []
 
   if (hasDem) {
@@ -247,6 +249,7 @@ function buildTerrainGroundLayers(hasDem: boolean, hasContours: boolean): maplib
   }
 
   if (hasContours) {
+    const visibility = showContours ? 'visible' : 'none'
     const weight = (major: number, minor: number): maplibregl.ExpressionSpecification =>
       ['case', ['>', ['get', 'level'], 0], major, minor]
     layers.push({
@@ -255,13 +258,13 @@ function buildTerrainGroundLayers(hasDem: boolean, hasContours: boolean): maplib
       source: 'contour-source',
       'source-layer': 'contours',
       minzoom: 10,
-      layout: { 'line-join': 'round' },
+      layout: { visibility, 'line-join': 'round' },
       paint: {
         'line-color': ['case', ['>', ['get', 'level'], 0], '#78552b', '#9a7b56'],
         'line-width': ['interpolate', ['linear'], ['zoom'],
-          10, weight(0.85, 0.48), 14, weight(1, 0.6), 16, weight(1.3, 0.8)],
+          10, weight(0.85, 0.48), 14, weight(1.15, 0.8), 16, weight(1.3, 0.9)],
         'line-opacity': ['interpolate', ['linear'], ['zoom'],
-          10, weight(0.42, 0.18), 14, weight(0.52, 0.26), 16, weight(0.68, 0.42)]
+          10, weight(0.32, 0.16), 14, weight(0.56, 0.35), 16, weight(0.62, 0.4)]
       }
     })
     // Mask labels and lines together under water, preserving real zero and negative contours on land.
@@ -273,6 +276,7 @@ function buildTerrainGroundLayers(hasDem: boolean, hasContours: boolean): maplib
       minzoom: 11,
       filter: ['>', ['get', 'level'], 0],
       layout: {
+        visibility,
         'symbol-placement': 'line',
         'symbol-spacing': 420,
         'text-size': 10,
@@ -841,7 +845,7 @@ export function buildStyleForBasemap(opts: UnifiedStyleOptions): maplibregl.Styl
       ...heatmapLayers
     ]
     const withCycleways = insertLayersBeforeFirstSymbol(localizedBright, cyclosmLayers)
-    const withTerrain = insertLayersBeforeWater(withCycleways, buildTerrainGroundLayers(hasDem, hasContours))
+    const withTerrain = insertLayersBeforeWater(withCycleways, buildTerrainGroundLayers(hasDem, hasContours, opts.showContours))
     return {
       version: 8,
       sprite: bright.sprite,
