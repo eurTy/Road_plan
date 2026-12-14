@@ -35,7 +35,6 @@ export const FootprintSidebar: React.FC = () => {
   const setLastAuditReport = useAppStore((s) => s.setLastAuditReport)
   const pushToast = useAppStore((s) => s.pushToast)
 
-  const [preferMode, setPreferMode] = useState<'cycle-frontage' | 'cycle-main'>('cycle-frontage')
   const [busy, setBusy] = useState(false)
   const [holdReason, setHoldReason] = useState('')
 
@@ -76,7 +75,7 @@ export const FootprintSidebar: React.FC = () => {
   const handleGenerateDrafts = async (track: ParsedTrack) => {
     setBusy(true)
     try {
-      const res = await window.roadplan.generateDraftsFromTrack(track, preferMode)
+      const res = await window.roadplan.generateDraftsFromTrack(track)
       setProject(res.state)
       const skipMsg =
         res.skippedWithdrawnCount > 0
@@ -195,18 +194,7 @@ export const FootprintSidebar: React.FC = () => {
         {/* Raw Imported Tracks ready for Draft Generation */}
         {importedRawTracks.length > 0 && (
           <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-ink">本次导入原轨 ({importedRawTracks.length})</span>
-              <select
-                aria-label="轨迹拟合方式"
-                value={preferMode}
-                onChange={(e) => setPreferMode(e.target.value as typeof preferMode)}
-                className="bg-panel border border-line rounded-md px-1.5 py-0.5 text-[11px]"
-              >
-                <option value="cycle-frontage">辅路优先拟合</option>
-                <option value="cycle-main">主路拟合</option>
-              </select>
-            </div>
+            <div className="font-semibold text-ink">本次导入原轨 ({importedRawTracks.length})</div>
             {importedRawTracks.map((tr) => (
               <div
                 key={tr.fileSha256}

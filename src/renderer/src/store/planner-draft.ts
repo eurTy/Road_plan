@@ -1,5 +1,5 @@
 import { canResolvePlace } from '@shared/geo'
-import type { ProjectStatePayload, RouteLeg } from '@shared/types'
+import { plannerMode, type ProjectStatePayload, type RouteLeg } from '@shared/types'
 import { mergedStopIndices, restoreMergedStops, selectMeasuredLegs, useAppStore } from './useAppStore'
 
 type State = ReturnType<typeof useAppStore.getState>
@@ -94,14 +94,16 @@ export async function openPlannerProject(project: ProjectStatePayload, fresh = f
       return
     }
     const legs = draft?.legs.map(({ mergedStops, ...leg }) => {
+      leg.mode = plannerMode(leg.mode)
       restoreMergedStops(leg, mergedStops)
       return leg
     }) ?? []
+    const waypoints = (draft?.waypoints ?? []).map(w => w.nextMode ? { ...w, nextMode: plannerMode(w.nextMode) } : w)
     if (current.waypoints.length) current.clearRoute()
     current.setProject(project)
     useAppStore.setState({
       routeName: draft?.routeName ?? useAppStore.getInitialState().routeName,
-      waypoints: withoutPrivateNames(draft?.waypoints ?? [], project),
+      waypoints: withoutPrivateNames(waypoints, project),
       legs: selectMeasuredLegs({ legs, dismissedRiskKeys: current.dismissedRiskKeys }), cuePoints: draft?.cuePoints ?? [], undoStack: [], redoStack: [],
       activeBendLegId: undefined, focusedRisk: null, pendingInsertLegIndex: null
     })

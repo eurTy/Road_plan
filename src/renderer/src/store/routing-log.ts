@@ -1,4 +1,4 @@
-import { DEFAULT_PASSAGE_PREFERENCES, type BRouterAttempt, type PassagePreferences, type RouteLeg, type StartupRoutingCheck } from '@shared/types'
+import { DEFAULT_PASSAGE_PREFERENCES, plannerMode, type BRouterAttempt, type PassagePreferences, type RouteLeg, type StartupRoutingCheck } from '@shared/types'
 
 export interface RoutingLog {
   id: string
@@ -10,7 +10,7 @@ export interface RoutingLog {
 }
 
 const strategies = { 'cycle-main': '大路优先', 'cycle-shortest': '最近距离', 'cycle-low-climb': '最小爬坡',
-  'cycle-frontage': '辅路优先', ferry: '轮渡', freehand: '手绘', transfer: '非骑行接续' }
+  ferry: '轮渡', freehand: '手绘', transfer: '非骑行接续' }
 export const passageLabels = {
   river: { bridge: '桥梁优先', balanced: '均衡', ferry: '轮渡优先' },
   mountain: { tunnel: '走隧道优先', balanced: '均衡', pass: '翻垭口优先' }
@@ -75,7 +75,7 @@ export function routeLog(id: string, leg: RouteLeg, elapsed: number,
   if (matches.size) details.push('高德 · ' + [...matches].join(' / '))
   if (!d?.reused && d?.reviewStatus) details.push(({ reviewed: '后台补齐完成', timeout: '后台超时', unavailable: '后台未完成' })[d.reviewStatus])
   return {
-    id, at: Date.now(), title: '第 ' + (leg.fromIndex + 1) + ' 段 · ' + (corridor ? '3D 试算 · ' : '') + strategies[leg.mode] +
+    id, at: Date.now(), title: '第 ' + (leg.fromIndex + 1) + ' 段 · ' + (corridor ? '3D 试算 · ' : '') + strategies[plannerMode(leg.mode)] +
       ' · ' + (leg.distanceM / 1000).toFixed(2) + ' km',
     source: [reason, engine, local && coverage].filter(Boolean).join(' · '), details,
     review: leg.reviewPending ? '后台补齐中' : undefined

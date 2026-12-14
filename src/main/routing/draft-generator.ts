@@ -34,9 +34,8 @@ function sampleAnchors(coords: [number, number][], maxAnchors = 12): [number, nu
  */
 export async function generateDraftCandidates(
   store: GeoPackageStore,
-  routing: { route: (points: [number, number][], mode: 'cycle-frontage' | 'cycle-main') => Promise<RouteResult> },
-  track: ParsedTrack,
-  preferMode: 'cycle-frontage' | 'cycle-main'
+  routing: { route: (points: [number, number][], mode: 'cycle-main') => Promise<RouteResult> },
+  track: ParsedTrack
 ): Promise<{
   createdDrafts: FootprintSegment[]
   skippedWithdrawnCount: number
@@ -46,8 +45,6 @@ export async function generateDraftCandidates(
   const journeyId = existingRecord?.journeyId ?? null
 
   const kind: SegmentKind = 'cycling'
-  const roadRole: FootprintSegment['roadRole'] =
-    preferMode === 'cycle-frontage' ? 'frontage' : 'main'
 
   const createdDrafts: FootprintSegment[] = []
   let skippedWithdrawnCount = 0
@@ -63,7 +60,7 @@ export async function generateDraftCandidates(
     let candidateCoords: Coord[] = raw2d
     let notes = `由 ${track.fileName} 第 ${idx + 1} 连续段生成草线`
 
-    const routeRes = await routing.route(anchors, preferMode)
+    const routeRes = await routing.route(anchors, 'cycle-main')
     if (routeRes.source !== 'direct' && routeRes.coordinates.length >= 2) {
       candidateCoords = routeRes.coordinates
     }
@@ -94,7 +91,7 @@ export async function generateDraftCandidates(
       segmentId: `seg_${crypto.randomUUID()}`,
       coordinates: candidateCoords,
       kind,
-      roadRole,
+      roadRole: 'main',
       direction: 'forward',
       layerLevel: 0,
       status: 'draft',

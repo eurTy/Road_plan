@@ -35,7 +35,7 @@ import { ferryStatus } from '@shared/route-ferry'
 import { projectBends } from '@shared/route-bends'
 import { bendSolvePoints, measureCompletedRoutes, normalizeRouteElevations, planLegBend, projectOnCompletedRoute,
   type BendEdit } from '@shared/route-measurements'
-import { DEFAULT_PASSAGE_PREFERENCES, normalizePassagePreferences, ROUTE_TASKS, type PassagePreferences } from '@shared/types'
+import { DEFAULT_PASSAGE_PREFERENCES, normalizePassagePreferences, plannerMode, ROUTE_TASKS, type PassagePreferences } from '@shared/types'
 import type {
   AppMode,
   AuditReportSummary,
@@ -1931,7 +1931,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   setPendingInsertLegIndex: (pendingInsertLegIndex) => set({ pendingInsertLegIndex }),
 
   setRouteName: (routeName) => set({ routeName }),
-  setDefaultRoutingMode: (defaultRoutingMode) => set((s) => {
+  setDefaultRoutingMode: (value) => set((s) => {
+    const defaultRoutingMode = plannerMode(value)
     if (defaultRoutingMode === 'transfer') return s
     const terminal = s.waypoints.at(-1)
     if (terminal?.nextMode === undefined) return { defaultRoutingMode }
@@ -2761,7 +2762,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  setWaypointMode: async (index, mode) => {
+  setWaypointMode: async (index, value) => {
+    const mode = value && plannerMode(value)
     const s = get()
     if (mode === 'transfer') return
     const wp = s.waypoints[index]
@@ -2882,13 +2884,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!pending) get().pushToast(feedback, 'info')
     void stopEngineRoute(routeJobKey(token))
   },
-  setLegMode: async (legIndex, mode) => {
+  setLegMode: async (legIndex, value) => {
+    const mode = plannerMode(value)
     const s = get()
     if (legIndex < 0 || legIndex >= s.legs.length) return
     const existing = s.legs[legIndex]
     if (mode === 'transfer') return get().setTransfer(legIndex)
     if (existing.mode === 'transfer' && !isCyclingMode(mode)) return
-    if (isCyclingMode(existing.mode) && isCyclingMode(mode) && mode !== 'cycle-frontage') {
+    if (isCyclingMode(existing.mode) && isCyclingMode(mode)) {
       if (existing.mode === mode && !existing.requestedMode) return get().retryLeg(existing.id)
       await changeCyclingStrategy(get, set, mode, legIndex)
       return

@@ -97,10 +97,7 @@ export interface RoadPlanAPI {
   saveProject: () => Promise<{ fileSha256: string }>
 
   importTracksDialog: () => Promise<ImportReport | null>
-  generateDraftsFromTrack: (
-    track: ParsedTrack,
-    preferMode: 'cycle-frontage' | 'cycle-main'
-  ) => Promise<{
+  generateDraftsFromTrack: (track: ParsedTrack) => Promise<{
     state: ProjectStatePayload
     createdDrafts: FootprintSegment[]
     skippedWithdrawnCount: number

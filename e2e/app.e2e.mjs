@@ -1188,7 +1188,7 @@ async function main() {
     const legSelector = (index) => win.getByRole('combobox', { name: '第 ' + (index + 1) + ' 段骑行策略', exact: true })
     const legLabels = win.locator('[data-leg-mode]')
     const allLegLines = () => win.evaluate(async () => (await window.__roadplanMap.getSource('planner-route').getData()).features)
-    const colors = { 'cycle-frontage': '#10B981', 'cycle-main': '#F97316', 'cycle-low-climb': '#10B981', 'cycle-shortest': '#2563EB' }
+    const colors = { 'cycle-main': '#F97316', 'cycle-low-climb': '#10B981', 'cycle-shortest': '#2563EB' }
     const waitForLegModes = async (expected) => {
       const started = Date.now()
       for (;;) {
@@ -1264,12 +1264,13 @@ async function main() {
     assert.equal(await layerTool.innerText(), '')
     assert.equal(await layerTool.getAttribute('title'), '图层叠加控制')
     assert.equal(await win.getByRole('button', { name: /^算路提示/ }).count(), 0)
-    await legSelector(0).selectOption('cycle-frontage')
-    await waitForLegModes(['cycle-frontage', 'cycle-main'])
+    assert.deepEqual(await legSelector(0).locator('option').allTextContents(), ['骑行 · 大路优先', '骑行 · 最小爬坡', '骑行 · 最近距离'])
+    await legSelector(0).selectOption('cycle-shortest')
+    await waitForLegModes(['cycle-shortest', 'cycle-main'])
     await editLeg(0)
     await legSelector(0).selectOption('cycle-main')
     await waitForMode('cycle-main', 2)
-    console.log('E2E: per-segment frontage and main-road strategies passed')
+    console.log('E2E: exactly three per-segment strategies, shortest and main-road switching passed')
     const firstTwo = await allLegLines(), beforeNext = graphRequests
     await scope('next').click()
     await strategy('cycle-shortest').click()

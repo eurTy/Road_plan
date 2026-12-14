@@ -143,13 +143,12 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
 
   ipcMain.handle(
     IPC.TRACK_GENERATE_DRAFTS,
-    async (_ev, track: ParsedTrack, preferMode: 'cycle-frontage' | 'cycle-main') => {
+    async (_ev, track: ParsedTrack) => {
       const privacyZones = routingPrivacyZones()
       const { createdDrafts, skippedWithdrawnCount } = await generateDraftCandidates(
         store,
         { route: (points, mode) => routing.route(points, mode, undefined, undefined, privacyZones) },
-        track,
-        preferMode
+        track
       )
       await store.save()
       return {

@@ -28,6 +28,11 @@ export function normalizePassagePreferences(value: unknown): PassagePreferences 
 }
 export type CyclingMode = CyclingStrategy | 'cycle-frontage'
 export type RoutingMode = CyclingMode | 'ferry' | 'freehand' | 'transfer'
+export type PlannerMode = Exclude<RoutingMode, 'cycle-frontage'>
+
+export function plannerMode(mode: RoutingMode): PlannerMode {
+  return mode === 'cycle-frontage' ? 'cycle-main' : mode
+}
 
 export type BasemapId = 'osm' | 'cyclosm' | 'strava-heatmap' | 'esri-sat' | 'amap-road' | 'custom'
 

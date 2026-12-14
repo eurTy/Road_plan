@@ -35,8 +35,7 @@ const api: RoadPlanAPI = {
   saveProject: () => ipcRenderer.invoke(IPC.PROJECT_SAVE),
 
   importTracksDialog: () => ipcRenderer.invoke(IPC.TRACK_IMPORT_DIALOG),
-  generateDraftsFromTrack: (track, preferMode) =>
-    ipcRenderer.invoke(IPC.TRACK_GENERATE_DRAFTS, track, preferMode),
+  generateDraftsFromTrack: (track) => ipcRenderer.invoke(IPC.TRACK_GENERATE_DRAFTS, track),
 
   acceptSegments: (segmentIds) => ipcRenderer.invoke(IPC.SEGMENT_ACCEPT, segmentIds),
   holdSegment: (segmentId, reason) => ipcRenderer.invoke(IPC.SEGMENT_HOLD, segmentId, reason),

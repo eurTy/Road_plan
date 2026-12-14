@@ -33,7 +33,7 @@ import { ferryStatus } from '@shared/route-ferry'
 import { canPrepareRoutingCoverage, isCyclingMode, lacksRoutingCoverage } from '@shared/route-choices'
 import { LegFerry } from './LegFerry'
 import { CUE_TYPE_META, inferCueTypeFromText } from '@shared/opacity'
-import type { CuePoint, CyclingMode, RouteLeg, RouteRiskSegment, RouteWaypoint, RoutingIssue, RoutingMode } from '@shared/types'
+import { plannerMode, type CuePoint, type CyclingStrategy, type PlannerMode, type RouteLeg, type RouteRiskSegment, type RouteWaypoint, type RoutingIssue } from '@shared/types'
 import { canRematchTransfer, canSetTransfer, hasEditableBends, selectMeasuredLegs, useAppStore } from '../store/useAppStore'
 import { steepRiskDetails } from './elevation-profile'
 import { LegRouteSource } from './RoutingDetails'
@@ -45,8 +45,7 @@ const STRATEGIES = [
   { mode: 'cycle-shortest', label: '最近距离' }
 ] as const
 
-const LEG_LABELS: Record<RoutingMode, string> = {
-  'cycle-frontage': '骑行 · 辅路优先',
+const LEG_LABELS: Record<PlannerMode, string> = {
   'cycle-main': '骑行 · 大路优先',
   'cycle-low-climb': '骑行 · 最小爬坡',
   'cycle-shortest': '骑行 · 最近距离',
@@ -136,16 +135,15 @@ function LegStrategy({ leg, index }: { leg: RouteLeg; index: number }) {
   if (!isCyclingMode(leg.mode)) {
     return <span data-leg-mode={leg.mode} className="truncate text-[11px] text-ink">{LEG_LABELS[leg.mode]}</span>
   }
-  const intended = leg.requestedMode ?? leg.mode
-  const awaiting = leg.requestedMode !== undefined && leg.requestedMode !== leg.mode
-  const changeStatus = (awaiting || leg.strategyIssue) ? [LEG_LABELS[leg.mode], leg.strategyIssue].filter(Boolean).join('。') : undefined
+  const current = plannerMode(leg.mode)
+  const intended = leg.requestedMode ?? current
+  const changeStatus = (intended !== current || leg.strategyIssue) ? [LEG_LABELS[current], leg.strategyIssue].filter(Boolean).join('。') : undefined
   return <>
     <div className="relative -ml-1 w-[116px] shrink-0">
       <select aria-label={`第 ${index + 1} 段骑行策略`} data-leg-mode={leg.mode} value={intended}
         title={changeStatus} aria-description={changeStatus}
-        onChange={(event) => void changeMode(index, event.target.value as CyclingMode)}
+        onChange={(event) => void changeMode(index, event.target.value as CyclingStrategy)}
         className="h-6 w-full cursor-pointer appearance-none rounded bg-transparent pl-1 pr-4 text-xs font-medium text-ink hover:bg-hover focus-visible:bg-hover [&>option]:bg-panel">
-        <option value="cycle-frontage">{LEG_LABELS['cycle-frontage']}</option>
         {STRATEGIES.map(({ mode }) => <option key={mode} value={mode}>{LEG_LABELS[mode]}</option>)}
       </select>
       <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-0 text-muted top-1/2 h-3 w-3 -translate-y-1/2" />

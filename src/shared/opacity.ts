@@ -29,7 +29,7 @@ export const LAYER_COLORS = {
   hold: '#F59E0B', // 待核 (Hold)
   rawTrack: '#06B6D4', // 原始 GPS 参考线
   pauseMarker: '#F97316', // 停表/断点标记
-  plannerFrontage: '#10B981', // 规划辅路优先
+  plannerFrontage: '#10B981',
   plannerMain: '#F97316', // 规划主路
   plannerFerry: '#0891B2', // 规划渡轮
   plannerFreehand: '#EC4899' // 手绘折线

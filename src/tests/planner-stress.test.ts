@@ -569,8 +569,8 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     store.redoPlanner()
     await store.addWaypoint(117.31, 24.13)
     expect(useAppStore.getState().legs.map((l) => l.mode)).toEqual(['ferry', 'cycle-main'])
-    await store.setWaypointMode(0, 'cycle-frontage')
-    expect(useAppStore.getState().legs.map((l) => l.mode)).toEqual(['cycle-frontage', 'cycle-main'])
+    await store.setWaypointMode(0, 'cycle-shortest')
+    expect(useAppStore.getState().legs.map((l) => l.mode)).toEqual(['cycle-shortest', 'cycle-main'])
     store.undoPlanner()
     expect(useAppStore.getState().legs[0].mode).toBe('ferry')
     expect(useAppStore.getState().defaultRoutingMode).toBe('cycle-main')
@@ -881,7 +881,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     await store.addWaypoint(117.12, 24.21)
     await store.setWaypointMode(0, 'ferry')
     await store.addWaypoint(117.22, 24.22)
-    await store.setWaypointMode(1, 'cycle-frontage')
+    await store.setWaypointMode(1, 'cycle-shortest')
     await store.reverseRoute()
     expect(useAppStore.getState().legs[0].mode).toBe('ferry')
     expect(useAppStore.getState().waypoints.every((p) => !p.nextMode)).toBe(true)
@@ -895,7 +895,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     const store = useAppStore.getState()
     for (const x of [117.1, 117.2, 117.3, 117.4]) await store.addWaypoint(x, 24.31)
     await store.setWaypointMode(0, 'ferry')
-    await store.setWaypointMode(1, 'cycle-frontage')
+    await store.setWaypointMode(1, 'cycle-shortest')
     await store.setWaypointMode(2, 'freehand')
     await store.setWaypointMode(3, 'cycle-main')
     await store.reorderWaypoints(1, 3)
@@ -1589,7 +1589,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
     expect(useAppStore.getState().legs[0].risks?.length).toBe(1)
 
     // Retry direct-fallback leg -> resolves via online-brouter and clears isDirectFallback
-    await useAppStore.getState().setLegMode(0, 'cycle-frontage')
+    await useAppStore.getState().setLegMode(0, 'cycle-shortest')
     expect(useAppStore.getState().legs[0].isDirectFallback).toBeUndefined()
     expect(useAppStore.getState().legs[0].risks?.length).toBe(1)
 
@@ -1656,7 +1656,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
       roadplan: mockApi
     }
 
-    useAppStore.getState().setDefaultRoutingMode('cycle-frontage')
+    useAppStore.getState().setDefaultRoutingMode('cycle-shortest')
     await useAppStore.getState().addWaypoint(121.46006, 31.14098, '上海')
     // Start Leg 0 without awaiting (simulating 189km leg still routing while user clicks strategy change)
     const addPromise = useAppStore.getState().addWaypoint(119.84672, 30.15671, '富阳')
@@ -1700,7 +1700,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
       roadplan: mockApi
     }
 
-    useAppStore.getState().setDefaultRoutingMode('cycle-frontage')
+    useAppStore.getState().setDefaultRoutingMode('cycle-shortest')
     await useAppStore.getState().addWaypoint(121.46, 31.14, 'Start')
     await useAppStore.getState().addWaypoint(119.84, 30.15, 'Mid')
     await useAppStore.getState().addWaypoint(118.63, 29.41, 'End')

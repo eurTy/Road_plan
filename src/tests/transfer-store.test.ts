@@ -178,8 +178,20 @@ describe('manual non-riding transfer', () => {
     expect(state().waypoints).toEqual(before)
   })
 
-  it('restores an empty transfer after switching projects without any additional solve', async () => {
-    const data = new Map<string, unknown>()
+  it('maps retired planner inputs to the main-road strategy for the next stop and for individual legs', async () => {
+    state().setDefaultRoutingMode('cycle-shortest')
+    state().setDefaultRoutingMode('cycle-frontage')
+    expect(state().defaultRoutingMode).toBe('cycle-main')
+    await state().setWaypointMode(1, 'cycle-frontage')
+    expect(state().waypoints[1].nextMode).toBe('cycle-main')
+    await state().setLegMode(0, 'cycle-frontage')
+    expect(state().legs[0].mode).toBe('cycle-main')
+    expect(solve.mock.calls.map(([, mode]) => mode)).toEqual(['cycle-main'])
+  })
+
+  const data = new Map<string, unknown>()
+  it.each([false, true])('restores an empty transfer and preserves its approaches without a solve (legacy mode %s)', async legacy => {
+    data.clear()
     const request = (result: unknown) => {
       const req = { result, onsuccess: () => {} }
       queueMicrotask(() => req.onsuccess())
@@ -201,9 +213,18 @@ describe('manual non-riding transfer', () => {
     await state().setTransfer(0, access)
     await openPlannerProject({ ...project, filePath: 'two.gpkg' })
     expect(state().legs).toHaveLength(0)
+    if (legacy) {
+      const draft = data.get(project.filePath) as Pick<ReturnType<typeof state>, 'legs' | 'waypoints'>
+      draft.legs[0].mode = 'cycle-frontage'
+      draft.waypoints.at(-1)!.nextMode = 'cycle-frontage'
+    }
     await openPlannerProject(project)
     expect(state().waypoints.map(w => [w.lon, w.lat])).toEqual([start, ...access, end])
     expect(state().legs[1]).toMatchObject(empty)
+    if (legacy) {
+      expect(state().legs[0]).toMatchObject({ mode: 'cycle-main', coordinates: [start, access[0]] })
+      expect(state().waypoints.at(-1)?.nextMode).toBe('cycle-main')
+    }
     expect(solve).toHaveBeenCalledTimes(2)
   })
 })
