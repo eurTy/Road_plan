@@ -350,6 +350,12 @@ export interface RouteReview extends RouteReviewSection {
 }
 
 export type RouteProgressStage = 'preparing-coverage' | 'routing' | 'routing-online'
+export const ROUTE_TASKS = ['engine', 'baseline', 'access', 'selection', 'geometry'] as const
+export type RouteTask = typeof ROUTE_TASKS[number]
+export interface RouteWorkProgress {
+  completed: number
+  total: number
+}
 
 export interface RoutingTileProgress {
   tile: string
@@ -408,6 +414,7 @@ export interface RoutePreview {
 }
 
 export interface RouteResult {
+  graphAccessComplete?: true
   removedShapeIndices?: number[]
   retraceExtraM?: number
   limitKind?: 'mandatory' | 'routed'
@@ -442,7 +449,7 @@ export interface RouteResult {
     /** Metres of measured ascent saved against the distance baseline. */
     climbBenefitM?: number
     elevationComparable?: boolean
-    elevationComparison?: 'absolute' | 'common-sections' | 'unavailable'
+    elevationComparison?: 'absolute' | 'common-sections' | 'bounded' | 'unavailable'
   }
 }
 

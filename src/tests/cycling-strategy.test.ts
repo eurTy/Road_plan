@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { chooseCyclingStrategy, cyclingRouteMetrics, mainRoadBudgetClipped, mainRoadSelection, weightedRoadDistance } from '../main/routing/cycling-strategy'
+import { chooseCyclingStrategy, compareAscent, cyclingRouteMetrics, mainRoadBudgetClipped, mainRoadSelection, weightedRoadDistance } from '../main/routing/cycling-strategy'
 import { destinationPointMeters } from '../shared/geo'
 import type { Coord } from '../shared/types'
 
@@ -181,6 +181,49 @@ describe('Cycling strategy decisions relative to the shortest legal road', () =>
     expect(chooseCyclingStrategy('cycle-low-climb', d0, [{ ...easier, ascentM: undefined }])).toBe(0)
     expect(chooseCyclingStrategy('cycle-low-climb', d0, [{ ...easier, elevationSource: undefined }])).toBe(0)
     expect(chooseCyclingStrategy('cycle-low-climb', d0, [{ ...easier, elevationSource: 'online-brouter' }])).toBe(0)
+  })
+
+  it.each([false, true])('compares independently missing edges on audited forks with an unknown common endpoint (reversed=%s)', reversed => {
+    const fork = (gain: number, gap: number, offset: number, incomplete = false) => {
+      const line: Coord[] = [[5, 40, 20], [5.3, 40 + offset, 20 + gain], [5.8, 40, 20],
+        [6 - gap, 40, 20], [6, 40]]
+      if (reversed) line.reverse()
+      return cyclingRouteMetrics({ coordinates: line, source: 'local-brouter', ascentM: gain, auditIncomplete: true,
+        accessDataMissing: incomplete, auditRows: [{ tags: 'highway=primary', slice: line, distM: 90000 }] })
+    }
+    const distance = fork(1235, .011, 0), main = fork(720, .001, .022), climb = fork(712, .001, .025)
+    expect(compareAscent(distance, main)).toMatchObject({ method: 'bounded', saving: 515 })
+    expect(chooseCyclingStrategy('cycle-low-climb', distance, [main, climb])).toBe(2)
+    expect(chooseCyclingStrategy('cycle-shortest', distance, [climb, main])).toBe(0)
+    expect(compareAscent(distance, fork(1220, .001, .002))).toBeUndefined()
+    expect(compareAscent(distance, fork(0, .09, .002))).toBeUndefined()
+    expect(compareAscent(distance, fork(0, .003, .002, true))).toBeUndefined()
+  })
+
+  it('charges only non-shared missing spans when audited profiles take different forks', () => {
+    function fork(gain: number, shape: 'base' | 'road' | 'terrain' | 'shifted' | 'repeat' | 'reverse') {
+      const line: Coord[] = [[0, 0, 0], [.1, 0, gain], [.2, 0, 0], [.2002, 0, 0], [.3, 0, 0], [.304, 0, 0]]
+      const missing = shape === 'base' ? [4] : shape === 'terrain' ? [2] : [2, 4]
+      if (shape === 'shifted') line[5][1] += .000001
+      if (shape === 'reverse') [line[4], line[5]] = [line[5], line[4]]
+      if (shape === 'repeat') {
+        line.push(line[4], line[5])
+        missing.push(6)
+      }
+      line.push([.6, 0, 0])
+      return cyclingRouteMetrics({ coordinates: line, source: 'local-brouter', ascentM: gain, auditIncomplete: true,
+        parts: missing.map(startIndex => ({ source: 'local-brouter', startIndex, endIndex: startIndex + 1, gradeUnknown: true })),
+        auditRows: [{ tags: 'highway=primary', slice: line, distM: 66717 }] })
+    }
+    const base = fork(475, 'base'), main = fork(389, 'road'), terrain = fork(407, 'terrain')
+    expect(compareAscent(base, main)).toEqual({ saving: 86, method: 'bounded' })
+    expect(compareAscent(main, base)).toEqual({ saving: -86, method: 'bounded' })
+    expect(chooseCyclingStrategy('cycle-low-climb', base, [terrain, main])).toBe(2)
+    expect(chooseCyclingStrategy('cycle-low-climb', base, [main, terrain])).toBe(1)
+    for (const kind of ['shifted', 'repeat', 'reverse'] as const) {
+      expect(compareAscent(base, fork(389, kind))).toBeUndefined()
+    }
+    expect(compareAscent(base, fork(473, 'road'))).toBeUndefined()
   })
 
   it('compares two known forks around the same directed gap but never different or additional holes', () => {

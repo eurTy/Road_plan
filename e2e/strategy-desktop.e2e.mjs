@@ -12,8 +12,10 @@ assert(Number.isSafeInteger(Number(size)) && Number(size) > 0 && Number.isSafeIn
 const output = path.resolve('dist/local-review/ui-random', batch)
 fs.mkdirSync(output, { recursive: true })
 const inland = process.argv.includes('--inland')
+const repeat = process.argv.includes('--twice')
+const tour = process.argv.includes('--tour')
 const tiles = inland ? ['E100_N30','E105_N30','E105_N35','E110_N30','E110_N35','E115_N30','E115_N35','E120_N25','E120_N30'].map(t=>t+'.rd5') : ['E110_N20.rd5']
-if (process.argv.includes('--extended')) tiles.push('E110_N25.rd5')
+if (process.argv.includes('--extended') || tour) tiles.push('E110_N25.rd5')
 const tileDir = process.env.MERIDIAN_SEGMENTS || 'dist/brouter-stage3-data'
 for (const tile of tiles) assert(fs.existsSync(path.join(tileDir, tile)), 'Set MERIDIAN_SEGMENTS to a directory containing '+tile)
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-visible-'))
@@ -56,9 +58,11 @@ const orders = [[0,1,2],[1,2,0],[2,0,1],[0,2,1],[2,1,0],[1,0,2]]
 function scenario(i) {
   const [place,x,y,u,v] = areas[i % areas.length]
   const jitter = n => n + (rand() - .5) * .022
-  const points = [[jitter(x),jitter(y)],[jitter(u),jitter(v)]]
+  const points = tour ? [[111.96,21.85],[113.30,22.60],[113.34,22.74],[113.30,23.08],
+    [113.21,23.39],[113.06,23.70],[113.40,24.18],[113.59,24.81]].map(([a,b])=>[jitter(a),jitter(b)]) :
+    [[jitter(x),jitter(y)],[jitter(u),jitter(v)]]
   if (Math.floor(i / areas.length) % 2) points.reverse()
-  return { place, points, order: orders[(i + Math.floor(i / areas.length)) % 6].map(k => modes[k]) }
+  return { place:tour?'广东多段长线':place, points, order: orders[(i + Math.floor(i / areas.length)) % 6].map(k => modes[k]) }
 }
 const env = { ...process.env, ROADPLAN_ALLOW_MULTI_INSTANCE: '1', AMAP_WEB_SERVICE_KEY: '',
   ELECTRON_RENDERER_URL: pathToFileURL(path.resolve('out/renderer/index.html')).href }
@@ -70,15 +74,41 @@ try {
   app = await electron.launch({ args: [path.resolve('out/main/index.js'), '--user-data-dir='+profile,
     ...(source === 'local' ? ['--offline-routing'] : [])], env })
   const win = await app.firstWindow()
+  if (repeat) await app.evaluate(({ipcMain}) => {
+    const handlers = ipcMain._invokeHandlers
+    const compute = handlers.get('route:compute')
+    if (!compute) throw new Error('Missing route handler')
+    globalThis.measuredRequests = []
+    handlers.set('route:compute', async (e,points,mode,...args) => {
+      const result = await compute(e,points,mode,...args)
+      const {distanceM,ascentM,source,auditIncomplete,reviewPending,transientFailure,routingIssue} = result
+      globalThis.measuredRequests.push({mode,distanceM,ascentM,source,auditIncomplete,pending:!!reviewPending,
+        transientFailure,issue:routingIssue?.code,gaps:result.parts?.filter(p=>p.gradeUnknown).length,
+        graphAccessComplete:result.graphAccessComplete,comparison:result.strategyEvaluation?.elevationComparison,
+        access:[...new Set(result.risks?.map(r=>r.access).filter(Boolean))],
+        unknown:result.coordinates.filter(p=>!Number.isFinite(p[2])).length})
+      return result
+    })
+  })
+  const requests = () => app.evaluate(() => globalThis.measuredRequests.splice(0))
   assert.equal(path.resolve(await app.evaluate(({ app }) => app.getPath('userData'))), profile)
   await win.bringToFront()
   await win.waitForFunction(() => window.__roadplanMap?.getSource('planner-route') && document.visibilityState === 'visible')
   await win.waitForTimeout(2500)
   await win.locator('[data-strategy-scope="all"]').click()
+  if (repeat) await win.evaluate(() => {
+    window.__measuredPercents = new Set()
+    new MutationObserver(() => {
+      for (const el of document.querySelectorAll('[data-testid^="leg-progress-"][role="progressbar"]')) {
+        window.__measuredPercents.add(el.getAttribute('aria-valuenow'))
+      }
+    }).observe(document.body, {subtree:true, childList:true, attributes:true, attributeFilter:['aria-valuenow']})
+  })
   const rendered = () => win.evaluate(() => ({
     visible: document.visibilityState === 'visible' && document.hasFocus(),
     stops: [...document.querySelectorAll('[data-stop-coordinates]')].map(el => el.dataset.stopCoordinates),
     mode: document.querySelector('[data-leg-mode]')?.dataset.legMode,
+    segments: [...document.querySelectorAll('[data-leg-mode]')].map(e=>e.dataset.legMode),
     status: document.querySelector('.stop-distance')?.textContent,
     km: parseFloat(document.querySelector('[data-testid=plan-distance]')?.textContent),
     ascent: parseFloat(document.querySelector('[data-testid=plan-ascent]')?.textContent),
@@ -97,6 +127,10 @@ try {
     await win.bringToFront()
     if ((await rendered()).stops.length) await win.getByRole('button',{name:'清空路线', exact:true}).click()
     await select(c.order[0])
+    if (repeat) {
+      await requests()
+      await win.evaluate(() => window.__measuredPercents.clear())
+    }
     const clicks = await win.evaluate(points => {
       const map = window.__roadplanMap
       const xs = points.map(p=>p[0]), ys = points.map(p=>p[1])
@@ -108,29 +142,63 @@ try {
         return [Math.round(q.x+rect.x), Math.round(q.y+rect.y)]
       })
     }, c.points)
+    if(tour) clicks[0] = await win.evaluate(p=>{
+      const m=window.__roadplanMap
+      m.jumpTo({center:p,zoom:13})
+      const q=m.project(p),r=m.getCanvas().getBoundingClientRect()
+      return [q.x+r.x,q.y+r.y]
+    },c.points[0])
     await win.waitForTimeout(240)
     await win.mouse.dblclick(...clicks[0],{ delay:50 })
     await win.waitForFunction(() => document.querySelectorAll('[data-stop-coordinates]').length===1, null, {timeout:4000})
     await win.waitForTimeout(320)
-    await win.mouse.click(...clicks[1])
-    await win.waitForFunction(() => document.querySelectorAll('[data-stop-coordinates]').length===2, null, {timeout:5000})
-    for (const mode of c.order) {
+    for (let j=1;j<clicks.length;j++) {
+      if(tour) {
+        await win.evaluate(p=>{window.__roadplanMap.jumpTo({center:p,zoom:13})},c.points[j])
+        await win.waitForTimeout(260)
+        clicks[j]=await win.evaluate(p=>{const m=window.__roadplanMap,q=m.project(p),r=m.getCanvas().getBoundingClientRect();return [q.x+r.x,q.y+r.y]},c.points[j])
+      }
+      await win.mouse.click(...clicks[j])
+      await win.waitForFunction(n=>document.querySelectorAll('[data-stop-coordinates]').length===n,j+1,{timeout:5000})
+      if (repeat && tour && i===0 && j===1) {
+        const bar = win.getByTestId('leg-progress-0')
+        await win.waitForFunction(() => Number(document.querySelector('[data-testid="leg-progress-0"]')?.getAttribute('aria-valuenow')) > 0)
+        assert.equal(await bar.getAttribute('role'), 'progressbar')
+        await win.screenshot({path:path.join(output,'progress.png')})
+      }
+      if(tour) await win.waitForFunction(()=>!document.querySelector('[data-testid^="leg-progress-"]'),null,{timeout:45000})
+    }
+    if(tour) await win.evaluate(points=>{window.__roadplanMap.fitBounds([points[0],points.at(-1)],{padding:{left:398,top:136,bottom:236,right:108},duration:0})},c.points)
+    row.second = {}
+    for (let turn=0; turn<(repeat?6:3); turn++) {
+      if (turn===3) row.progress = await win.evaluate(() => {
+        const p = [...window.__measuredPercents]
+        window.__measuredPercents.clear()
+        return p
+      })
+      const mode = c.order[turn%3]
       const start = Date.now()
       await select(mode)
       try {
         await win.waitForFunction(wanted => {
           const q = s=>document.querySelector(s)
-          return q('[data-leg-mode]')?.dataset.legMode === wanted && !q('[aria-busy=true], [data-testid^="review-pending-"], [data-testid^="leg-progress-"], [data-testid^="leg-strategy-status-"]')
+          return [...document.querySelectorAll('[data-leg-mode]')].every(e=>e.dataset.legMode===wanted) && !q('[aria-busy=true], [data-testid^="review-pending-"], [data-testid^="leg-progress-"], [data-testid^="leg-strategy-status-"]')
             && !!q('.stop-distance') && !q('.stop-distance').textContent.includes('算路中')
         }, mode, {timeout:source==='local'?25000:65000})
       } catch { row.error = '策略未收敛' }
-      await win.waitForTimeout(370)
+      await win.waitForTimeout(repeat ? 110 : 370)
       const view = await rendered()
-      const file = id+'-'+mode+'.jpg'
+      const file = id+'-'+mode+(turn>=3?'-again':'')+'.jpg'
+      const reading = {...view,ms:Date.now()-start,file,requests:repeat?await requests():undefined}
       await win.screenshot({path:path.join(output,file),quality:72})
-      row.readings[mode] = {...view,ms:Date.now()-start,file}
+      if(turn<3) row.readings[mode] = reading
+      else {
+        row.second[mode] = reading
+        if (reading.requests.length) row.cacheMiss = true
+        if(view.km!==row.readings[mode].km || view.ascent!==row.readings[mode].ascent) row.changed=true
+      }
       if (!view.visible) row.error ??= '窗口失焦'
-      if (view.mode!==mode || view.stops.length!==2) row.error ??= '策略或点位不符'
+      if (view.mode!==mode || view.stops.length!==clicks.length || view.segments.length!==clicks.length-1) row.error ??= '策略或点位不符'
       if (!Number.isFinite(view.km) || !Number.isFinite(view.ascent)) row.error ??= view.status || '无可比主线'
       if (row.error) break
       if (source==='online') await win.waitForTimeout(1600)
@@ -160,12 +228,17 @@ try {
       row.distanceFail = short.km > Math.min(low.km, main.km)
       row.ascentFail = low.ascent > Math.min(short.ascent, main.ascent)
     }
+    if (repeat) {
+      row.repeatProgress = await win.evaluate(() => [...window.__measuredPercents])
+      if (row.repeatProgress.length && !row.cacheMiss) row.error ??= '复用时闪现进度条'
+      if (!row.progress?.some(v=>Number(v)>0) || row.progress.some(v=>v===null || !(v>=0 && v<=100))) row.error ??= '进度未正确上报'
+    }
     results.push(row)
     fs.writeFileSync(path.join(output,'results.json'), JSON.stringify({seed,source,inland,extended:process.argv.includes('--extended'),results},null,2))
     console.log(id,row.place,modes.map(k=>[row.readings[k]?.km,row.readings[k]?.ascent].join('/')).join(' '),
-      row.error || (row.distanceFail?'里程倒挂 ':'')+(row.ascentFail?'爬升倒挂':'') || 'OK')
+      row.error || (row.distanceFail?'里程倒挂 ':'')+(row.ascentFail?'爬升倒挂 ':'')+(row.cacheMiss?'重复请求 ':'')+(row.changed?'读数改变':'') || 'OK')
   }
-  const failures = results.filter(r=>r.error||r.distanceFail||r.ascentFail)
+  const failures = results.filter(r=>r.error||r.distanceFail||r.ascentFail||r.cacheMiss||r.changed)
   console.log('cases',results.length,'errors',results.filter(r=>r.error).length,'distance',results.filter(r=>r.distanceFail).length,'ascent',results.filter(r=>r.ascentFail).length)
   if (!results.length || failures.length) process.exitCode = 1
 } finally {

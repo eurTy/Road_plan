@@ -4,7 +4,7 @@ import { useAppStore } from '../store/useAppStore'
 export function watchMapActivity(map: MapLibreMap, bar: HTMLDivElement) {
   const loading = new Set<string>()
   let styleLoading = !map.isStyleLoaded()
-  const routing = (s: ReturnType<typeof useAppStore.getState>) => s.isRouting || Object.keys(s.corridorJobs).length > 0
+  const routing = (s: ReturnType<typeof useAppStore.getState>) => Object.keys(s.corridorJobs).length > 0
   let solving = routing(useAppStore.getState())
   let delay: ReturnType<typeof setTimeout> | undefined
   let expiry: ReturnType<typeof setTimeout> | undefined
@@ -67,7 +67,7 @@ export function watchMapActivity(map: MapLibreMap, bar: HTMLDivElement) {
     map.on('idle', idle)
   ]
   const unsubscribe = useAppStore.subscribe((state, last) => {
-    if (state.isRouting === last.isRouting && state.corridorJobs === last.corridorJobs) return
+    if (state.corridorJobs === last.corridorJobs) return
     solving = routing(state)
     update()
   })

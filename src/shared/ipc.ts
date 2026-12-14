@@ -22,6 +22,7 @@ import type {
   RouteReviewUpdate,
   RoutePlan,
   RouteProgressStage,
+  RouteWorkProgress,
   RoutePreview,
   PreviewLegRequest,
   RouteResult,
@@ -64,6 +65,7 @@ export const IPC = {
   EXPORT_ROUTE: 'export:route',
 
   ROUTE_COMPUTE: 'route:compute',
+  ROUTE_PASSENGER_ACCESS: 'route:passenger-access',
   ROUTE_RECONSTRUCT: 'route:reconstruct-corridor',
   ROUTE_REVIEW_UPDATE: 'route:review-update',
   ROUTE_PROGRESS: 'route:progress',
@@ -130,8 +132,9 @@ export interface RoadPlanAPI {
     mode: RoutingMode,
     requestKeyOrOpts?: string | RouteComputeOptions
   ) => Promise<RouteResult>
+  passengerAccess: (from: [number, number], to: [number, number], nogos: NogoPoint[]) => Promise<NonNullable<RouteResult['routingIssue']>['port']>
   onRouteReviewUpdate: (listener: (update: RouteReviewUpdate) => void) => () => void
-  onRouteProgress: (requestKey: string, listener: (stage: RouteProgressStage, tile?: RoutingTileProgress) => void) => () => void
+  onRouteProgress: (requestKey: string, listener: (stage: RouteProgressStage, tile?: RoutingTileProgress, work?: RouteWorkProgress) => void) => () => void
   cancelRoute: (requestKey?: string) => Promise<void>
   reconstructCorridor: (request: CorridorRequest) => Promise<CorridorResult>
   previewRoute: (

@@ -6,11 +6,11 @@
  */
 import { contextBridge, ipcRenderer } from 'electron'
 import { IPC, type RoadPlanAPI } from '../shared/ipc'
-import type { RouteReviewUpdate, RouteProgressStage, RoutingTileProgress } from '../shared/types'
+import type { RouteReviewUpdate, RouteProgressStage, RoutingTileProgress, RouteWorkProgress } from '../shared/types'
 
-const progressListeners = new Map<string, (stage: RouteProgressStage, tile?: RoutingTileProgress) => void>()
-ipcRenderer.on(IPC.ROUTE_PROGRESS, (_event, payload: { requestKey: string; stage: RouteProgressStage; tile?: RoutingTileProgress }) => {
-  progressListeners.get(payload.requestKey)?.(payload.stage, payload.tile)
+const progressListeners = new Map<string, Parameters<RoadPlanAPI['onRouteProgress']>[1]>()
+ipcRenderer.on(IPC.ROUTE_PROGRESS, (_event, payload: { requestKey: string; stage: RouteProgressStage; tile?: RoutingTileProgress; work?: RouteWorkProgress }) => {
+  progressListeners.get(payload.requestKey)?.(payload.stage, payload.tile, payload.work)
 })
 
 const api: RoadPlanAPI = {
@@ -58,6 +58,7 @@ const api: RoadPlanAPI = {
   reconstructCorridor: (request) => ipcRenderer.invoke(IPC.ROUTE_RECONSTRUCT, request),
   computeRoute: (waypoints, mode, requestKeyOrOpts) =>
     ipcRenderer.invoke(IPC.ROUTE_COMPUTE, waypoints, mode, requestKeyOrOpts),
+  passengerAccess: (from, to, nogos) => ipcRenderer.invoke(IPC.ROUTE_PASSENGER_ACCESS, from, to, nogos),
   onRouteReviewUpdate: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, update: RouteReviewUpdate) => listener(update)
     ipcRenderer.on(IPC.ROUTE_REVIEW_UPDATE, handler)

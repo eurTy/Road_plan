@@ -14,10 +14,12 @@ export interface CyclingRouteMetrics {
   roadAdjustmentM?: number
   elevationTrace?: Coord[]
   unknownGrades?: ReadonlySet<number>
+  measured?: { ascentM: number; missingM: number; gaps: { key: string; allowanceM: number }[] }
 }
 
 type MeasuredRoute = Pick<RouteResult, 'coordinates' | 'source' | 'ascentM' | 'parts' | 'auditIncomplete'> & {
   auditRows?: readonly (StructureAuditRow | null)[]
+  accessDataMissing?: boolean
   elevationSource?: string
 }
 
@@ -106,7 +108,9 @@ export function cyclingRouteMetrics(route: MeasuredRoute): CyclingRouteMetrics {
   const fromOneGraph = route.source !== 'direct' && route.source !== 'amap-cycling'
   const trace = !hasFerry && fromOneGraph && elevationSource && route.parts?.every((p) => p.source === route.source) !== false &&
     route.coordinates.some((point) => isValidElevation(point[2]))
-  return { distanceM, mainRoadM, secondaryRoadM, classifiedM, continuityM, roadAdjustmentM,
+  const measured = trace && route.auditRows?.length && !route.accessDataMissing && !hasElevation
+    ? partialMeasurement(route.coordinates, distanceM, unknownGrades) : undefined
+  return { distanceM, mainRoadM, secondaryRoadM, classifiedM, continuityM, roadAdjustmentM, measured,
     ascentM, elevationSource: hasElevation || trace ? elevationSource : undefined,
     elevationTrace: trace ? route.coordinates : undefined, unknownGrades }
 }
@@ -114,12 +118,62 @@ export function cyclingRouteMetrics(route: MeasuredRoute): CyclingRouteMetrics {
 export const weightedRoadDistance = (route: CyclingRouteMetrics): number =>
   route.distanceM - 0.10 * route.mainRoadM - 0.04 * route.secondaryRoadM + (route.roadAdjustmentM ?? 0)
 
+// Use actual missing road length, not the number of vertices. This margin is
+// only for ranking. Never fill a gap in the track, elevation chart or export.
+function partialMeasurement(line: Coord[], distanceM: number, unknown?: ReadonlySet<number>) {
+  let missingM = 0, gapM = 0, start = -1
+  const gaps: { key: string; allowanceM: number }[] = []
+  for (let i = 1; i < line.length; i++) {
+    const a = line[i - 1], b = line[i]
+    if (!unknown?.has(i) && isValidElevation(a[2]) && isValidElevation(b[2])) continue
+    if (start < 0) start = i - 1
+    gapM += fastHaversineMeters(a[0], a[1], b[0], b[1])
+    if (missingM + gapM > distanceM * .05) return
+    if (!isValidElevation(b[2]) && i !== line.length - 1) continue
+    missingM += gapM
+    const startZ = line[start][2]
+    const rise = isValidElevation(startZ) && isValidElevation(b[2]) ? b[2] - startZ : 0
+    const key = line.slice(start, i + 1).map(([lon, lat, z], j) =>
+      [lon, lat, z, j > 0 && !!unknown?.has(start + j)].join(',')).join('|')
+    gaps.push({ key, allowanceM: Math.max(gapM * .35, rise) })
+    start = -1
+    gapM = 0
+  }
+  if (!missingM) return
+  const { ascentM } = computeElevationGain(line, 0, line.length - 1, unknown)
+  return { ascentM, missingM, gaps }
+}
+
+// Identical unsurveyed spans cancel even if one fork has additional gaps.
+// Consume each occurrence at most once, in route order, without snap tolerance.
+function unmatchedAllowance(lower: CyclingRouteMetrics, higher: CyclingRouteMetrics) {
+  if (!lower.measured) return 0
+  const positions = new Map<string, number[]>()
+  const other = higher.measured?.gaps ?? []
+  for (let i = other.length - 1; i >= 0; i--) {
+    const key = other[i].key, indices = positions.get(key)
+    if (indices) indices.push(i)
+    else positions.set(key, [i])
+  }
+  let last = -1, allowance = 0
+  for (const { key, allowanceM } of lower.measured.gaps) {
+    const indices = positions.get(key)
+    while (indices?.length && indices.at(-1)! <= last) indices.pop()
+    if (indices?.length) last = indices.pop()!
+    else allowance += allowanceM
+  }
+  return allowance
+}
+
+function sameStop(x: Coord, y: Coord) {
+  return x[2] === y[2] && ((x[0] === y[0] && x[1] === y[1]) ||
+    isValidElevation(x[2]) && fastHaversineMeters(x[0], x[1], y[0], y[1]) <= 2)
+}
+
 function relativeAscentSaving(a: Coord[], b: Coord[], aUnknown?: ReadonlySet<number>, bUnknown?: ReadonlySet<number>): number | undefined {
   const sameSample = (x: Coord, y: Coord) => x[0] === y[0] && x[1] === y[1] && x[2] === y[2]
   // Re-snapping a serialized road endpoint can shift it slightly. Only the
   // outer stops have the join tolerance. Missing edges still match exactly.
-  const sameStop = (x: Coord, y: Coord) => sameSample(x, y) ||
-    isValidElevation(x[2]) && x[2] === y[2] && fastHaversineMeters(x[0], x[1], y[0], y[1]) <= 2
   if (!sameStop(a[0], b[0]) || !sameStop(a[a.length - 1], b[b.length - 1])) return
   // A shared gap may sit between two fully surveyed forks. Cancel it only
   // when both directed edges, heights, flags and traversal order match.
@@ -141,11 +195,26 @@ function relativeAscentSaving(a: Coord[], b: Coord[], aUnknown?: ReadonlySet<num
     computeElevationGain(b, 0, b.length - 1, bUnknown).ascentM
 }
 
-export function comparableAscentSaving(baseline: CyclingRouteMetrics, route: CyclingRouteMetrics): number | undefined {
+export function compareAscent(baseline: CyclingRouteMetrics, route: CyclingRouteMetrics) {
   if (!baseline.elevationSource || route.elevationSource !== baseline.elevationSource) return
-  return baseline.ascentM !== undefined && route.ascentM !== undefined ? baseline.ascentM - route.ascentM :
-    baseline.elevationTrace && route.elevationTrace
-      ? relativeAscentSaving(baseline.elevationTrace, route.elevationTrace, baseline.unknownGrades, route.unknownGrades) : undefined
+  if (baseline.ascentM !== undefined && route.ascentM !== undefined) {
+    return { saving: baseline.ascentM - route.ascentM, method: 'absolute' as const }
+  }
+  const a = baseline.elevationTrace, b = route.elevationTrace
+  if (!a || !b || !sameStop(a[0], b[0]) || !sameStop(a.at(-1)!, b.at(-1)!)) return
+  const shared = relativeAscentSaving(a, b, baseline.unknownGrades, route.unknownGrades)
+  if (shared !== undefined) return { saving: shared, method: 'common-sections' as const }
+  const left = baseline.ascentM ?? baseline.measured?.ascentM
+  const right = route.ascentM ?? route.measured?.ascentM
+  if (left === undefined || right === undefined) return
+  const saving = left - right
+  const margin = saving > 0 ? unmatchedAllowance(route, baseline) : unmatchedAllowance(baseline, route)
+  if (Math.abs(saving) <= margin) return
+  return { saving, method: 'bounded' as const }
+}
+
+export function comparableAscentSaving(baseline: CyclingRouteMetrics, route: CyclingRouteMetrics): number | undefined {
+  return compareAscent(baseline, route)?.saving
 }
 
 const scoreEpsilon = 0.000001

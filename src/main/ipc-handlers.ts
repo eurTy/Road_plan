@@ -23,6 +23,7 @@ import type {
   PrivacyZone,
   PreviewLegRequest,
   RouteComputeOptions,
+  RouteProgressStage,
   RoutePlan,
   RoutingMode,
   SegmentKind
@@ -309,13 +310,20 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
       }
       const privacyZones = routingPrivacyZones()
       const requestKey = typeof requestKeyOrOpts === 'string' ? requestKeyOrOpts : requestKeyOrOpts?.requestKey
+      let current: RouteProgressStage = 'routing'
       return routing.route(waypoints, mode, requestKeyOrOpts, undefined, privacyZones, requestKey ? (stage, tile) => {
+        current = stage
         if (!_ev.sender.isDestroyed()) _ev.sender.send(IPC.ROUTE_PROGRESS, { requestKey, stage, tile })
       } : undefined, (update) => {
         if (!_ev.sender.isDestroyed()) _ev.sender.send(IPC.ROUTE_REVIEW_UPDATE, update)
-      })
+      }, requestKey ? (work) => {
+        if (!_ev.sender.isDestroyed()) _ev.sender.send(IPC.ROUTE_PROGRESS, { requestKey, stage: current, work })
+      } : undefined)
     }
   )
+
+  ipcMain.handle(IPC.ROUTE_PASSENGER_ACCESS, (_ev, from, to, nogos) =>
+    routing.suggestPassengerTransfer(from, to, routingPrivacyZones(), nogos))
 
   ipcMain.handle(IPC.ROUTE_RECONSTRUCT, (_ev, request) =>
     routing.reconstructCorridor(request, routingPrivacyZones()))

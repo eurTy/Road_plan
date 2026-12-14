@@ -195,7 +195,10 @@ describe('online BRouter and bundled fallback', () => {
     const touch = vi.spyOn(BRouterTileCache.prototype, 'touch')
     const local = vi.spyOn(localRuntime, 'localHttp').mockImplementation(async () => road())
     const stages: string[] = []
-    const result = await service.route(points, 'cycle-frontage', { requestKey: 'deny' }, undefined, [], (stage) => stages.push(stage))
+    const progress: number[] = []
+    const result = await service.route(points, 'cycle-frontage', { requestKey: 'deny' }, undefined, [],
+      stage => stages.push(stage), undefined, work => progress.push(100 * work.completed / work.total))
+    expect(progress).toEqual([20,40,60,80,100])
     expect(stages).toEqual(['routing-online', 'routing'])
     expect(result.source).toBe('local-brouter')
     expect(result.diagnostics).toMatchObject({ policy: 'online', cached: true,

@@ -667,6 +667,9 @@ async function main() {
         return data.features.length === 2 && data.features.every(f => f.properties.legIndex !== 1)
       })
       assert.equal(await win.locator('[data-stop-coordinates]').count(), 4)
+      await win.getByRole('button', { name:'就近接续' }).click()
+      await win.getByText(/就近经.*换乘/).first().waitFor()
+      assert.equal(await win.locator('[data-stop-coordinates]').count(), 4)
       assert.equal(await win.getByText('未接通', { exact: true }).count(), 0)
       const output = path.join(tmpUserData, 'transfer.gpx')
       await app.evaluate(({ dialog }, filePath) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath }) }, output)
@@ -683,10 +686,11 @@ async function main() {
       routeGate = new Promise(resolve => { release = resolve })
       try {
         await clickReviewStops([[9, 49.6], [9.16, 49.6]])
-        const bar = win.getByTestId('map-activity')
+        const bar = win.getByTestId('leg-progress-0')
         await bar.waitFor()
-        assert.equal((await bar.boundingBox()).height, 2)
-        assert.equal(await bar.innerText(), '')
+        assert.equal(await bar.getAttribute('role'), 'progressbar')
+        assert.match(await bar.innerText(), /^\d+%$/)
+        assert.equal(parseInt(await bar.innerText()), Number(await bar.getAttribute('aria-valuenow')))
       } finally { release(); routeGate = undefined }
       const chart = win.getByTestId('elevation-chart-container').locator('canvas')
       await chart.waitFor()
@@ -1419,7 +1423,7 @@ async function main() {
 
     await win.waitForSelector('text=途经点 (5)', { timeout: 8000 })
     await traceWaypoints('five-clicks')
-    await win.locator('text=算路中...').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {})
+    await win.locator('[data-testid^="leg-progress-"]').first().waitFor({ state: 'hidden', timeout: 12000 })
     await waitForMode('cycle-main', 4)
     assert.equal(await win.locator('[data-waypoint-mode]').count(), 0)
 
@@ -1451,7 +1455,7 @@ async function main() {
 
     // Right-click inserts an explicit stop. Dragging a road changes its geometry without adding a stop.
     const findRouteMidpointScreen = async () => {
-      await win.locator('text=算路中...').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {})
+      await win.locator('[data-testid^="leg-progress-"]').first().waitFor({ state: 'hidden', timeout: 12000 })
       await win.waitForTimeout(180)
       return win.evaluate(() => {
         const m = window.__roadplanMap
@@ -1576,7 +1580,7 @@ async function main() {
     console.log('E2E: dragging, two preview states, cancellation, commit and undo passed')
 
     // Right-click avoidance and switching the strategy on all current cycling legs.
-    await win.locator('text=算路中...').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {})
+    await win.locator('[data-testid^="leg-progress-"]').first().waitFor({ state: 'hidden', timeout: 12000 })
     const midPtNogo = await findRouteMidpointScreen()
     assert(midPtNogo, 'Expected rendered route midpoint for add-nogo test')
     await win.mouse.click(midPtNogo.x, midPtNogo.y, { button: 'right' })
@@ -1677,12 +1681,12 @@ async function main() {
     await win.locator('[data-avoid-risk="bridge"]').first().waitFor({ state: 'visible', timeout: 5000 })
     allowBridgeBypass = true
     await win.locator('[data-avoid-risk="bridge"]').first().click()
-    await win.locator('text=算路中...').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {})
+    await win.locator('[data-testid^="leg-progress-"]').first().waitFor({ state: 'hidden', timeout: 12000 })
     await win.locator('[data-nogo-id]').first().waitFor({ state: 'visible', timeout: 5000 })
     assert.strictEqual(await win.locator('[data-nogo-id]').count(), 1, 'Expected 1 nogo marker after one-click bridge avoid')
     bridgeNeedsReview = false
     await win.locator('[data-testid="clear-nogos-btn"]').click()
-    await win.locator('text=算路中...').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {})
+    await win.locator('[data-testid^="leg-progress-"]').first().waitFor({ state: 'hidden', timeout: 12000 })
     assert.strictEqual(await win.locator('[data-nogo-id]').count(), 0, 'Expected nogo markers cleared')
 
     const sidebarSteepToggle = win.locator('[data-testid="sidebar-steep-toggle"]').first()
@@ -1710,7 +1714,7 @@ async function main() {
     const restoreRisksBtn = win.locator('[data-testid="restore-dismissed-risks-btn"]')
     await restoreRisksBtn.waitFor({ state: 'visible', timeout: 5000 })
     await restoreRisksBtn.click()
-    await win.locator('text=算路中...').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {})
+    await win.locator('[data-testid^="leg-progress-"]').first().waitFor({ state: 'hidden', timeout: 12000 })
     await win.locator('[data-testid="elevation-steep-toggle"]').first().waitFor({ state: 'visible', timeout: 5000 })
 
     // The fixture has one ambiguous carriageway and two connected alternative corridors.
@@ -1721,7 +1725,7 @@ async function main() {
     reviewBridge = true
     routeGate = new Promise((resolve) => { releaseRouteGate = resolve })
     await clickReviewStops()
-    await win.getByText('算路中…', { exact: true }).first().waitFor()
+    await win.getByTestId('leg-progress-0').waitFor()
     assert.equal(await win.getByTestId('plan-ascent').innerText(), '—')
     assert.equal(await win.getByTestId('plan-descent').innerText(), '—')
     await win.getByTestId('elevation-empty').getByText('等待算路').waitFor()

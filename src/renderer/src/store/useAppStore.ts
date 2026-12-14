@@ -35,7 +35,7 @@ import { ferryStatus } from '@shared/route-ferry'
 import { projectBends } from '@shared/route-bends'
 import { bendSolvePoints, measureCompletedRoutes, normalizeRouteElevations, planLegBend, projectOnCompletedRoute,
   type BendEdit } from '@shared/route-measurements'
-import { DEFAULT_PASSAGE_PREFERENCES, normalizePassagePreferences, type PassagePreferences } from '@shared/types'
+import { DEFAULT_PASSAGE_PREFERENCES, normalizePassagePreferences, ROUTE_TASKS, type PassagePreferences } from '@shared/types'
 import type {
   AppMode,
   AuditReportSummary,
@@ -56,6 +56,7 @@ import type {
   RoutePart,
   RoutePlan,
   RouteProgressStage,
+  RouteWorkProgress,
   RouteResult, ReviewIdentity, RouteReviewUpdate,
   RouteRiskSegment,
   RouteWaypoint,
@@ -238,6 +239,7 @@ interface AppState {
   cuePoints: CuePoint[]
   isRouting: boolean
   routeProgress: Partial<Record<string, RouteProgressStage>>
+  routeWork: Partial<Record<string, RouteWorkProgress>>
   routeTileProgress: Partial<Record<string, RoutingTileProgress>>
   undoStack: PlannerSnapshot[]
   redoStack: PlannerSnapshot[]
@@ -326,6 +328,7 @@ interface AppState {
   setEndWaypoint: (lon: number, lat: number, label?: string) => Promise<void>
   removeWaypoint: (index: number) => Promise<void>
   setTransfer: (index: number, endpoints?: [BendPoint, BendPoint]) => Promise<void>
+  rematchTransfer: (index: number) => Promise<void>
   setLegMode: (legIndex: number, mode: RoutingMode) => Promise<void>
   retryLeg: (legId: string) => Promise<void>
   cancelLegDownload: (legId: string) => void
@@ -373,6 +376,14 @@ export function canSetTransfer(leg: RouteLeg): boolean {
 }
 
 const transferEditWarning = '请先将非骑行接续改回骑行，再调整分段'
+
+export function canRematchTransfer(legs: RouteLeg[], index: number) {
+  const middle = legs[index]
+  return middle?.mode === 'transfer' && !!middle.fromWaypointId?.startsWith('wp_transfer_') &&
+    !!middle.toWaypointId?.startsWith('wp_transfer_') && [legs[index - 1], legs[index + 1]].every(l =>
+      l && isCyclingMode(l.mode) && !l.isPending && !l.viaCoords?.length && !l.mergedBreaks?.length &&
+      !l.requestedMode && !l.selectedAlternativeId)
+}
 
 /** Reindexing other legs copies the wrapper, but leaves this road and its controls intact. */
 export function currentBendLeg(legs: RouteLeg[], original: RouteLeg): RouteLeg | undefined {
@@ -507,8 +518,7 @@ function applyReview(packet: RouteReviewUpdate) {
     blockedByProhibition: r.blockedByProhibition, accessRerouted: r.accessRerouted,
     needsManualVerify: needsVerification(r, leg.mode, risks)
   })
-  if (packet.status === 'reviewed') cacheFinalLeg(job.cacheKey, updated, r)
-  else legCache.delete(job.cacheKey)
+  cacheAcceptedLeg(job.cacheKey, updated, r, r.risks, undefined, packet.status)
   const started = firstFrameStarts.get(leg.coordinates)
   if (started !== undefined && !updated.isDirectFallback) firstFrameStarts.set(updated.coordinates, started)
   const legs = state.legs.map(l => l === leg ? updated : l)
@@ -556,16 +566,18 @@ function finishLegJob(legId: string, token: number, warning = '本段算路未�
     const isRouting = activeLegTokens.size > 0
     const { [legId]: _completed, ...routeProgress } = state.routeProgress
     const { [legId]: _completedTile, ...routeTileProgress } = state.routeTileProgress
+    const { [legId]: _completedWork, ...routeWork } = state.routeWork
+    const completed = { isRouting, routeProgress, routeTileProgress, routeWork }
     const index = state.legs.findIndex((leg) => leg.id === legId)
-    if (index < 0) return { isRouting, routeProgress, routeTileProgress }
+    if (index < 0) return completed
     const current = state.legs[index]
     if (!current.isPending) {
       // A failed refresh may have kept the former geometry. Its review was
       // cancelled when this edit began, so the old hold must not survive it.
-      if (!current.reviewPending || reviews.has(legId)) return { isRouting, routeProgress, routeTileProgress }
+      if (!current.reviewPending || reviews.has(legId)) return completed
       const legs = [...state.legs]
       legs[index] = { ...current, reviewPending: undefined, needsManualVerify: true }
-      return { isRouting, routeProgress, routeTileProgress, legs }
+      return { ...completed, legs }
     }
     // A rejected or cancelled request must release its still-current placeholder.
     const legs = [...state.legs]
@@ -573,7 +585,7 @@ function finishLegJob(legId: string, token: number, warning = '本段算路未�
     legs[index] = { ...leg, isPending: undefined, isDirectFallback: true, warning, review: undefined,
       originalPath: undefined, selectedAlternativeId: undefined,
       parts: [{ startIndex: 0, endIndex: leg.coordinates.length - 1, source: 'direct', warning }] }
-    return { isRouting, routeProgress, routeTileProgress, legs, cuePoints: syncCueDistances(state.cuePoints, legs) }
+    return { ...completed, legs, cuePoints: syncCueDistances(state.cuePoints, legs) }
   })
 }
 
@@ -600,10 +612,11 @@ function cancelLegJob(legId: string): void {
   activeLegTokens.delete(legId)
   pendingLegReplies.get(token)?.()
   useAppStore.setState((state) => {
-    if (!state.routeProgress[legId]) return state
+    if (!state.routeProgress[legId] && !state.routeWork[legId]) return state
     const { [legId]: _cancelled, ...routeProgress } = state.routeProgress
     const { [legId]: _cancelledTile, ...routeTileProgress } = state.routeTileProgress
-    return { routeProgress, routeTileProgress }
+    const { [legId]: _cancelledWork, ...routeWork } = state.routeWork
+    return { routeProgress, routeTileProgress, routeWork }
   })
   void stopEngineRoute(routeJobKey(token))
 }
@@ -612,10 +625,10 @@ function clearAllLegJobs(): void {
   for (const id of reviews.keys()) forgetReview(id, !activeLegTokens.has(id))
   activeLegTokens.clear()
   for (const stopWaiting of pendingLegReplies.values()) stopWaiting()
-  useAppStore.setState({ routeProgress: {}, routeTileProgress: {} })
+  useAppStore.setState({ routeProgress: {}, routeTileProgress: {}, routeWork: {} })
 }
 
-type RouteJobOptions = Pick<RouteComputeOptions, 'strategyChange' | 'dragEdit'> & { mergedPart?: boolean }
+type RouteJobOptions = Pick<RouteComputeOptions, 'strategyChange' | 'dragEdit'> & { mergedPart?: boolean; reuseLocalGraph?: boolean }
 
 function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: string, token: number,
   cacheKey: string, options: RouteJobOptions = {}): Promise<RouteResult | undefined> {
@@ -636,8 +649,13 @@ function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: s
     let lastStage: RouteProgressStage | undefined
     let coverageDeadline: number | undefined
     startTimer(routeTimeout)
-    unsubscribe = api.onRouteProgress?.(key, (stage, tile) => {
+    useAppStore.setState(state => ({ routeWork: { ...state.routeWork, [legId]: {completed: 0, total: ROUTE_TASKS.length} } }))
+    unsubscribe = api.onRouteProgress?.(key, (stage, tile, work) => {
       if (!isLegJobActive(legId, token)) return
+      if (work) {
+        useAppStore.setState(state => ({ routeWork: { ...state.routeWork, [legId]: work } }))
+        return
+      }
       // A second graph attempt or strategy comparison can start in the same phase.
       // Repeated tile byte updates must never extend the absolute download deadline.
       if (stage !== lastStage || (options.dragEdit && stage !== 'preparing-coverage')) {
@@ -683,13 +701,13 @@ function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: s
   })
 }
 
-function buildComputeRouteArg(requestKey: string, { strategyChange, dragEdit }: RouteJobOptions): RouteComputeOptions {
+function buildComputeRouteArg(requestKey: string, { strategyChange, dragEdit, reuseLocalGraph }: RouteJobOptions): RouteComputeOptions {
   const { amapKey, preferLocal, passagePreferences } = useAppStore.getState()
   return {
     requestKey,
     strategyChange,
     dragEdit,
-    preferLocal: preferLocal || undefined,
+    preferLocal: preferLocal || reuseLocalGraph || undefined,
     passagePreferences,
     amapReviewKey: amapKey.trim() || undefined,
     nogos: currentNogoPoints.length > 0 ? currentNogoPoints : undefined
@@ -853,12 +871,19 @@ function getCachedLeg(
   }
 }
 
-function cacheFinalLeg(key: string, leg: ComputedLeg, result: RouteResult, risks = result.risks,
-  pendingWrites?: Array<() => void>): void {
+// A cancelled supplementary review is not a final result. Keep its already
+// audited first line only for a strategy round trip on this exact live leg.
+const strategySnapshotKey = (key: string, legId: string) => `strategy:${legId}:${key}`
+
+function cacheAcceptedLeg(key: string, leg: ComputedLeg, result: RouteResult, risks = result.risks,
+  pendingWrites?: Array<() => void>, status = result.diagnostics?.reviewStatus): void {
+  const snapshotKey = strategySnapshotKey(key, leg.id)
+  const provisional = !!result.reviewPending || !!status && status !== 'reviewed'
+  legCache.delete(snapshotKey)
   // A completed review or a non-blocking notice is part of the result, not a reason to repeat the solve.
-  if (result.reviewPending || result.aborted || result.transientFailure || result.blockedByProhibition ||
-      (result.diagnostics?.reviewStatus && result.diagnostics.reviewStatus !== 'reviewed') ||
-      leg.routingIssue || leg.auditIncomplete || leg.isDirectFallback || !Number.isFinite(leg.distanceM) ||
+  if (result.aborted || result.transientFailure || result.blockedByProhibition ||
+      (provisional && !result.graphAccessComplete) ||
+      leg.routingIssue || (leg.auditIncomplete && !result.graphAccessComplete) || leg.isDirectFallback || !Number.isFinite(leg.distanceM) ||
       leg.distanceM <= 0 || navigationExportIssue([{ ...leg, risks }])) {
     legCache.delete(key)
     return
@@ -866,17 +891,21 @@ function cacheFinalLeg(key: string, leg: ComputedLeg, result: RouteResult, risks
   const stored: RouteLeg = {
     ...leg,
     risks,
+    reviewPending: undefined,
+    diagnostics: provisional && leg.diagnostics
+      ? { ...leg.diagnostics, reviewStatus: status ?? 'unavailable' } : leg.diagnostics,
     needsManualVerify: result.needsManualVerify,
     coordinates: cloneCoords(leg.coordinates),
     viaCoords: leg.viaCoords?.map(copyBend)
   }
   // A snapped road can still be rejected by the caller's join check. Only
   // publish accepted replacements, including the sublegs of a merged route.
-  if (pendingWrites) pendingWrites.push(() => storeFinalLeg(key, stored))
-  else storeFinalLeg(key, stored)
+  const publish = () => storeAcceptedLeg(provisional ? snapshotKey : key, stored)
+  if (pendingWrites) pendingWrites.push(publish)
+  else publish()
 }
 
-function storeFinalLeg(key: string, stored: RouteLeg): void {
+function storeAcceptedLeg(key: string, stored: RouteLeg): void {
   if (legCache.has(key)) legCache.delete(key)
   legCache.set(key, stored)
   if (legCache.size > LEG_CACHE_MAX) {
@@ -1057,9 +1086,13 @@ async function computeLeg(
   const cacheFrom = logicalStop(from, options?.originalStops?.[0])
   const cacheTo = logicalStop(to, options?.originalStops?.[1])
   let cacheKey = buildLegCacheKey(cacheFrom, cacheTo, mode, viaCoords)
-  if (options?.bypassCache) legCache.delete(cacheKey)
-  else {
-    const cached = getCachedLeg(from, to, fromIndex, toIndex, mode, viaCoords, preserveId, cacheKey)
+  const snapshotKey = strategySnapshotKey(cacheKey, preserveId)
+  if (options?.bypassCache) {
+    legCache.delete(cacheKey)
+    legCache.delete(snapshotKey)
+  } else {
+    const read = (key: string) => getCachedLeg(from, to, fromIndex, toIndex, mode, viaCoords, preserveId, key)
+    const cached = read(cacheKey) ?? (options?.strategyChange ? read(snapshotKey) : null)
     const matches = (point: RouteWaypoint, anchor: Coord) => fastHaversineMeters(point.lon, point.lat, anchor[0], anchor[1]) <= 2
     const draggingBend = options?.dragEdit && viaCoords?.length
     if (cached && ((!draggingBend && cacheFrom === from) || matches(from, cached.coordinates[0])) &&
@@ -1073,7 +1106,16 @@ async function computeLeg(
 
   let res: RouteResult | undefined
   try {
-    res = await requestLegRoute(routePts, mode, preserveId, jobToken, cacheKey, options)
+    // After a successful local fallback, keep comparing strategies on that graph.
+    // Online and local elevation encoding can differ even on the very same road.
+    const reuseLocalGraph = options?.strategyChange && !options.bypassCache &&
+      (['cycle-main', 'cycle-low-climb', 'cycle-shortest'] as const).some(previous => {
+        if (previous === mode) return false
+        const key = buildLegCacheKey(cacheFrom, cacheTo, previous, viaCoords)
+        const leg = legCache.get(key) ?? legCache.get(strategySnapshotKey(key, preserveId))
+        return leg?.id === preserveId && !!leg.parts?.length && leg.parts.every(part => part.source === 'local-brouter')
+      })
+    res = await requestLegRoute(routePts, mode, preserveId, jobToken, cacheKey, { ...options, reuseLocalGraph })
     const job = reviews.get(preserveId)
     if (viaCoords && res?.removedShapeIndices?.length && isLegJobActive(preserveId, jobToken)) {
       const count = viaCoords.length
@@ -1162,7 +1204,7 @@ async function computeLeg(
   if (res.diagnostics?.timings && !isDirectFallback) firstFrameStarts.set(leg.coordinates, started)
   if (routingProjectRevision === projectRevision &&
       (!options?.dragEdit || !viaCoords?.length || keepsRoadEndpoints(routePts, leg.coordinates))) {
-    cacheFinalLeg(cacheKey, leg, res, rawRisks, options?.pendingWrites)
+    cacheAcceptedLeg(cacheKey, leg, res, rawRisks, options?.pendingWrites)
   }
   return record(leg)
 }
@@ -1444,7 +1486,9 @@ async function recomputeLegsBatch(
           }
           if (keepGeometry && (resolved.isDirectFallback || !connected)) {
             if (resolved.blockedByProhibition || resolved.risks?.some((risk) => affectsPreviousRoad(leg, risk))) {
-              legCache.delete(buildLegCacheKey(fromWp, toWp, leg.mode, leg.viaCoords))
+              const previousKey = buildLegCacheKey(fromWp, toWp, leg.mode, leg.viaCoords)
+              legCache.delete(previousKey)
+              legCache.delete(strategySnapshotKey(previousKey, legId))
             } else if (strategyChange) {
               reportStrategyIssue(resolved.limitExceededM ? ROUTE_LEG_LIMIT_MESSAGE :
                 resolved.isDirectFallback ? '策略未生效，可重算' : '新路线与相邻分段未接通，可重算')
@@ -1554,6 +1598,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   cuePoints: [],
   isRouting: false,
   routeProgress: {},
+  routeWork: {},
   routeTileProgress: {},
   undoStack: [],
   redoStack: [],
@@ -2073,7 +2118,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         finishLegJob(legId, token)
         const index = get().legs.findIndex(l => l.id === legId)
         if (index < 0) return
-        get().pushToast(`经${port.name}接续。口岸内请下车并按现场指示通行，导航分段导出`, 'info')
+        get().pushToast(`经${port.name}换乘，导航分段导出。请自行确认通关及携车条件`, 'info')
         await get().setTransfer(index, port.endpoints)
       }
     } catch (err) {
@@ -2503,7 +2548,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (index < 0 || index >= s.waypoints.length) return
     if (index > 0 && index < s.waypoints.length - 1 &&
         (s.legs[index - 1].mode === 'transfer' || s.legs[index].mode === 'transfer')) {
-      s.pushToast(transferEditWarning, 'warning')
+      const mid = s.legs[index]?.mode === 'transfer' ? index : index - 1
+      s.pushToast(canRematchTransfer(s.legs, mid) ? '可点「就近接续」更换两端，或改回骑行后删除' : transferEditWarning, 'warning')
       return
     }
     const snap = createSnapshot(s)
@@ -2622,6 +2668,45 @@ export const useAppStore = create<AppState>((set, get) => ({
     } finally {
       finishLegJob(bridgeLegId, bridgeToken)
     }
+  },
+
+  rematchTransfer: async (index) => {
+    const initial = get()
+    if (!canRematchTransfer(initial.legs, index)) return
+    const from = initial.waypoints[index - 1], to = initial.waypoints[index + 2]
+    const point = (w: RouteWaypoint): BendPoint => [w.lon, w.lat]
+    const port = await getRoadPlanApi().passengerAccess(point(from), point(to), initial.nogoPoints).catch(() => undefined)
+    const s = get()
+    if (s.project !== initial.project || s.nogoPoints !== initial.nogoPoints ||
+        [index - 1, index, index + 1].some(i => s.legs[i] !== initial.legs[i] || activeLegTokens.has(s.legs[i].id))) return
+    if (!port) {
+      s.pushToast('附近没有可用的客运接续，已保留原路线', 'warning')
+      return
+    }
+    const same = port.endpoints.map((p, i) => fastHaversineMeters(...point(s.waypoints[index + i]), ...p) <= 2)
+    const outer = [index - 1, index + 1]
+    const changed = outer.filter((i, n) => !same[n] || s.legs[i].isDirectFallback)
+    if (changed.length) {
+      const waypoints = [...s.waypoints], legs = [...s.legs]
+      for (const [n, [lon, lat]] of port.endpoints.entries()) {
+        if (!same[n]) waypoints[index + n] = { id: nextLegId('wp_transfer'), lon, lat }
+      }
+      legs[index] = transferLeg(nextLegId('leg_transfer'), waypoints[index], waypoints[index + 1], index)
+      for (const i of changed) {
+        cancelLegJob(legs[i].id)
+        legs[i] = buildPendingLeg(nextLegId(), waypoints[i], waypoints[i + 1], i, i + 1, legs[i].mode)
+      }
+      set({ waypoints, legs, cuePoints: syncCueDistances(s.cuePoints, legs), pendingInsertLegIndex: null,
+        choicePrompt: null, focusedRisk: null, undoStack: [...s.undoStack.slice(-24), createSnapshot(s)], redoStack: [] })
+      await recomputeLegsBatch(get, set, changed, { surfaceWarningToast: false })
+      const current = get().legs
+      if (current[index] !== legs[index]) return
+      if (changed.some(i => navigationExportIssue([current[i]]))) {
+        get().pushToast('接续两侧未完全接通，可调整点位或撤销', 'warning')
+        return
+      }
+    }
+    get().pushToast(`就近经${port.name}换乘，请确认通关及携车条件`, 'info')
   },
 
   setTransfer: async (index, endpoints) => {

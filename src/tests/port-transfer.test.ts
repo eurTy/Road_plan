@@ -22,6 +22,21 @@ it('offers passenger approaches in travel order only across nearby boundaries', 
   expect(passengerTransfer(origin, [9, 49])).toBeUndefined()
 })
 
+it('ranks passenger access by both approaches and the transfer span independently of registry order', () => {
+  const west: [number,number] = [114.038,22.451], city: [number,number] = [114.05,22.524]
+  const nearest = passengerTransfer(west, city)!
+  expect(nearest.name).toContain('福田')
+  expect(passengerTransfer(city, west)?.endpoints).toEqual(nearest.endpoints.slice().reverse())
+  expect(passengerTransfer([114.034,22.447],[114.0791,22.532])?.name).toContain('皇岗')
+  const remote = passengerTransfer(origin, destination)!
+  const reverse = { ...nearest, endpoints: [nearest.endpoints[1],nearest.endpoints[0]] as typeof nearest.endpoints }
+  for (const entries of [[reverse, remote], [remote, reverse]]) expect(passengerTransfer(west, city, entries)).toEqual(nearest)
+  const service = new BRouterService('unused', 'resources/profiles')
+  expect(service.suggestPassengerTransfer(west, city, null)).toBeUndefined()
+  expect(service.suggestPassengerTransfer(west, city, [{ zoneId: 'home', shapeType: 'circle',
+    name: 'home', radiusM: 80, enabled: true, coordinates:[nearest.endpoints[0]], exitGates:[], createdAt:'' }])).toBeUndefined()
+})
+
 it('distinguishes a road network break from an outage and respects avoided passenger entrances', async () => {
   vi.stubEnv('AMAP_WEB_SERVICE_KEY', '')
   const service = new BRouterService('unused', 'resources/profiles')

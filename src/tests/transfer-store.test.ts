@@ -162,6 +162,22 @@ describe('manual non-riding transfer', () => {
     expect(state().legs[3].coordinates).toEqual([access[1], end])
   })
 
+  it('rematches only generated approaches with a single undo, a zero-length break and no repeated lookup of a riding graph', async () => {
+    await state().setTransfer(0, access)
+    const before = state().waypoints
+    const near = [[5.02,45],[5.07,45]]
+    vi.stubGlobal('window', { roadplan: { computeRoute: solve, passengerAccess: async () => ({ name:'客运', endpoints: near }) } })
+    solve.mockClear()
+    await state().rematchTransfer(1)
+    expect(state().waypoints.map(w=>[w.lon,w.lat])).toEqual([start,...near,end])
+    expect(state().legs[1]).toMatchObject(empty)
+    expect(solve.mock.calls.map(([p])=>p)).toEqual([[start,near[0]],[near[1],end]])
+    await state().rematchTransfer(1)
+    expect(solve).toHaveBeenCalledTimes(2)
+    state().undoPlanner()
+    expect(state().waypoints).toEqual(before)
+  })
+
   it('restores an empty transfer after switching projects without any additional solve', async () => {
     const data = new Map<string, unknown>()
     const request = (result: unknown) => {

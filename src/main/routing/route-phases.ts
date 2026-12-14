@@ -58,6 +58,7 @@ export function mergeReviewedRoute(first: RouteResult, checked: RouteResult): Ro
     const best = upgrades[0]
     if (best) return {
       ...first, ...routeGeometry(best), source: best === checked ? checked.source : best.parts![0].source,
+      graphAccessComplete: best === checked ? checked.graphAccessComplete : undefined,
       strategyEvaluation: best === checked ? checked.strategyEvaluation : undefined,
       review: review && { ...review, alternatives: review.alternatives?.filter(a => a.path !== best) }
     }

@@ -239,6 +239,78 @@ describe('progressive planner', () => {
     expect(computeRoute.mock.calls.at(-1)![0][1]).toEqual([114.21, 30.5002])
   })
 
+  it.each(['local-brouter', 'online-brouter'] as const)('keeps the %s comparison on its original graph without changing new legs or manual retries', async source => {
+    state().setDefaultRoutingMode('cycle-low-climb')
+    await plan()
+    const finish = () => {
+      const packet = replies.at(-1)!
+      deliver({ ...packet, result: { ...packet.result, source,
+        parts: packet.result.parts!.map(p => ({ ...p, source })) } })
+    }
+    expect(computeRoute.mock.calls[0][2].preferLocal).toBeUndefined()
+    finish()
+    for (const mode of ['cycle-shortest', 'cycle-main'] as const) {
+      await state().setCyclingStrategy(mode)
+      expect(computeRoute.mock.calls.at(-1)![2].preferLocal).toBe(source === 'local-brouter' ? true : undefined)
+      finish()
+    }
+    await state().setCyclingStrategy('cycle-low-climb')
+    expect(computeRoute).toHaveBeenCalledTimes(3)
+    expect(state().preferLocal).toBe(false)
+    await state().retryLeg(state().legs[0].id)
+    expect(computeRoute).toHaveBeenCalledTimes(4)
+    expect(computeRoute.mock.calls[3][2].preferLocal).toBeUndefined()
+    finish()
+    await add(2)
+    expect(computeRoute.mock.calls[4][2].preferLocal).toBeUndefined()
+  })
+
+  it('keeps a valid road with missing heights and advisory risks reusable through a second full rotation', async () => {
+    await plan()
+    const complete = () => {
+      const packet = replies.at(-1)!
+      const [a,b] = packet.result.coordinates
+      const coords: Coord[] = [a, [(a[0] + b[0]) / 2, a[1]], b]
+      deliver({ ...packet, result: { ...geometry(coords, 1001), graphAccessComplete: true, auditIncomplete: true,
+        risks: [{ kind: 'bridge', label: '桥梁', distanceM: 30, access: 'unverified', coordinates: coords }] } })
+    }
+    complete()
+    for (const mode of ['cycle-low-climb','cycle-shortest'] as const) {
+      await state().setCyclingStrategy(mode)
+      complete()
+    }
+    const onWork = vi.fn()
+    const stop = useAppStore.subscribe(s => { if (Object.keys(s.routeWork).length) onWork() })
+    for (const mode of ['cycle-main','cycle-low-climb','cycle-shortest'] as const) {
+      await state().setCyclingStrategy(mode)
+      expect(state().legs[0]).toMatchObject({ mode, distanceM: 1001, auditIncomplete: true, needsManualVerify: true })
+      expect(state().legs[0].coordinates[1][2]).toBeUndefined()
+    }
+    stop()
+    expect(onWork).not.toHaveBeenCalled()
+    expect(computeRoute).toHaveBeenCalledTimes(3)
+  })
+
+  it('can restore a cancelled first line on the same live leg only, without accepting a late review', async () => {
+    const first = computeRoute.getMockImplementation()!
+    computeRoute.mockImplementationOnce(async (points, mode, opts) => ({
+      ...await first(points, mode, opts),
+      graphAccessComplete: true, diagnostics: { policy:'offline' as const, attempts:[] }
+    }))
+    await plan()
+    const old = replies[0]
+    await state().setCyclingStrategy('cycle-shortest')
+    await state().setCyclingStrategy('cycle-main')
+    expect(computeRoute).toHaveBeenCalledTimes(2)
+    expect(state().legs[0]).toMatchObject({ mode: 'cycle-main', diagnostics: { reused: true, reviewStatus: 'unavailable' } })
+    expect(state().legs[0].reviewPending).toBeUndefined()
+    deliver(old)
+    expect(state().legs[0].distanceM).toBe(1000)
+    await state().removeWaypoint(1)
+    await add(1)
+    expect(computeRoute).toHaveBeenCalledTimes(3)
+  })
+
   it('isolates the result cache after privacy, exclusion and provider changes', async () => {
     const project = { filePath: 'route.gpkg', privacyZones: [] } as unknown as ProjectStatePayload
     state().setProject(project)

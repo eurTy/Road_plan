@@ -320,7 +320,7 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
   .stop-row:is(:hover, :focus-within) .stop-distance { display: none; }
   .stop-detail { padding-left: 27px; }
   .leg-tools { display: flex; }
-  .stop-detail:has(details:not([open])) .leg-tools:not(:has([aria-busy=true], [data-testid^="leg-strategy-status-"], [role=status])) { display: none; }
+  .stop-detail:has(details:not([open])) .leg-tools:not(:has([aria-busy=true], [data-testid^="leg-strategy-status-"], [role=progressbar])) { display: none; }
   .stop-detail details[open] > div { @apply mt-1 rounded-lg border border-line bg-panel p-2; }
 
   .map-bar {

@@ -34,7 +34,7 @@ import { canPrepareRoutingCoverage, isCyclingMode, lacksRoutingCoverage } from '
 import { LegFerry } from './LegFerry'
 import { CUE_TYPE_META, inferCueTypeFromText } from '@shared/opacity'
 import type { CuePoint, CyclingMode, RouteLeg, RouteRiskSegment, RouteWaypoint, RoutingIssue, RoutingMode } from '@shared/types'
-import { canSetTransfer, hasEditableBends, selectMeasuredLegs, useAppStore } from '../store/useAppStore'
+import { canRematchTransfer, canSetTransfer, hasEditableBends, selectMeasuredLegs, useAppStore } from '../store/useAppStore'
 import { steepRiskDetails } from './elevation-profile'
 import { LegRouteSource } from './RoutingDetails'
 import { RouteReviewCard } from './RouteReviewCard'
@@ -157,15 +157,26 @@ function LegStrategy({ leg, index }: { leg: RouteLeg; index: number }) {
 }
 
 function LegRetry({ legId, index }: { legId: string; index: number }) {
-  const busy = useAppStore((s) => s.isLegRouting(legId))
   const stage = useAppStore((s) => s.routeProgress[legId])
+  const work = useAppStore((s) => s.routeWork[legId])
+  const busy = !!work || !!stage
+  const tile = useAppStore((s) => s.routeTileProgress[legId])
   const retry = useAppStore((s) => s.retryLeg)
   const cancel = useAppStore((s) => s.cancelLegDownload)
   const downloading = busy && stage === 'preparing-coverage'
-  const text = downloading ? '下载路网' : '算路中'
-  return <>{busy && <span role="status" data-testid={`leg-progress-${index}`}
-    data-stage={stage} className="text-[11px] text-muted tabular-nums">
-    {text}…
+  const bytes = downloading && tile?.totalBytes ? tile.downloadedBytes / tile.totalBytes : undefined
+  const fraction = bytes ?? (work?.total ? work.completed / work.total : 0)
+  const percent = Math.min(100, Math.max(0, Math.floor(fraction * 100)))
+  const label = bytes !== undefined ? '当前瓦片下载' : '本段算路步骤'
+  const detail = bytes !== undefined ? `${tile!.tile} · ${percent}%` :
+    work ? `已完成 ${work.completed} / ${work.total} 个算路步骤` : '等待算路'
+  return <>{busy && <span role="progressbar" data-testid={`leg-progress-${index}`}
+    data-stage={stage} aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}
+    aria-valuetext={detail} title={detail} className="inline-flex items-center gap-1.5 text-[11px] text-muted tabular-nums">
+    <span aria-hidden="true" className="h-1 w-12 overflow-hidden rounded-full bg-line">
+      <span className="block h-full rounded-full bg-accent" style={{ width: `${percent}%` }} />
+    </span>
+    <span className="w-8 text-right">{percent}%</span>
   </span>}{downloading ? <button type="button" data-testid={`cancel-leg-download-${index}`} title="取消瓦片下载"
     aria-label={`取消第 ${index + 1} 段瓦片下载`} onClick={() => cancel(legId)}
     className="ui-icon-btn size-6 shrink-0">
@@ -286,7 +297,6 @@ export const PlannerSidebar: React.FC = () => {
     return parts?.every((part) => part.roadRef) ? `沿 ${refs.join(' → ')}` : `国道路段 ${refs.join(' → ')}`
   })
   const cuePoints = useAppStore((s) => s.cuePoints)
-  const isRouting = useAppStore((s) => s.isRouting)
   const undoStack = useAppStore((s) => s.undoStack)
   const redoStack = useAppStore((s) => s.redoStack)
   const isDrawingFreehand = useAppStore((s) => s.isDrawingFreehand)
@@ -502,7 +512,7 @@ export const PlannerSidebar: React.FC = () => {
             <div>{incomplete ? '已算里程' : hasUnverifiedWater ? '草案里程' : '总里程'}</div>
             <div data-testid="plan-distance" data-long={measurements.distanceM >= 1000000} className="tabular-nums">
               {hasCompleted ? <>{(measurements.distanceM / 1000).toFixed(2)} <span className="text-[11px] font-normal text-muted">km</span></>
-                : qualitySummary.pendingCount && isRouting ? <span className="text-xs">算路中…</span> : '—'}
+                : '—'}
             </div>
           </div>
           <div>
@@ -702,6 +712,9 @@ export const PlannerSidebar: React.FC = () => {
                     )}
                     <div className="leg-tools flex-wrap items-center justify-between gap-1" data-testid={leg.reviewPending ? `review-pending-${legIndex}` : undefined}>
                       <LegStrategy leg={leg} index={legIndex} />
+                      {canRematchTransfer(legs, legIndex) && <button type="button" className="text-[11px] text-muted hover:text-ink"
+                        title="按两侧原始路点重新匹配客运通道，保留非骑行接续"
+                        onClick={() => void useAppStore.getState().rematchTransfer(legIndex)}>就近接续</button>}
                       {hasEditableBends(leg) && isCyclingMode(leg.mode) && <button type="button"
                         data-testid={`clear-bends-${legIndex}`} className="text-[11px] text-muted hover:text-ink"
                         disabled={leg.isPending || useAppStore.getState().isLegRouting(leg.id)}
@@ -847,7 +860,6 @@ export const PlannerSidebar: React.FC = () => {
             <div className="flex min-h-6 items-center justify-between gap-1">
               <span>分段编辑</span>
               <div className="flex items-center gap-1 text-[11px] text-muted">
-                {isRouting && <span className="motion-safe:animate-pulse">算路中...</span>}
                 {waypoints.length >= 2 && (
                   <button
                     onClick={() => {
