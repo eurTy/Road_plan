@@ -2,10 +2,14 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 
+// The background fixed route opens a cold connection and never blocks a local solve.
+export const PROBE_TIMEOUT_MS = 20_000
+
 export function onlineDeadlines(covered: boolean, metres: number) {
   if (covered) return { upload: 7000, route: 7000, first: 8000 }
-  const route = metres < 25_000 ? 10_000 : metres < 100_000 ? 13_000 : 18_000
-  return { upload: 14_000, route, first: 14_000 + route + 1000 }
+  const upload = 16_000
+  const route = metres < 25_000 ? 14_000 : metres < 100_000 ? 16_000 : 18_000
+  return { upload, route, first: upload + route + 1000 }
 }
 
 export const validProfileId = (id: unknown): id is string =>

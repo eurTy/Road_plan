@@ -75,7 +75,7 @@ import {
 } from './national-roads'
 import { amapCyclingReviewUrl, isMainlandPoint, reviewEndpoints, sameReviewPath, sharedReviewSection, structureReviewWindow, type ReviewWindow } from './local-route-review'
 import { passengerTransfer } from './port-access'
-import { expiredProfile, onlineDeadlines, OnlineProfileCache, validProfileId } from './online-brouter'
+import { expiredProfile, onlineDeadlines, OnlineProfileCache, PROBE_TIMEOUT_MS, validProfileId } from './online-brouter'
 import { fetchWithProxy, onlineNetworkAvailable, untilCancelled } from './net-fetch'
 import { BRouterTileCache, brouterTileName, brouterTileNames, isBRouterTileName } from './brouter-tiles'
 import { bundledBRouterEntry, copyRuntimeSeed, localHttp, reserveLoopbackPort, runtimeJavaEnvironment } from './brouter-local-runtime'
@@ -1297,13 +1297,13 @@ export class BRouterService {
         await this.onlineRequest(address, url, (body) => {
           const line = extractLineCoords(JSON.parse(body))
           if (line.length < 2 || !matchRouteWaypoints(line, points)) throw new Error('No route')
-        })
+        }, undefined, undefined, PROBE_TIMEOUT_MS)
         result.routeMs = Date.now() - started
       }
       if (startup) {
         await test('trekking')
       } else {
-        const distance = this.onlineProfile(address, 'cycle-shortest')
+        const distance = this.onlineProfile(address, 'cycle-shortest', PROBE_TIMEOUT_MS)
         const cached = this.uploadedProfiles.get(distance.key)
         if (cached) {
           try {

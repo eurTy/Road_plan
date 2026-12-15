@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BRouterService, normalizeBRouterBackupUrl, type SingleRouteResult } from '../src/main/routing/brouter-service'
+import { onlineDeadlines } from '../src/main/routing/online-brouter'
 import { longNationalRoadGuides, type NationalRoadSource } from '../src/main/routing/national-roads'
 import { structureClosures } from '../src/main/routing/structure-restrictions'
 import * as network from '../src/main/routing/net-fetch'
@@ -856,7 +857,7 @@ describe('routing preference and fault matrix', () => {
 
   it('reserves time for a complete standby BRouter calculation after the public request stalls', async () => {
     const timeout = AbortSignal.timeout.bind(AbortSignal)
-    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => timeout(ms === 7000 ? 20 : ms))
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => timeout(ms === onlineDeadlines(false, 0).route ? 20 : ms))
     const { engine, routes } = recordOnline((url, points) => url.hostname === 'brouter.de'
       ? new Promise<Response>(() => {}) : geoJson(points))
     vi.spyOn(engine, 'checkJava').mockResolvedValue({ available: false, version: null })
@@ -881,7 +882,7 @@ describe('routing preference and fault matrix', () => {
   it.each([403, 408, 'deadline'] as const)('routes the complete leg through Amap after BRouter %s', async (status) => {
     if (status === 'deadline') {
       const timeout = AbortSignal.timeout.bind(AbortSignal)
-      vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => timeout(ms === 7000 ? 20 : ms))
+      vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => timeout(ms === onlineDeadlines(false, 0).route ? 20 : ms))
     }
     const end = point(30)
     const line: Point[] = [[origin[0], origin[1] + 0.0012], [point(13)[0], origin[1] + 0.008], [end[0], end[1] + 0.0014]]
@@ -1593,7 +1594,7 @@ describe('routing preference and fault matrix', () => {
   it.each(['response body', 'fetch ignores cancellation'] as const)(
     'releases a stalled leg and returns a retryable draft at the deadline when %s stalls', async (stage) => {
     const timeout = AbortSignal.timeout.bind(AbortSignal)
-    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => timeout(ms === 7000 ? 30 : ms))
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => timeout(ms === onlineDeadlines(false, 0).route ? 30 : ms))
     const { engine } = recordOnline((_, points, init) => {
       if (points[0][0] !== point(0)[0]) return geoJson(points)
       if (stage === 'fetch ignores cancellation') return new Promise<Response>(() => {})

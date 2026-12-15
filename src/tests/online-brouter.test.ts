@@ -10,7 +10,7 @@ describe('BRouter request limits and profile receipts', () => {
   it('keeps covered requests short and gives a cold upload and long GET separate budgets', () => {
     expect(onlineDeadlines(true, 180_000)).toEqual({ upload: 7000, route: 7000, first: 8000 })
     const budgets = [9000, 50_000, 185_000].map(d => onlineDeadlines(false, d))
-    expect(budgets.map(b => b.route)).toEqual([10_000, 13_000, 18_000])
+    expect(budgets.map(b => b.route)).toEqual([14_000, 16_000, 18_000])
     for (const b of budgets) {
       expect(b.first).toBeGreaterThan(b.upload + b.route)
       expect(b.first).toBeLessThan(36_000)
