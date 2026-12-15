@@ -79,6 +79,7 @@ export const IPC = {
   STRAVA_OPEN_HEATMAP: 'strava:open-heatmap',
 
   LOCAL_ROUTING_STATUS: 'routing:local-status',
+  ROUTING_RECONNECTED: 'routing:reconnected',
   ROUTING_STARTUP_CHECKED: 'routing:startup-checked',
   ROUTING_ONLINE_TEST: 'routing:online-test',
   ROUTING_ONLINE_BACKUP_SET: 'routing:online-backup-set',

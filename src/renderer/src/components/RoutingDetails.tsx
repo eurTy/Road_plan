@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { ChevronDown } from 'lucide-react'
 import { ferryStatus } from '@shared/route-ferry'
 import { isCyclingMode } from '@shared/route-choices'
-import type { BRouterOnlineCheck, BRouterProbe, BRouterTarget, LocalRoutingStatus, RouteLeg, RouteRiskSegment } from '@shared/types'
+import type { BRouterOnlineCheck, BRouterProbe, BRouterTarget, LocalRoutingStatus, RoutingPriority, RouteLeg, RouteRiskSegment } from '@shared/types'
 import { useAppStore } from '../store/useAppStore'
 import { passageLabels, resultLabels, time } from '../store/routing-log'
 import { hasProviderReview } from './RouteReviewCard'
@@ -33,15 +33,24 @@ export function LegRouteSource({ leg, index, risks = leg.risks ?? [], estimatedA
 }
 
 export function RoutingPreference() {
-  const preferLocal = useAppStore(s => s.preferLocal)
-  return <label className="flex items-center justify-between gap-2 text-ink">
-    <span>本次启动的算路偏好</span>
-    <select aria-label="算路优先级" value={preferLocal ? 'local' : 'online'}
-      className="rounded-md bg-hover px-2 py-1.5" onChange={e => useAppStore.setState({ preferLocal: e.target.value === 'local' })}>
-      <option value="online">在线优先</option>
-      <option value="local">本地优先</option>
-    </select>
-  </label>
+  const priority = useAppStore(s => s.routingPriority)
+  const hints = {
+    smart: '已有区块直接在本机算路，缺图先试在线，失败再补图。',
+    online: '先用在线 BRouter，服务不可用时回退本机。',
+    local: '直接使用本机 BRouter，缺少的区块按需下载。'
+  }
+  return <div className="space-y-1.5">
+    <label className="flex items-center justify-between gap-2 text-ink">
+      <span>本次启动的算路偏好</span>
+      <select aria-label="算路优先级" value={priority}
+        className="rounded-md bg-hover px-2 py-1.5" onChange={e => useAppStore.setState({ routingPriority: e.target.value as RoutingPriority })}>
+        <option value="smart">智能优先</option>
+        <option value="online">在线优先</option>
+        <option value="local">本地优先</option>
+      </select>
+    </label>
+    <p className="text-muted">{hints[priority]}</p>
+  </div>
 }
 
 export function PassageSettings() {
@@ -103,7 +112,7 @@ function EndpointStatus({ check }: { check?: BRouterOnlineCheck }) {
   if (!check) return <span>暂无请求记录</span>
   return <span>{time(check.checkedAt)} · {resultLabels[check.outcome]} · {check.elapsedMs} ms
     {check.httpStatus && ' · HTTP ' + check.httpStatus}
-    {check.retryAt && ' · 冷却至 ' + time(check.retryAt)}</span>
+    {check.retryAt && check.retryAt > Date.now() && ' · 冷却至 ' + time(check.retryAt)}</span>
 }
 
 export function OnlineProbe({ online, disabled }: { online: NonNullable<LocalRoutingStatus['online']>; disabled: boolean }) {
@@ -116,7 +125,9 @@ export function OnlineProbe({ online, disabled }: { online: NonNullable<LocalRou
   }, [target, online.backupUrl])
   const address = target === 'public' ? online.publicUrl : online.backupUrl
   const check = target === 'public' ? online.publicCheck : online.backupCheck
-  const seconds = Math.ceil((Math.max(result?.retryAt ?? 0, check?.retryAt ?? 0) - now) / 1000)
+  const current = result?.address === address && result &&
+    (!result.checkedAt || !check || result.checkedAt >= check.checkedAt) ? result : undefined
+  const seconds = Math.ceil((Math.max(current?.retryAt ?? 0, check?.retryAt ?? 0) - now) / 1000)
   useEffect(() => {
     if (seconds <= 0) return
     const timer = window.setTimeout(() => setNow(Date.now()), 1000)
@@ -150,11 +161,12 @@ export function OnlineProbe({ online, disabled }: { online: NonNullable<LocalRou
     </div>
     <p className="break-all text-ink">{address}</p>
     <p className="text-muted">仅用固定短线检测服务，不提交当前路线。<br /><EndpointStatus check={check} /></p>
-    {result?.address === address && result && <p role="status" data-testid="brouter-probe-result"
+    {current && <p role="status" data-testid="brouter-probe-result"
       className="text-ink tabular-nums">
-      {result.error && <span aria-hidden="true" className="ui-dot is-warning mr-1.5" />}
-      {result.uploadMs !== undefined && 'BRF 上传 ' + result.uploadMs + ' ms · '}
-      {result.error ?? 'GET 算路 ' + result.routeMs + ' ms · 成功'}
+      {current.error && <span aria-hidden="true" className="ui-dot is-warning mr-1.5" />}
+      {current.reusedProfile && 'BRF 已复用 · '}
+      {current.uploadMs !== undefined && 'BRF 上传 ' + current.uploadMs + ' ms · '}
+      {current.error ?? 'GET 算路 ' + current.routeMs + ' ms · 成功'}
     </p>}
   </div>
 }

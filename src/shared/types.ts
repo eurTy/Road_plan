@@ -265,7 +265,10 @@ export interface RouteTimings {
   localReuses: number
 }
 
+export type RoutingPriority = 'smart' | 'online' | 'local'
+
 export interface RouteComputeOptions {
+  routingPriority?: RoutingPriority
   passagePreferences?: PassagePreferences
   shapeIndices?: number[]
   reviewContext?: RouteReviewContext
@@ -551,6 +554,8 @@ export interface RoutingWorkerStats {
 export interface BRouterProbe {
   target: BRouterTarget
   address: string
+  reusedProfile?: boolean
+  checkedAt?: number
   uploadMs?: number
   routeMs?: number
   error?: string

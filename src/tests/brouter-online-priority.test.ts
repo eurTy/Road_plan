@@ -142,7 +142,7 @@ describe('online BRouter and bundled fallback', () => {
     vi.spyOn(localRuntime, 'localHttp').mockImplementation(async url => solve(url))
     const graph = vi.spyOn(net, 'fetchWithProxy').mockImplementation(async (url, init) =>
       init?.method === 'POST' ? receipt(url, init) : solve(url))
-    const args = { requestKey: 'seg', reviewContext: { projectRevision: 2, legRevision: 1, legId: 'a', inputHash: 'a' } }
+    const args = { routingPriority: 'online' as const, requestKey: 'seg', reviewContext: { projectRevision: 2, legRevision: 1, legId: 'a', inputHash: 'a' } }
     const change = { ...args, strategyChange: true as const }
     const route = (mode: 'cycle-main' | 'cycle-low-climb' | 'cycle-shortest', options: Parameters<typeof service.route>[2]) =>
       service.route(points, mode, options, undefined, [], undefined, vi.fn())
@@ -198,7 +198,7 @@ describe('online BRouter and bundled fallback', () => {
     expect(warm).toEqual(first)
     expect(different.parts?.[0].profile).toBe('cycling-distance')
     expect(graph.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(2)
-    expect(tile).not.toHaveBeenCalled()
+    expect(tile).toHaveBeenCalledWith('E5_N45.rd5', false)
     expect(download).not.toHaveBeenCalled()
     expect(local).not.toHaveBeenCalled()
   })
@@ -213,7 +213,7 @@ describe('online BRouter and bundled fallback', () => {
     const local = vi.spyOn(localRuntime, 'localHttp').mockImplementation(async () => road())
     const stages: string[] = []
     const progress: number[] = []
-    const result = await service.route(points, 'cycle-frontage', { requestKey: 'deny' }, undefined, [],
+    const result = await service.route(points, 'cycle-frontage', { routingPriority: 'online', requestKey: 'deny' }, undefined, [],
       stage => stages.push(stage), undefined, work => progress.push(100 * work.completed / work.total))
     expect(progress).toEqual([20,40,60,80,100])
     expect(stages).toEqual(['routing-online', 'routing'])
@@ -223,7 +223,7 @@ describe('online BRouter and bundled fallback', () => {
     const statusResult = await service.getStatus()
     expect(statusResult.online?.publicCheck).toMatchObject({ outcome: 'http-error', httpStatus: status })
     expect(statusResult.online!.publicCheck!.retryAt! - Date.now()).toBeGreaterThan(115_000)
-    expect((await service.route(points, 'cycle-frontage')).source).toBe('local-brouter')
+    expect((await service.route(points, 'cycle-frontage', { routingPriority: 'online' })).source).toBe('local-brouter')
     expect(check).toHaveBeenCalledTimes(1)
     expect(local).toHaveBeenCalledTimes(2)
     expect(touch).toHaveBeenCalledWith(['E5_N45.rd5'])
@@ -237,10 +237,10 @@ describe('online BRouter and bundled fallback', () => {
       ? receipt(url, init) : new Promise<Response>(() => undefined))
     vi.spyOn(BRouterTileCache.prototype, 'has').mockResolvedValue(true)
     vi.spyOn(localRuntime, 'localHttp').mockImplementation(async () => road())
-    expect((await service.route(points, 'cycle-frontage')).source).toBe('local-brouter')
+    expect((await service.route(points, 'cycle-frontage', { routingPriority: 'online' })).source).toBe('local-brouter')
     expect(deadline).toHaveBeenCalledWith(7000) // single request timeout
     expect((await service.getStatus()).online?.publicCheck).toMatchObject({ outcome: 'timeout' })
-    expect((await service.route(points, 'cycle-frontage')).source).toBe('local-brouter')
+    expect((await service.route(points, 'cycle-frontage', { routingPriority: 'online' })).source).toBe('local-brouter')
     expect(fetch).toHaveBeenCalledTimes(2)
   })
 
@@ -341,6 +341,8 @@ describe('online BRouter and bundled fallback', () => {
     expect(gets).toHaveLength(6)
     expect(ensure).toHaveBeenCalledTimes(1)
     expect((await service.route(stops, 'cycle-frontage')).parts?.every((p) => p.source === 'local-brouter')).toBe(true)
+    expect(gets).toHaveLength(6)
+    expect((await service.route(stops, 'cycle-frontage', { routingPriority: 'online' })).source).toBe('local-brouter')
     expect(gets).toHaveLength(12)
     expect(ensure).toHaveBeenCalledTimes(1)
   })
@@ -353,7 +355,7 @@ describe('online BRouter and bundled fallback', () => {
     })
     vi.spyOn(BRouterTileCache.prototype, 'has').mockResolvedValue(true)
     const local = vi.spyOn(localRuntime, 'localHttp').mockImplementation(async () => road())
-    expect((await service.route(points, 'cycle-main')).source).toBe('local-brouter')
+    expect((await service.route(points, 'cycle-main', { routingPriority: 'online' })).source).toBe('local-brouter')
     expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(2)
     expect(local).toHaveBeenCalled()
   })
@@ -367,7 +369,7 @@ describe('online BRouter and bundled fallback', () => {
       return ++gets === 1 ? road() : new Response('rate limited', { status: 403 })
     })
     vi.spyOn(localRuntime, 'localHttp').mockImplementation(async () => road())
-    const result = await service.route(points, 'cycle-main', undefined, undefined, [], (stage) => stages.push(stage))
+    const result = await service.route(points, 'cycle-main', { routingPriority: 'online' }, undefined, [], (stage) => stages.push(stage))
     expect(stages).toEqual(['routing-online', 'routing'])
     expect(result.source).toBe('local-brouter')
     expect(gets).toBe(2)
@@ -398,7 +400,7 @@ describe('online BRouter and bundled fallback', () => {
     const fetch = vi.spyOn(net, 'fetchWithProxy').mockImplementation(async (url, init) =>
       init?.method === 'POST' ? receipt(url, init) : road())
     const result = await service.route(points, 'cycle-frontage',
-      { nogos: [{ id: 'test', lon: 9.02, lat: 49.61, radiusM: 20 }] }, undefined,
+      { routingPriority: 'online', nogos: [{ id: 'test', lon: 9.02, lat: 49.61, radiusM: 20 }] }, undefined,
       [{ zoneId: 'p', name: 'private', enabled: true, shapeType: 'circle', coordinates: [[9.02,49.61]], radiusM: 30,
         exitGates: [], createdAt: '2026-12-12T00:00:00+08:00' }])
     expect(result.source).toBe('online-brouter')
@@ -407,7 +409,7 @@ describe('online BRouter and bundled fallback', () => {
     for (const [url] of routes) expect(new URL(url).searchParams.get('nogos') ?? '').not.toContain('9.020000,49.610000')
   })
 
-  it('warms two profiles once, and routes online even with a local tile', async () => {
+  it('checks the service once without uploading, then uploads on demand in online mode', async () => {
     vi.spyOn(BRouterTileCache.prototype, 'has').mockResolvedValue(true)
     const local = vi.spyOn(localRuntime, 'localHttp')
     const fetch = vi.spyOn(net, 'fetchWithProxy').mockImplementation(async (url, init) => {
@@ -419,14 +421,15 @@ describe('online BRouter and bundled fallback', () => {
     await service.setOnlineBackup(community)
     await Promise.all([service.probeOnStartup([]), service.probeOnStartup([])])
     await service.probeOnStartup([])
-    expect(fetch).toHaveBeenCalledTimes(3)
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(fetch.mock.calls[0][0]).toContain('profile=trekking')
     expect((await service.getStatus()).online?.startupChecks).toMatchObject([{ target: 'public', outcome: 'route', httpStatus: 200 }])
-    expect((await service.route(points, 'cycle-main')).source).toBe('online-brouter')
+    expect((await service.route(points, 'cycle-main', { routingPriority: 'online' })).source).toBe('online-brouter')
     expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(2)
     expect(local).not.toHaveBeenCalled()
   })
 
-  it('warms the backup only after public denial and reuses it during cooldown', async () => {
+  it('checks the backup only after public denial and reuses it during cooldown', async () => {
     await service.setOnlineBackup(community)
     vi.spyOn(BRouterTileCache.prototype, 'has').mockResolvedValue(true)
     const fetch = vi.spyOn(net, 'fetchWithProxy').mockImplementation(async (url, init) => {
@@ -440,7 +443,7 @@ describe('online BRouter and bundled fallback', () => {
     expect((await service.getStatus()).online?.startupChecks).toMatchObject([
       { target: 'public', httpStatus: 403 }, { target: 'backup', httpStatus: 200, outcome: 'route' }
     ])
-    const route = await service.route(points, 'cycle-main')
+    const route = await service.route(points, 'cycle-main', { routingPriority: 'online' })
     expect(route.source).toBe('online-brouter')
     expect(route.diagnostics?.attempts.map(a => a.result)).toEqual(['cooldown', 'route'])
     expect(fetch.mock.calls.filter(([url]) => url.startsWith(publicUrl))).toHaveLength(1)
@@ -455,7 +458,7 @@ describe('online BRouter and bundled fallback', () => {
     await service.probeOnStartup([])
     expect(fetch.mock.calls.map(([url]) => new URL(url).port)).toEqual(['17883','17884'])
     expect((await service.getStatus()).online?.startupChecks).toHaveLength(2)
-    const result = await service.route(points,'cycle-main')
+    const result = await service.route(points,'cycle-main', { routingPriority: 'online' })
     expect(result.source).toBe('local-brouter')
     expect(result.diagnostics?.attempts.map(a => a.result)).toEqual(['cooldown','cooldown'])
     expect(fetch).toHaveBeenCalledTimes(2)
@@ -492,6 +495,118 @@ describe('online BRouter and bundled fallback', () => {
     expect((await service.testOnline('backup', [])).error).toContain('冷却')
     expect(fetch).toHaveBeenCalledTimes(2)
     expect(JSON.stringify(fetch.mock.calls)).not.toContain('never-send-this')
+  })
+
+  it('prefers a complete local graph by default with no online round trip', async () => {
+    vi.spyOn(BRouterTileCache.prototype, 'has').mockResolvedValue(true)
+    vi.spyOn(localRuntime, 'localHttp').mockImplementation(async () => road())
+    const fetch = vi.spyOn(net, 'fetchWithProxy').mockRejectedValue(new Error('unexpected network access'))
+    const stages: string[] = []
+    const result = await service.route(points, 'cycle-main', {}, undefined, [], stage => stages.push(stage))
+    expect(result).toMatchObject({ source: 'local-brouter', diagnostics: { policy: 'covered', attempts: [] } })
+    expect(stages).toEqual(['routing'])
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('uses local downloads instead of a public query for missing blocks in local mode', async () => {
+    vi.spyOn(BRouterTileCache.prototype, 'has').mockResolvedValue(false)
+    const ensure = vi.spyOn(BRouterTileCache.prototype, 'ensure').mockImplementation(async name => name)
+    vi.spyOn(localRuntime, 'localHttp').mockImplementation(async () => road())
+    const fetch = vi.spyOn(net, 'fetchWithProxy').mockRejectedValue(new Error('unexpected public graph'))
+    const route = await service.route(points, 'cycle-shortest', { routingPriority: 'local' })
+    expect(route.source).toBe('local-brouter')
+    expect(ensure.mock.calls.map(([name]) => name)).toEqual(['E5_N45.rd5'])
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('keeps the backup online after a transient public upload failure, without downloading tiles', async () => {
+    await service.setOnlineBackup(community)
+    vi.spyOn(BRouterTileCache.prototype, 'has').mockResolvedValue(false)
+    const ensure = vi.spyOn(BRouterTileCache.prototype, 'ensure')
+    const timeout = vi.spyOn(AbortSignal, 'timeout')
+    vi.spyOn(net, 'fetchWithProxy').mockImplementation(async (url, init) => {
+      if (url.startsWith(publicUrl)) throw new Error('timeout')
+      return init?.method === 'POST' ? receipt(url, init) : road()
+    })
+    const route = await service.route(points, 'cycle-shortest')
+    expect(route.source).toBe('online-brouter')
+    expect(route.diagnostics?.attempts.map(a => a.result)).toEqual(['timeout', 'route'])
+    expect(timeout).toHaveBeenCalledWith(14_000)
+    expect(timeout).toHaveBeenCalledWith(10_000)
+    expect(ensure).not.toHaveBeenCalled()
+  })
+
+  it('reuses the manual profile after restart, refreshes an expired receipt once and isolates servers', async () => {
+    const restart = () => new BRouterService(directory, 'resources/profiles', undefined, undefined, join(directory, 'bundled'))
+    let expired = false
+    const calls: string[] = []
+    vi.spyOn(net, 'fetchWithProxy').mockImplementation(async (url, init) => {
+      calls.push(init?.method ?? 'GET')
+      if (init?.method === 'POST') return receipt(url, init)
+      if (expired) {
+        expired = false
+        return new Response('custom profile not found', { status: 404 })
+      }
+      return Response.json({ features: [{ geometry: { type: 'LineString',
+        coordinates: [[6.363631,43.734857],[6.367347,43.735509]] } }] })
+    })
+    expect((await service.testOnline('public', [])).error).toBeUndefined()
+    expect((await restart().testOnline('public', [])).reusedProfile).toBe(true)
+    expect(calls.splice(0)).toEqual(['POST', 'GET', 'GET'])
+    expired = true
+    expect((await restart().testOnline('public', [])).error).toBeUndefined()
+    expect(calls.splice(0)).toEqual(['GET', 'POST', 'GET'])
+    const next = restart()
+    await next.setOnlineBackup(community)
+    await next.testOnline('backup', [])
+    expect(calls).toEqual(['POST', 'GET'])
+  })
+
+  it('repairs an expired route profile without retrying indefinitely', async () => {
+    vi.spyOn(BRouterTileCache.prototype, 'has').mockResolvedValue(false)
+    let rejected = false
+    const fetch = vi.spyOn(net, 'fetchWithProxy').mockImplementation(async (url, init) => {
+      if (init?.method === 'POST') return receipt(url, init)
+      if (rejected) {
+        rejected = false
+        return Response.json({ error: 'profile expired' })
+      }
+      return road()
+    })
+    await service.route(points, 'cycle-frontage')
+    rejected = true
+    expect((await service.route(points, 'cycle-frontage')).source).toBe('online-brouter')
+    expect(fetch.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['POST','GET','GET','POST','GET'])
+  })
+
+  it('uses a bounded escalating cooldown on network failure, resetting on success', async () => {
+    let now = Date.now()
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const fetch = vi.spyOn(net, 'fetchWithProxy').mockRejectedValue(new Error('network down'))
+    for (const delay of [5000, 15000, 30000, 30000]) {
+      expect((await service.testOnline('public', [])).retryAt).toBe(now + delay)
+      now += delay + 1
+    }
+    fetch.mockImplementationOnce(async (url, init) => receipt(url, init)).mockResolvedValueOnce(
+      Response.json({ features: [{ geometry: { type: 'LineString', coordinates: [[6.363631,43.734857],[6.367347,43.735509]] } }] }))
+    expect((await service.testOnline('public', [])).error).toBeUndefined()
+    now += 5001
+    expect((await service.testOnline('public', [])).retryAt).toBe(now + 5000)
+  })
+
+  it('only probes a restored network once and rechecks the privacy gate', async () => {
+    const online = vi.spyOn(net, 'onlineNetworkAvailable').mockReturnValue(false)
+    const fetch = vi.spyOn(net, 'fetchWithProxy').mockImplementation(async () =>
+      Response.json({ features: [{ geometry: { type: 'LineString', coordinates: [[6.363631,43.734857],[6.367347,43.735509]] } }] }))
+    await service.probeOnStartup([])
+    online.mockReturnValue(true)
+    await service.probeAfterReconnect(null)
+    expect(fetch).not.toHaveBeenCalled()
+    await Promise.all([service.probeAfterReconnect([]), service.probeAfterReconnect([])])
+    await service.probeAfterReconnect([])
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(fetch.mock.calls[0][0]).toContain('profile=trekking')
+    expect((await service.getStatus()).online?.publicCheck?.outcome).toBe('route')
   })
 
   it('never probes when privacy fails and never echoes a rejected profile body', async () => {

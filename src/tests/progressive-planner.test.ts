@@ -38,7 +38,7 @@ beforeEach(() => {
   clearLegCacheForTests()
   state().clearRoute()
   useAppStore.setState({ defaultRoutingMode: 'cycle-main', nogoPoints: [], amapKey: '',
-    routingLogs: [], preferLocal: false, passagePreferences: DEFAULT_PASSAGE_PREFERENCES, localRoutingStatus: null })
+    routingLogs: [], routingPriority: 'smart', passagePreferences: DEFAULT_PASSAGE_PREFERENCES, localRoutingStatus: null })
   early = false
   replies.length = 0
   vi.clearAllMocks()
@@ -256,7 +256,7 @@ describe('progressive planner', () => {
     }
     await state().setCyclingStrategy('cycle-low-climb')
     expect(computeRoute).toHaveBeenCalledTimes(3)
-    expect(state().preferLocal).toBe(false)
+    expect(state().routingPriority).toBe('smart')
     await state().retryLeg(state().legs[0].id)
     expect(computeRoute).toHaveBeenCalledTimes(4)
     expect(computeRoute.mock.calls[3][2].preferLocal).toBeUndefined()

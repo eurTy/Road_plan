@@ -38,7 +38,7 @@ export function startupLog(check: StartupRoutingCheck): RoutingLog {
     details: [
       ...(uploadMs == null ? [] : ['BRF 上传 ' + duration(uploadMs)]),
       ...(routeMs == null ? [] : ['GET 算路 ' + duration(routeMs)]),
-      outcome === 'route' ? '已预热 cycling-distance.brf / cycling-main-road.brf' :
+      outcome === 'route' ? '固定短线可达，首次在线算路时按需加载策略' :
         outcome === 'privacy' || outcome === 'offline' ? '未发送测试请求' : '服务暂不可用，优先使用其他可用引擎'
     ]
   }

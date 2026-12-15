@@ -8,6 +8,8 @@ import { contextBridge, ipcRenderer } from 'electron'
 import { IPC, type RoadPlanAPI } from '../shared/ipc'
 import type { RouteReviewUpdate, RouteProgressStage, RoutingTileProgress, RouteWorkProgress } from '../shared/types'
 
+window.addEventListener('online', () => ipcRenderer.send(IPC.ROUTING_RECONNECTED))
+
 const progressListeners = new Map<string, Parameters<RoadPlanAPI['onRouteProgress']>[1]>()
 ipcRenderer.on(IPC.ROUTE_PROGRESS, (_event, payload: { requestKey: string; stage: RouteProgressStage; tile?: RoutingTileProgress; work?: RouteWorkProgress }) => {
   progressListeners.get(payload.requestKey)?.(payload.stage, payload.tile, payload.work)

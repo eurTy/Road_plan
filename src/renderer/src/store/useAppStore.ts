@@ -37,7 +37,7 @@ import { checkpoint, LegCache, pushHistory } from './route-memory'
 import { reverseCues, syncCueDistances } from '@shared/route-cues'
 import { bendSolvePoints, measureCompletedRoutes, normalizeRouteElevations, planLegBend, projectOnCompletedRoute,
   type BendEdit } from '@shared/route-measurements'
-import { DEFAULT_PASSAGE_PREFERENCES, normalizePassagePreferences, plannerMode, ROUTE_TASKS, type PassagePreferences } from '@shared/types'
+import { DEFAULT_PASSAGE_PREFERENCES, normalizePassagePreferences, plannerMode, ROUTE_TASKS, type PassagePreferences, type RoutingPriority } from '@shared/types'
 import type {
   AppMode,
   AuditReportSummary,
@@ -266,7 +266,7 @@ interface AppState {
   // Modals & Engine
   activeModal: 'none' | 'privacy' | 'snapshots' | 'local-routing' | 'audit'
   coverageLegId?: string
-  preferLocal: boolean
+  routingPriority: RoutingPriority
   passagePreferences: PassagePreferences
   setPassagePreferences: (value: PassagePreferences) => Promise<void>
   routingLogs: RoutingLog[]
@@ -667,12 +667,13 @@ function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: s
       }
       // A second graph attempt or strategy comparison can start in the same phase.
       // Repeated tile byte updates must never extend the absolute download deadline.
-      if (stage !== lastStage || (options.dragEdit && stage !== 'preparing-coverage')) {
+      if (stage !== lastStage || stage === 'routing-online' || (options.dragEdit && stage !== 'preparing-coverage')) {
         lastStage = stage
         const now = Date.now()
         if (stage === 'preparing-coverage') coverageDeadline ??= now + COVERAGE_REPLY_TIMEOUT_MS
-        const remaining = coverageDeadline === undefined ? routeTimeout : coverageDeadline - now
-        const timeout = stage === 'preparing-coverage' ? remaining : Math.min(routeTimeout, remaining + routeTimeout)
+        const phaseTimeout = stage === 'routing-online' ? 36_000 : routeTimeout
+        const remaining = coverageDeadline === undefined ? phaseTimeout : coverageDeadline - now
+        const timeout = stage === 'preparing-coverage' ? remaining : Math.min(phaseTimeout, remaining + phaseTimeout)
         startTimer(Math.max(0, timeout))
         useAppStore.setState((state) => {
           const { [legId]: _previousTile, ...routeTileProgress } = state.routeTileProgress
@@ -711,13 +712,14 @@ function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: s
 }
 
 function buildComputeRouteArg(requestKey: string, { strategyChange, dragEdit, reuseLocalGraph, refreshGraph }: RouteJobOptions): RouteComputeOptions {
-  const { amapKey, preferLocal, passagePreferences } = useAppStore.getState()
+  const { amapKey, routingPriority, passagePreferences } = useAppStore.getState()
   return {
     requestKey,
     strategyChange,
     ...(refreshGraph && { refreshGraph }),
     dragEdit,
-    preferLocal: preferLocal || reuseLocalGraph || undefined,
+    routingPriority,
+    preferLocal: reuseLocalGraph || undefined,
     passagePreferences,
     amapReviewKey: amapKey.trim() || undefined,
     nogos: currentNogoPoints.length > 0 ? currentNogoPoints : undefined
@@ -808,8 +810,8 @@ function buildLegCacheKey(
           .map((n) => `${n.lon},${n.lat},${n.radiusM}`)
           .join(';')
       : ''
-  const { localRoutingStatus, preferLocal, passagePreferences: { river, mountain } } = useAppStore.getState()
-  return `${routingScope}|${providerRevision}|${from.lon},${from.lat}->${to.lon},${to.lat}|${mode}|${viaStr}|${nogoStr}|${localRoutingStatus?.revision ?? ''}|${preferLocal}|${river}|${mountain}`
+  const { localRoutingStatus, routingPriority, passagePreferences: { river, mountain } } = useAppStore.getState()
+  return `${routingScope}|${providerRevision}|${from.lon},${from.lat}->${to.lon},${to.lat}|${mode}|${viaStr}|${nogoStr}|${localRoutingStatus?.revision ?? ''}|${routingPriority}|${river}|${mountain}`
 }
 
 function logicalStop(stop: RouteWaypoint, original?: RouteWaypoint) {
@@ -1632,7 +1634,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   pendingInsertLegIndex: null,
 
   activeModal: 'none',
-  preferLocal: false,
+  routingPriority: 'smart',
   passagePreferences: loadPassagePreferences(),
   routingLogs: [],
   clearRoutingLogs: () => set({ routingLogs: [] }),

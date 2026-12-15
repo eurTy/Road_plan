@@ -952,10 +952,12 @@ async function main() {
       await win.getByText('本地 BRouter 算路与缓存', { exact: true }).waitFor({ timeout: 5000 })
       await moveHandle(win, win.locator('#studio-dialog-title'), 42, 0)
       const preference = win.getByLabel('算路优先级')
-      assert.equal(await preference.inputValue(), 'online')
+      assert.equal(await preference.inputValue(), 'smart')
       await preference.selectOption('local')
       assert.equal(await preference.inputValue(), 'local')
       await preference.selectOption('online')
+      assert.equal(await preference.inputValue(), 'online')
+      await preference.selectOption('smart')
       const logs = win.getByTestId('routing-logs')
       const entries = logs.getByTestId('routing-log-entry')
       await entries.first().waitFor()
@@ -1328,6 +1330,11 @@ async function main() {
       assert.equal(await legSelector(1).getAttribute('data-leg-mode'), 'cycle-main')
       assert.deepEqual(await allLegLines(), mixed, 'A failed strategy change must retain the old road and its actual color')
     } finally { graphUnavailable = false }
+    const retryAt = await win.evaluate(async () => (await window.roadplan.getLocalRoutingStatus()).online?.publicCheck?.retryAt)
+    if (retryAt) {
+      assert(retryAt - Date.now() <= 5000)
+      await win.waitForFunction(deadline => Date.now() >= deadline, retryAt, { timeout: 6000 })
+    }
     await win.getByTestId('retry-leg-1').click()
     await waitForLegModes(['cycle-main', 'cycle-low-climb', 'cycle-shortest'])
     assert.equal(await win.getByTestId('leg-strategy-status-1').count(), 0)

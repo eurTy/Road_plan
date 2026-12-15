@@ -2,13 +2,13 @@
 
 Windows 桌面端 **二合一骑行路线规划与个人历史足迹重建工作台**，基于 Electron 35 + React 19 + TypeScript + Tailwind CSS v4 + MapLibre GL 构建。
 
-Windows x64 提供便携版和安装版。[已发布版本](https://github.com/eurTy/Road_plan/releases/latest) · [v1.1.5 更新说明](release-notes.zh-CN.md)
+Windows x64 提供便携版和安装版。[已发布版本](https://github.com/eurTy/Road_plan/releases/latest) · [v1.1.6 更新说明](release-notes.zh-CN.md)
 
-## v1.1.5 快速上手
+## v1.1.6 快速上手
 
 - **双主题工作台**　点击左上角的 Meridian 字标可收起侧栏。右上角的月亮或太阳可切换日间与深色主题，应用会记住选择。顶部和右侧工具栏、底部海拔卡片采用透明玻璃样式，深色模式下工具栏文字和图标带轻微黑色描影。
 - **查看山地路线**　点击地图右侧的 3D 按钮切换立体地形，原位点击 2D 返回俯视。加载进度沿按钮边缘显示。精简等高线自动过滤密集小圈和碎线，重开项目可以恢复视角并复用本地地形缓存。
-- **算路与缓存**　每次启动默认在线优先，联网时自动检测并预热 BRouter，失败时回退本地。引擎、耗时和回退原因集中在独立的「算路明细日志」，侧栏只保留路线信息。
+- **算路与缓存**　每次启动默认「智能优先」。路线所需区块已经内置或缓存时直接在本机算路，缺图时先试在线 BRouter。也可以临时切换「在线优先」或「本地优先」。实际引擎、耗时和回退原因可在「算路明细日志」中查看。
 - **边规划边复核**　先显示主线，再在后台复核并补齐备选。拖线时用本机路网快速预览，停稳后按当前策略精算。遇到疑似同路折返时，地图会标出重合路段及预估往返里程。
 - **长途骑行**　超过 100 公里后逐步放宽绕行预算。单次骑行算路限 250 公里，已接通的同策略骑行段可合并为超过 250 公里的路线并导出。符合条件的高德备选可点击「按此走向试算 3D 路网」重建带高程的路线。
 - **比较路线**　在「全程」或分段菜单切换策略，优先复用已算好的路线。相同通行条件下，「最近距离」比较可用候选的实际里程，「最小爬坡」在绕行预算内比较可信爬升。切换策略不占用撤销步骤。跨河和穿山偏好在「算路与缓存」中独立设置。
@@ -97,7 +97,7 @@ Windows x64 提供便携版和安装版。[已发布版本](https://github.com/e
 
 ### 算路架构
 
-1. **选用路网**。每次启动默认在线优先，包括已有本地瓦片的地区。正式规划会向在线 [BRouter](https://github.com/abrensch/brouter) 提交算路点位，每段最多 6 次 GET，含备用地址与复核。在线成功无需下载路网。在线不可用或必要查询额度用尽时，自动使用本机瓦片，缺图按需补齐。断网、严格离线、途经点命中隐私区或隐私配置无法读取时仅使用本机已有路网。可在「算路与缓存」临时选择「本地优先」，缺图时仍可联网。
+1. **选用路网**。默认「智能优先」先检查本机区块。在已有路网覆盖的区域直接使用本机 BRouter。缺图或本地引擎不可用时先试在线 [BRouter](https://github.com/abrensch/brouter)，失败后按需下载缺少的区块。选「在线优先」可在已覆盖地区也先试在线算路，选「本地优先」则直接用本机 BRouter 并按需下载。选项仅本次启动有效，下一次新算或手动重算时生效。在线算路会向服务提交点位，每段最多 6 次 GET，含备用地址与复核。断网、严格离线、路点命中隐私区或隐私配置无法读取时仅使用本机已有路网。
 2. **先显示主线**。应用求解距离基准和策略候选，检查通行限制与安全绕行，再显示主线、里程、爬升和海拔剖面。明确禁骑的桥隧、禁止携车的轮渡和超出 250 公里限制的分段在出线前拦截。无需后台复核的分段直接完成。
 3. **后台补齐**。首线显示后即可继续编辑。应用按需核对桥隧、补充高德备选和国道方案。普通备选由用户选择，只有发现明确禁行或确认有更安全的风险路段绕行方案时才自动调整主线。分段被修改后，旧结果会被丢弃。
 
@@ -105,7 +105,7 @@ Windows x64 提供便携版和安装版。[已发布版本](https://github.com/e
 
 公开版使用自己保存的高德 Key。普通构建默认不读取本机的私有 Key 文件。仅在私下试用时，构建者可在 Git 忽略的 `.env.meridian.local` 中设置 `MERIDIAN_DEFAULT_AMAP_KEY`，并显式设置环境变量 `MERIDIAN_PRIVATE_BUILD=1` 后构建。此时搜索设置显示「已内置」，个人 Key 仍优先。内置 Key 可以从应用中提取，所有使用者共享配额，请勿分发含私有 Key 的构建。
 
-启动后自动用固定短线检测公网 BRouter 并预热距离和大路策略。公网不可用时检测已配置的备用地址。断网、严格离线或隐私配置无法读取时跳过。可在「算路与缓存」中手动重新检测。检测不使用路书坐标或高德 Key。
+启动和网络恢复后使用固定短线检查公网 BRouter。公网不可用时检查已配置的备用地址。断网、严格离线、隐私配置不可读或测试点落在隐私区时跳过。检测不提交当前路线或高德 Key。首次在线算路或手动测试时按需上传自定义策略，按节点和脚本内容复用服务返回的标识，最长保存 7 天。服务提示标识过期时自动补传一次。短时网络故障按 5、15、30 秒退避，服务端限流优先遵守指定等待时间。
 
 「算路明细日志」按时间倒序显示本次会话最近 30 条记录，包括启动检测、分段算路和 3D 试算。展开可查实际引擎、回退原因、耗时、策略脚本和高德匹配摘要。日志仅在内存中保存，可随时清空。
 
@@ -163,7 +163,7 @@ node e2e/app.e2e.mjs --progressive-stress
 node e2e/brouter-preferences.e2e.mjs
 node e2e/brouter-profile-weights.e2e.mjs
 
-# 打包 Windows 单文件便携版（dist/RoadPlan-Studio-1.1.5-Portable.exe）
+# 打包 Windows 单文件便携版（dist/RoadPlan-Studio-1.1.6-Portable.exe）
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win:portable
 
@@ -171,7 +171,7 @@ npm run build:win:portable
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win:dir
 
-# 打包 Windows NSIS 安装程序（dist/RoadPlan-Studio-Setup-1.1.5.exe）和便携版
+# 打包 Windows NSIS 安装程序（dist/RoadPlan-Studio-Setup-1.1.6.exe）和便携版
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run build:win -- --publish never
 ```
@@ -186,7 +186,7 @@ npm run build:win -- --publish never
 npm run test:e2e -- --exe "dist/win-unpacked/RoadPlan Studio.exe" --download
 ```
 
-### 在线优先、本地回退与进程清理复测
+### 智能优先、在线回退与进程清理复测
 
 ```powershell
 node e2e/brouter-delta-integrations.e2e.mjs "dist/win-unpacked/RoadPlan Studio.exe"

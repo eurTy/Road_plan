@@ -82,6 +82,11 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
   }
 
   const geocoder = new ReverseGeocoder(path.join(app.getPath('userData'), 'waypoint-places-v1.json'), routingPrivacyZones)
+  ipcMain.on(IPC.ROUTING_RECONNECTED, ({ sender }) => {
+    void routing.probeAfterReconnect(routingPrivacyZones()).then(() => {
+      if (!sender.isDestroyed()) sender.send(IPC.ROUTING_STARTUP_CHECKED)
+    }).catch(() => undefined)
+  })
   let startupScheduled = false
   ipcMain.handle(IPC.PROJECT_OPEN_DEFAULT, async (event) => {
     await store.openOrCreate(getDefaultGpkgPath())

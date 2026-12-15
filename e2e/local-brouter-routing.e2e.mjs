@@ -65,7 +65,7 @@ async function withApp(profile, network, test) {
       })
       net.fetch = async (url, options) => {
         const address = String(url)
-        if (network === 'download' && new URL(address).pathname.startsWith('/brouter/profile/')) return new Response('denied', { status: 403 })
+        if (network === 'download' && (new URL(address).pathname === '/brouter' || new URL(address).pathname.startsWith('/brouter/profile/'))) return new Response('denied', { status: 403 })
         globalThis.tileNetwork.requests.push(address)
         if (network !== 'download' || address !== tileUrl) throw new Error('E2E network is blocked')
         if (globalThis.tileNetwork.hold) {

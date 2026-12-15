@@ -848,8 +848,9 @@ describe('routing preference and fault matrix', () => {
     const online = (await engine.getStatus()).online
     expect(online?.publicCheck?.httpStatus).toBe(403)
     expect(online?.backupCheck?.httpStatus).toBe(503)
-    expect(online?.publicCheck?.retryAt).toBeGreaterThan(Date.now())
-    expect(online?.backupCheck?.retryAt).toBeUndefined()
+    expect(online!.publicCheck!.retryAt! - online!.publicCheck!.checkedAt).toBeGreaterThan(85_000)
+    expect(online!.backupCheck!.retryAt! - online!.backupCheck!.checkedAt).toBeGreaterThan(4500)
+    expect(online!.backupCheck!.retryAt! - online!.backupCheck!.checkedAt).toBeLessThanOrEqual(5000)
     expect(routes.map((url) => url.hostname)).toEqual(['brouter.de', 'standby.example.test', 'restapi.amap.com'])
   })
 

@@ -75,6 +75,7 @@ import {
 } from './national-roads'
 import { amapCyclingReviewUrl, isMainlandPoint, reviewEndpoints, sameReviewPath, sharedReviewSection, structureReviewWindow, type ReviewWindow } from './local-route-review'
 import { passengerTransfer } from './port-access'
+import { expiredProfile, onlineDeadlines, OnlineProfileCache, validProfileId } from './online-brouter'
 import { fetchWithProxy, onlineNetworkAvailable, untilCancelled } from './net-fetch'
 import { BRouterTileCache, brouterTileName, brouterTileNames, isBRouterTileName } from './brouter-tiles'
 import { bundledBRouterEntry, copyRuntimeSeed, localHttp, reserveLoopbackPort, runtimeJavaEnvironment } from './brouter-local-runtime'
@@ -123,9 +124,7 @@ const ROUTE_BUDGET_MS = 26_000
 const STRATEGY_ROUTE_BUDGET_MS = 21_000
 const TILE_BUDGET_MS = 7 * 60_000
 const MAX_TILES_PER_LEG = 16
-const ONLINE_REQUEST_MS = 7000
 const PUBLIC_GRAPH_GET_LIMIT = 6
-const ONLINE_PHASE_MS = 8000
 const AMAP_FALLBACK_BUDGET_MS = 8_000
 const HTTP_DENIAL_BACKOFF_MS = 90_000
 const MAX_GRAPH_RESPONSE_BYTES = 64 * 1024 * 1024
@@ -606,7 +605,7 @@ class OnlineFailure extends Error {
 
 function parseProfileId(body: string): string {
   const { error, profileid } = JSON.parse(body)
-  if (error || typeof profileid !== 'string' || !/^custom_[A-Za-z0-9_-]{1,128}$/.test(profileid)) {
+  if (error || !validProfileId(profileid)) {
     throw new Error('BRouter rejected the custom profile')
   }
   return profileid
@@ -630,6 +629,7 @@ interface RouteSearchOptions extends RouteComputeOptions {
   snapWaypoints?: boolean
   workerScope?: number
   onlineBase?: string
+  deadlines?: ReturnType<typeof onlineDeadlines>
   publicGraphs?: { remaining: number; limited: boolean; requiredFailure?: BRouterAttempt['result']; signal: AbortSignal; replies: Map<string, Promise<GeoJSON.FeatureCollection>> }
   requiredStrategy?: boolean
   /** Only speculative probes yield the last public slots to pending endpoint proofs. */
@@ -774,7 +774,9 @@ export class BRouterService {
   private readonly startupChecks: StartupRoutingCheck[] = []
   private nextProbeAt = 0
   private readonly onlineChecks = new Map<string, BRouterOnlineCheck>()
-  private readonly uploadedProfiles = new Map<string, string>()
+  private readonly uploadedProfiles: OnlineProfileCache
+  private readonly transientFailures = new Map<string, number>()
+  private lastRecoveryAt = 0
   private readonly graphResponses = new Map<string, { json: string; expires: number }>()
   private graphResponseBytes = 0
   private readonly localMisses = new Map<string, number>()
@@ -800,6 +802,7 @@ export class BRouterService {
     private readonly native?: HistoricalWorker, private readonly bundled?: string) {
     this.baseDir = path.join(userDataDir, 'brouter')
     this.profilesDir = profilesDir
+    this.uploadedProfiles = new OnlineProfileCache(bundled ? this.baseDir : undefined)
     if (bundled) this.tiles = new BRouterTileCache(this.getSegmentsDir(), path.join(bundled, 'segments4'),
       path.join(bundled, 'profiles2', 'lookups.dat'))
     this.backupSettingsPath = path.join(this.baseDir, 'online-settings.json')
@@ -1158,18 +1161,22 @@ export class BRouterService {
   }
 
   private async onlineRequest<T>(
-    base: string, url: string, read: (body: string) => T, externalSignal?: AbortSignal, body?: string
+    base: string, url: string, read: (body: string) => T, externalSignal?: AbortSignal, body?: string,
+    timeoutMs = onlineDeadlines(false, 0).route
   ): Promise<T> {
     const recent = this.onlineChecks.get(base)
     if ((recent?.retryAt ?? 0) > Date.now()) throw new Error('BRouter endpoint is cooling down')
     const startedAt = Date.now()
-    const timeout = AbortSignal.timeout(ONLINE_REQUEST_MS)
+    const timeout = AbortSignal.timeout(timeoutMs)
     const signal = externalSignal ? AbortSignal.any([externalSignal, timeout]) : timeout
     let status = 0
     let retryAfter: string | null = null
     const record = (outcome: BRouterOnlineCheck['outcome'], retryAt?: number) => {
       const checkedAt = Date.now()
-      const coolingDownUntil = Math.max(this.onlineChecks.get(base)?.retryAt ?? 0, retryAt ?? 0)
+      const previous = this.onlineChecks.get(base)
+      if ((previous?.retryAt ?? 0) > checkedAt && (previous?.retryAt ?? 0) >= (retryAt ?? 0)) return
+      if (outcome === 'route') this.transientFailures.delete(base)
+      const coolingDownUntil = retryAt ?? 0
       this.onlineChecks.set(base, { outcome, checkedAt, elapsedMs: checkedAt - startedAt,
         httpStatus: status || undefined, retryAt: coolingDownUntil > checkedAt ? coolingDownUntil : undefined })
     }
@@ -1186,6 +1193,7 @@ export class BRouterService {
       const text = await readGraphBody(response, signal)
       signal.throwIfAborted()
       if (!response.ok) throw new Error(text.trim().slice(0, 160) || `HTTP ${status}`)
+      if (body === undefined && text.length < 4096 && expiredProfile(text)) throw new Error('Custom profile not found')
       const result = read(text)
       if (body === undefined) record('route')
       return result
@@ -1195,14 +1203,22 @@ export class BRouterService {
         const now = Date.now()
         const outcome = timedOut ? 'timeout' : status >= 400 ? 'http-error' :
           error instanceof SyntaxError ? 'invalid-response' : status ? 'no-route' : 'network-error'
-        record(outcome, graphRetryAt(status, retryAfter, now) ?? (timedOut ? now + HTTP_DENIAL_BACKOFF_MS : undefined))
+        let retryAt = graphRetryAt(status, retryAfter, now)
+        if (retryAt === undefined && !expiredProfile(error) &&
+            (timedOut || !status || status >= 500 || outcome === 'invalid-response') &&
+            (this.onlineChecks.get(base)?.retryAt ?? 0) <= now) {
+          const failures = this.transientFailures.get(base) ?? 0
+          retryAt = now + [5000, 15_000, 30_000][Math.min(failures, 2)]
+          this.transientFailures.set(base, failures + 1)
+        }
+        record(outcome, retryAt)
         throw new OnlineFailure(error instanceof Error ? error.message : String(error), this.onlineChecks.get(base)!, body !== undefined)
       }
       throw error
     }
   }
 
-  private uploadOnlineProfile(base: string, key: string, hash: string, script: string): Promise<string> {
+  private uploadOnlineProfile(base: string, key: string, hash: string, script: string, timeoutMs: number): Promise<string> {
     const cached = this.uploadedProfiles.get(key)
     if (cached) return Promise.resolve(cached)
     const pending = this.profileUploads.get(key)
@@ -1211,28 +1227,40 @@ export class BRouterService {
       const profileid = parseProfileId(body)
       this.uploadedProfiles.set(key, profileid)
       return profileid
-    }, undefined, script).finally(() => this.profileUploads.delete(key))
+    }, undefined, script, timeoutMs).finally(() => this.profileUploads.delete(key))
     this.profileUploads.set(key, upload)
     return upload
   }
 
-  private onlineProfile(base: string, mode: RoutingMode) {
+  private onlineProfile(base: string, mode: RoutingMode, timeoutMs = onlineDeadlines(false, 0).upload) {
     const script = this.readBrf(profileFor(mode) + '.brf')
     const hash = crypto.createHash('sha256').update(script).digest('hex')
-    const key = `${base}\n${hash}`
-    return { key, getId: () => this.uploadOnlineProfile(base, key, hash, script) }
+    const key = OnlineProfileCache.key(base, hash)
+    return { key, getId: () => this.uploadOnlineProfile(base, key, hash, script, timeoutMs) }
   }
 
   probeOnStartup(zones: PrivacyZone[] | null): Promise<void> {
     return this.startupJob ??= this.runStartupChecks(zones)
   }
 
-  private async runStartupChecks(zones: PrivacyZone[] | null) {
+  async probeAfterReconnect(zones: PrivacyZone[] | null) {
+    if (!this.startupJob || this.probing || this.closing || !onlineNetworkAvailable() ||
+        this.offlineOnly || zones === null || Date.now() - this.lastRecoveryAt < 15_000) return
+    this.lastRecoveryAt = Date.now()
+    await this.runStartupChecks(zones, true)
+  }
+
+  private async runStartupChecks(zones: PrivacyZone[] | null, reconnect = false) {
     for (const target of ['public', 'backup'] as const) {
       const address = target === 'public' ? resolveOnlineBRouterUrl() : this.backupUrl
       if (!address || this.closing || target === 'backup' && address === resolveOnlineBRouterUrl()) return
+      if (reconnect && (this.onlineChecks.get(address)?.retryAt ?? 0) > Date.now()) continue
       const start = Date.now()
       const result = await this.probe(target, zones, true)
+      if (reconnect) {
+        if (result.skipped || !result.error) return
+        continue
+      }
       const check = this.onlineChecks.get(address)
       const checkedAt = Date.now()
       const outcome = result.skipped ?? check?.outcome ?? 'invalid-response'
@@ -1259,22 +1287,42 @@ export class BRouterService {
     this.probing = true
     const begin = Date.now()
     let started = begin
+    let upload = false
     try {
-      const distance = this.onlineProfile(address, 'cycle-shortest')
-      if (!startup) this.uploadedProfiles.delete(distance.key)
-      const id = await distance.getId()
-      result.uploadMs = Date.now() - started
-      started = Date.now()
-      const url = address + '?lonlats=' + points.map((point) => point.join(',')).join('|') +
-        '&profile=' + id + '&profile:roadplan_strategy=0&alternativeidx=0&format=geojson'
-      await this.onlineRequest(address, url, (body) => {
-        const line = extractLineCoords(JSON.parse(body))
-        if (line.length < 2 || !matchRouteWaypoints(line, points)) throw new Error('No route')
-      })
-      result.routeMs = Date.now() - started
-      if (startup) await this.onlineProfile(address, 'cycle-main').getId()
+      const test = async (id: string) => {
+        upload = false
+        started = Date.now()
+        const url = address + '?lonlats=' + points.map((point) => point.join(',')).join('|') +
+          '&profile=' + id + (startup ? '' : '&profile:roadplan_strategy=0') + '&alternativeidx=0&format=geojson'
+        await this.onlineRequest(address, url, (body) => {
+          const line = extractLineCoords(JSON.parse(body))
+          if (line.length < 2 || !matchRouteWaypoints(line, points)) throw new Error('No route')
+        })
+        result.routeMs = Date.now() - started
+      }
+      if (startup) {
+        await test('trekking')
+      } else {
+        const distance = this.onlineProfile(address, 'cycle-shortest')
+        const cached = this.uploadedProfiles.get(distance.key)
+        if (cached) {
+          try {
+            await test(cached)
+            result.reusedProfile = true
+          } catch (error) {
+            if (!expiredProfile(error)) throw error
+            this.uploadedProfiles.invalidate(distance.key, cached)
+          }
+        }
+        if (!result.reusedProfile) {
+          upload = true
+          started = Date.now()
+          const id = await distance.getId()
+          result.uploadMs = Date.now() - started
+          await test(id)
+        }
+      }
     } catch (error) {
-      const upload = result.uploadMs === undefined || result.routeMs !== undefined
       const check = error instanceof OnlineFailure ? error.check : undefined
       const reason = check?.outcome === 'timeout' ? '请求超时' : check?.outcome === 'network-error' ? '网络连接失败' :
         check?.httpStatus && check.httpStatus >= 400 ? 'HTTP ' + check.httpStatus :
@@ -1286,10 +1334,11 @@ export class BRouterService {
       const checkedAt = Date.now()
       const check = this.onlineChecks.get(address)
       const failure = check && check.outcome !== 'route' ? check.outcome : 'invalid-response'
-      this.onlineChecks.set(address, {
+      result.checkedAt = checkedAt
+      if ((check?.retryAt ?? 0) <= checkedAt) this.onlineChecks.set(address, {
         outcome: result.error ? failure : 'route',
         checkedAt, elapsedMs: checkedAt - begin, httpStatus: check?.httpStatus,
-        retryAt: check?.retryAt ?? (startup && result.error ? checkedAt + HTTP_DENIAL_BACKOFF_MS : undefined)
+        retryAt: undefined
       })
     }
     result.retryAt = Math.max(this.nextProbeAt, this.onlineChecks.get(address)?.retryAt ?? 0)
@@ -1775,14 +1824,16 @@ export class BRouterService {
       timings, phase: identity ? 'first' : undefined, localSolves: identity ? new Map() : undefined,
       strictBikeAccess: Boolean(strategy)
     }
+    const priority = input?.routingPriority ?? 'smart'
+    const localOnly = opts.onlineFallback === 'never' || priority === 'local'
     const privacy = retry?.retainPrivacy || privacyZones === null || waypoints.some((point) => isPrivateWaypoint(point, privacyZones))
     if (identity && !privacy) opts.graphScope = crypto.createHash('sha256').update(JSON.stringify([
-      identity.projectRevision, privacyZones, input?.nogos
+      identity.projectRevision, privacyZones, input?.nogos, priority
     ])).digest('hex')
     const onlineAllowed = !this.offlineOnly && !privacy && onlineNetworkAvailable()
     const diagnostics: RouteDiagnostics = {
       passagePreferences: opts.passagePreferences,
-      policy: privacy ? 'privacy' : !onlineAllowed ? 'offline' : opts.onlineFallback === 'never' ? 'local-only' : 'covered',
+      policy: privacy ? 'privacy' : !onlineAllowed ? 'offline' : localOnly ? 'local-only' : 'covered',
       attempts: []
     }
     opts.onlineAllowed = onlineAllowed
@@ -1897,8 +1948,14 @@ export class BRouterService {
       let failedOnline: RouteSpanResult | undefined
       let refusedFerry: RouteSpanResult | undefined
       let triedOnline = false
-      const tryOnline = async (): Promise<RouteSpanResult | undefined> => {
-        if (triedOnline || !onlineAllowed || opts.onlineFallback === 'never') return
+      const corridorTiles = brouterTileNames(waypoints)
+      lease = tiles?.reserve(corridorTiles)
+      const covered = tiles && onlineAllowed && !localOnly
+        ? (await timed(timings, 'tileCheckMs', () => Promise.all(corridorTiles.map(name => tiles.has(name, false))))).every(Boolean)
+        : false
+      const tryOnline = async (hasFallback = false): Promise<RouteSpanResult | undefined> => {
+        if (triedOnline || !onlineAllowed || localOnly || !onlineNetworkAvailable()) return
+        const deadlines = onlineDeadlines(hasFallback, computeGeodesicLengthMeters(waypoints))
         triedOnline = true
         diagnostics.policy = 'online'
         const publicUrl = resolveOnlineBRouterUrl()
@@ -1915,12 +1972,12 @@ export class BRouterService {
           if (controller.signal.aborted) return aborted()
           onProgress?.('routing-online')
           publicGraphs.requiredFailure = undefined
-          const routeOptions = { ...opts, onlineBase, onlineAttempt: attempt }
-          const deadline = AbortSignal.any([controller.signal, AbortSignal.timeout(ONLINE_PHASE_MS)])
+          const routeOptions = { ...opts, onlineBase, onlineAttempt: attempt, deadlines }
+          const deadline = AbortSignal.any([controller.signal, AbortSignal.timeout(deadlines.first)])
           // Main-road selection uses a separate distance baseline. Verify that
           // this server also accepts the requested main-road script.
           const preflight = (mode === 'cycle-main' ? this.runWithRoutingSlot(deadline, () =>
-            untilCancelled(this.onlineProfile(onlineBase, mode).getId(), deadline)) :
+            untilCancelled(this.onlineProfile(onlineBase, mode, deadlines.upload).getId(), deadline)) :
             Promise.resolve()).then(() => true, (error) => {
               attempt.result = 'upload'
               recordFailure(attempt, error)
@@ -1935,7 +1992,7 @@ export class BRouterService {
           }
           if (deadline.aborted) attempt.result = 'timeout'
           if (acceptsProfile && this.isResolvedRoute(base)) {
-            if (opts.dragEdit) onProgress?.('routing-online')
+            if (opts.dragEdit || !hasFallback) onProgress?.('routing-online')
             const checked = await review(base, routeOptions, routeDeadline())
             if (controller.signal.aborted) return aborted()
             const tunnels = publicGraphs.limited ? exposedTunnels(base) : []
@@ -1960,12 +2017,9 @@ export class BRouterService {
           }
         }
       }
-      const corridorTiles = brouterTileNames(waypoints)
-      lease = tiles?.reserve(corridorTiles)
       let onlineResult: RouteSpanResult | undefined
-      if (onlineAllowed && opts.onlineFallback !== 'never' &&
-          (!opts.preferLocal || !tiles || !(await timed(timings, 'tileCheckMs', () => Promise.all(corridorTiles.map((name) => tiles.has(name))))).every(Boolean))) {
-        onlineResult = await tryOnline()
+      if (!covered || priority === 'online' && !opts.preferLocal) {
+        onlineResult = await tryOnline(covered)
         if (onlineResult) return finish(onlineResult)
       }
       if (controller.signal.aborted) return aborted()
@@ -2076,6 +2130,11 @@ export class BRouterService {
       }
 
       if (controller.signal.aborted) return aborted()
+      if (localFailed && !triedOnline && !result.blockedByProhibition &&
+          !result.risks?.some(risk => risk.access === 'prohibited')) {
+        onlineResult = await tryOnline()
+        if (onlineResult) return finish(onlineResult)
+      }
       if (localFailed && failedOnline && this.isNavigationCandidate(failedOnline) && !this.isResolvedRoute(result) &&
           !result.risks?.some((risk) => risk.access === 'prohibited')) return finish(failedOnline)
       // An explicit bicycle refusal is not a service outage. A usable graph detour
@@ -3777,8 +3836,8 @@ export class BRouterService {
     const privateRoadNogos = new Set(options?.restrictedRoadNogos?.filter(({ lon, lat }) => isPrivateWaypoint([lon, lat], privacyZones)))
     try {
       return await this.runWithRoutingSlot(externalSignal, async () => {
-        const { key, getId } = this.onlineProfile(onlineBase, mode)
-        const wasCached = this.uploadedProfiles.has(key)
+        const { key, getId } = this.onlineProfile(onlineBase, mode, options?.deadlines?.upload)
+        const cachedId = this.uploadedProfiles.get(key)
         let cacheKey: string | undefined
         const request = async () => {
           const budget = options?.publicGraphs
@@ -3802,7 +3861,7 @@ export class BRouterService {
           if (options?.reserveEndpoints && budget && budget.remaining <= 2) throw new PublicGraphLimit('保留公网接驳额度')
           if (budget && !budget.remaining) limitReached()
           const reply = this.onlineRequest(onlineBase, url, (body) => JSON.parse(body) as GeoJSON.FeatureCollection,
-            budget?.signal ?? externalSignal)
+            budget?.signal ?? externalSignal, undefined, options?.deadlines?.route)
           if (budget) {
             budget.remaining--
             budget.replies.set(url, reply)
@@ -3815,9 +3874,8 @@ export class BRouterService {
           json = await request()
         } catch (error) {
           // Servers may expire uploaded profiles even while the process is running.
-          if (!wasCached || !/profile|\.brf/i.test(String(error)) ||
-              !/not found|does not exist|cannot find|No such file/i.test(String(error))) throw error
-          this.uploadedProfiles.delete(key)
+          if (!cachedId || !expiredProfile(error)) throw error
+          this.uploadedProfiles.invalidate(key, cachedId)
           externalSignal?.throwIfAborted()
           json = await request()
         }
