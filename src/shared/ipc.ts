@@ -76,6 +76,7 @@ export const IPC = {
   PLACE_SEARCH: 'place:search',
   AMAP_DEFAULT_AVAILABLE: 'amap:default-available',
   PLACE_REVERSE: 'place:reverse',
+  STARTUP_LOCATION: 'map:startup-location',
   STRAVA_OPEN_HEATMAP: 'strava:open-heatmap',
 
   LOCAL_ROUTING_STATUS: 'routing:local-status',
@@ -144,6 +145,7 @@ export interface RoadPlanAPI {
   cancelPreviewRoute: () => Promise<void>
   fetchRoadCandidates: (bbox: [number, number, number, number]) => Promise<RoadCandidate[]>
   reversePlace: (point: [number, number], projectPath: string, amapKey?: string) => Promise<WaypointPlace | null>
+  startupLocation: () => Promise<[number, number] | null>
   searchPlace: (query: string, options?: SearchPlaceOptions) => Promise<SearchPlaceResult[]>
   hasDefaultAmapKey: () => Promise<boolean>
   openStravaHeatmapWindow: (view: { lon: number; lat: number; zoom: number }) => Promise<void>

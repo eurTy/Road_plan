@@ -186,8 +186,8 @@ function FullscreenActions({ exit, expand, onEdgeTools }: { exit: () => void; ex
       {canDraw && <button type="button" className="ui-tool" aria-pressed={drawing} onClick={() => {
         setDrawing(!drawing)
         dismiss()
-      }} title="手绘折线，双击结束">
-        <Pencil size={15} aria-hidden="true" />{drawing ? '取消手绘' : '手绘'}
+      }} title="手动模式，逐点连线，双击结束">
+        <Pencil size={15} aria-hidden="true" />{drawing ? '取消手动模式' : '手动模式'}
       </button>}
       {expand && !side && <button type="button" className="ui-tool" data-testid="map-native" aria-label="进入全屏"
         title="进入全屏（F）" aria-keyshortcuts="F" onClick={() => { dismiss(); expand() }}>

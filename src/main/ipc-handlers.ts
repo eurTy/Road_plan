@@ -13,6 +13,7 @@ import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { computeGeodesicLengthMeters, navigationExportIssue } from '../shared/geo'
 import { IPC } from '../shared/ipc'
 import { resolveAmapKey } from './routing/amap-key'
+import { createStartupLocation } from './routing/startup-location'
 import type {
   BRouterStatus,
   Coord,
@@ -82,6 +83,10 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
   }
 
   const geocoder = new ReverseGeocoder(path.join(app.getPath('userData'), 'waypoint-places-v1.json'), routingPrivacyZones)
+  const locate = createStartupLocation(() => !hiddenFixture && !app.commandLine.hasSwitch('no-geoip') &&
+    store.getFilePath() === getDefaultGpkgPath() &&
+    routingPrivacyZones()?.length === 0)
+  ipcMain.handle(IPC.STARTUP_LOCATION, locate)
   ipcMain.on(IPC.ROUTING_RECONNECTED, ({ sender }) => {
     void routing.probeAfterReconnect(routingPrivacyZones()).then(() => {
       if (!sender.isDestroyed()) sender.send(IPC.ROUTING_STARTUP_CHECKED)

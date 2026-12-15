@@ -160,7 +160,7 @@ try {
     !/^(JAVA.*|JDK.*|_JAVA_OPTIONS|CLASSPATH|ROADPLAN_HIDDEN_FIXTURE|ELECTRON_(RENDERER_URL|RUN_AS_NODE)|ROADPLAN_BROUTER_URL)$/i.test(key)))
   Object.assign(env, { ROADPLAN_ALLOW_MULTI_INSTANCE: '1', AMAP_WEB_SERVICE_KEY: '' })
   const start = performance.now()
-  app = await electron.launch({ executablePath: exe, env, args: [`--user-data-dir=${profile}`] })
+  app = await electron.launch({ executablePath: exe, env, args: [`--user-data-dir=${profile}`, '--no-geoip'] })
   const proc = await app.evaluate(({ app, net, session }, { tileUrl }) => {
     const requests = []
     const realFetch = net.fetch.bind(net)

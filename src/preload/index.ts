@@ -77,6 +77,7 @@ const api: RoadPlanAPI = {
   cancelPreviewRoute: () => ipcRenderer.invoke(IPC.ROUTE_CANCEL_PREVIEW),
   fetchRoadCandidates: (bbox) => ipcRenderer.invoke(IPC.ROUTE_ROAD_CANDIDATES, bbox),
   reversePlace: (point, projectPath, amapKey) => ipcRenderer.invoke(IPC.PLACE_REVERSE, point, projectPath, amapKey),
+  startupLocation: () => ipcRenderer.invoke(IPC.STARTUP_LOCATION),
   searchPlace: (query, options) => ipcRenderer.invoke(IPC.PLACE_SEARCH, query, options),
   hasDefaultAmapKey: () => ipcRenderer.invoke(IPC.AMAP_DEFAULT_AVAILABLE),
   openStravaHeatmapWindow: (view) => ipcRenderer.invoke(IPC.STRAVA_OPEN_HEATMAP, view),

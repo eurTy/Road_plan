@@ -10,7 +10,7 @@ export interface RoutingLog {
 }
 
 const strategies = { 'cycle-main': '大路优先', 'cycle-shortest': '最近距离', 'cycle-low-climb': '最小爬坡',
-  ferry: '轮渡', freehand: '手绘', transfer: '非骑行接续' }
+  ferry: '轮渡', freehand: '手动模式', transfer: '非骑行接续' }
 export const passageLabels = {
   river: { bridge: '桥梁优先', balanced: '均衡', ferry: '轮渡优先' },
   mountain: { tunnel: '走隧道优先', balanced: '均衡', pass: '翻垭口优先' }

@@ -8,6 +8,7 @@
  * - 视图配置态：底图切换、图层显隐、热力图 URL、高程抽屉悬停联动及检索历史持久化
  */
 import { create } from 'zustand'
+import { routedWaypoint } from '@shared/waypoint-snap'
 import {
   canResolvePlace,
   analyzeElevations,
@@ -818,6 +819,15 @@ function logicalStop(stop: RouteWaypoint, original?: RouteWaypoint) {
   if (!original || (stop.lon === original.lon && stop.lat === original.lat)) return stop
   const zones = useAppStore.getState().project?.privacyZones ?? null
   return canResolvePlace([original.lon, original.lat], zones) === canResolvePlace([stop.lon, stop.lat], zones) ? original : stop
+}
+
+export function routingWaypoint(s: Pick<AppState, 'waypoints' | 'legs' | 'project'>, index: number) {
+  const original = s.waypoints[index]
+  const pin = routedWaypoint(s.legs, original, index)
+  if (pin === original) return original
+  const zones = s.project?.privacyZones ?? null
+  return canResolvePlace([original.lon, original.lat], zones) && canResolvePlace([pin.lon, pin.lat], zones)
+    ? pin : original
 }
 
 function keepsRoadEndpoints(previous: Coord[], proposed: Coord[]): boolean {
@@ -2093,8 +2103,9 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     const fromIndex = nextWps.length - 2
     const legMode = consumeWaypointMode(nextWps, fromIndex) ?? s.defaultRoutingMode
-    const fromWp = nextWps[fromIndex]
-    const cached = getCachedLeg(fromWp, wp, nextWps.length - 2, nextWps.length - 1, legMode)
+    const original = nextWps[fromIndex]
+    const fromWp = isCyclingMode(legMode) ? routingWaypoint(s, fromIndex) : original
+    const cached = fromWp === original && getCachedLeg(fromWp, wp, nextWps.length - 2, nextWps.length - 1, legMode)
     if (cached) {
       const nextLegs = reindexLegs([...s.legs, cached], nextWps)
       set({
@@ -2128,7 +2139,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         legMode,
         undefined,
         legId,
-        token
+        token,
+        { originalStops: [original, wp] }
       )
       if (resolved.aborted || !isLegJobActive(legId, token)) return
       const port = canSetTransfer(resolved) && resolved.routingIssue?.port
@@ -2164,10 +2176,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     const nextWps = s.waypoints.map((w, i) => (i === index ? { ...w, lon, lat, place: undefined, label: undefined } : w))
     const nextLegs = [...s.legs]
     const jobs = [index - 1, index].filter((i) => i >= 0 && i + 1 < nextWps.length && s.legs[i]?.mode !== 'transfer').map((i) => {
-      const [from, to] = [nextWps[i], nextWps[i + 1]]
       const existing = s.legs[i]
       if (existing) cancelLegJob(existing.id)
       const mode = existing?.requestedMode ?? existing?.mode ?? s.defaultRoutingMode
+      const from = i !== index && isCyclingMode(mode) ? routingWaypoint(s, i) : nextWps[i]
+      const to = i + 1 !== index && isCyclingMode(mode) ? routingWaypoint(s, i + 1) : nextWps[i + 1]
       const via = existing?.viaCoords
       const moveEnd = i < index
       const anchor = moveEnd ? via?.at(-1) : via?.[0]
@@ -2222,7 +2235,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
         if (!resolved) pendingWrites.length = 0
         const result = checkTransferJoin(nextLegs, i, resolved ??
-          await computeLeg(from, to, i, i + 1, mode, via, id, token, { dragEdit: true, pendingWrites }))
+          await computeLeg(from, to, i, i + 1, mode, via, id, token, { dragEdit: true, pendingWrites,
+            originalStops: [nextWps[i], nextWps[i + 1]] }))
         if (result.aborted || !active()) return
         if (result.isDirectFallback && result.warning) get().pushToast(result.warning, 'warning')
         set((curr) => {
@@ -2468,14 +2482,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     ) => {
       try {
         const resolved = await computeLeg(
-          from,
-          to,
+          from === fromWp && isCyclingMode(mode) ? routingWaypoint(s, legIndex) : from,
+          to === toWp && isCyclingMode(mode) ? routingWaypoint(s, legIndex + 1) : to,
           iFrom,
           iFrom + 1,
           mode,
           viaArg,
           targetLegId,
-          targetToken
+          targetToken,
+          { originalStops: [from, to] }
         )
         if (resolved.aborted || !isLegJobActive(targetLegId, targetToken)) return
         if (resolved.isDirectFallback && resolved.warning) get().pushToast(resolved.warning, 'warning')
@@ -3269,8 +3284,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     return {
       id: 'active_plan',
       name: s.routeName,
-      waypoints: s.waypoints.map(w => w.place && !canResolvePlace([w.lon, w.lat], s.project?.privacyZones ?? null)
-        ? { ...w, place: undefined } : w),
+      waypoints: s.waypoints.map((w, i) => {
+        const pin = routedWaypoint(legs, w, i)
+        const zones = s.project?.privacyZones ?? null
+        return w.place && (!canResolvePlace([w.lon, w.lat], zones) || !canResolvePlace([pin.lon, pin.lat], zones))
+          ? { ...pin, place: undefined } : pin
+      }),
       legs,
       cuePoints: measured.ranges.length ? syncCueDistances(s.cuePoints, legs) :
         s.cuePoints.map(cp => ({ ...cp, distanceM: 0, detached: true })),

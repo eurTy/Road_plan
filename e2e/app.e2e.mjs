@@ -181,6 +181,7 @@ async function main() {
         const parsed = new URL(reqUrl, 'http://127.0.0.1')
         const rawLonlats = parsed.searchParams.get('lonlats') || '116.39,39.9|116.41,39.91'
         const pairs = rawLonlats.split('|').map((p) => p.split(',').map(Number))
+        if (process.argv.includes('--map-input')) pairs.at(-1)[1] += .00025
         if (process.argv.includes('--port-transfer') && Math.abs(pairs[0][0] - 114.118) < .001 &&
             Math.abs(pairs.at(-1)[0] - 114.11906) < .001) {
           res.writeHead(400)
@@ -481,6 +482,100 @@ async function main() {
         await win.locator('[data-waypoint-index="' + index + '"]').waitFor()
       }
     }
+    if (process.argv.includes('--map-geoip')) {
+      const reset = async () => {
+        await win.addInitScript(() => {
+          for (const k of Object.keys(localStorage)) if (k.startsWith('meridian_map_view_v1:')) localStorage.removeItem(k)
+        })
+        await win.reload({ waitUntil: 'domcontentloaded' })
+        await intro.waitFor({ state: 'detached' })
+        await win.waitForFunction(() => window.__roadplanMap)
+      }
+      await app.evaluate(({ ipcMain }) => {
+        ipcMain.removeHandler('map:startup-location')
+        ipcMain.handle('map:startup-location', () => [113.94, 22.53])
+      })
+      await reset()
+      await win.waitForFunction(() => Math.abs(window.__roadplanMap.getCenter().lng - 113.94) < .00001)
+      await app.evaluate(({ ipcMain }) => {
+        ipcMain.removeHandler('map:startup-location')
+        ipcMain.handle('map:startup-location', () => new Promise(resolve => { globalThis.finishLocation = resolve }))
+      })
+      await reset()
+      assert(await app.evaluate(() => typeof globalThis.finishLocation === 'function'))
+      await win.evaluate(() => { window.__roadplanMap.jumpTo({ center: [115, 31] }) })
+      await app.evaluate(() => { globalThis.finishLocation([113, 23]) })
+      await win.waitForTimeout(250)
+      assert.deepEqual(await win.evaluate(() => window.__roadplanMap.getCenter().toArray()), [115, 31])
+      assert.deepEqual(runtimeErrors, [])
+      console.log('E2E PASS: GeoIP centered a fresh project, late position did not override navigation')
+      return
+    }
+    if (process.argv.includes('--map-input')) {
+      const camera = () => win.evaluate(() => {
+        const map = window.__roadplanMap
+        return { center: map.getCenter().toArray(), zoom: map.getZoom(), double: !!map.doubleClickZoom.isEnabled(),
+          pinch: map.touchZoomRotate.isEnabled(), wheel: map.scrollZoom.isEnabled(), pan: map.dragPan.isEnabled() }
+      })
+      const start = await camera()
+      assert.deepEqual(start, { center: [120, 30], zoom: 11, double: false, pinch: true, wheel: true, pan: true })
+      const sidebar = win.locator('#workbench')
+      const north = win.getByTestId('map-north-up').locator('.maplibregl-ctrl-icon')
+      assert.equal(await north.evaluate(el => getComputedStyle(el, '::before').content), '"N"')
+      assert.notEqual(await sidebar.evaluate(el => getComputedStyle(el).boxShadow), 'none')
+      await win.getByTitle('收起侧栏').click()
+      await win.waitForFunction(() => {
+        const r = document.querySelector('#workbench').getBoundingClientRect()
+        return r.right > 20 && r.right < 32
+      })
+      assert(await win.getByTestId('elevation-island').isVisible())
+      assert(await win.getByTestId('map-top-down').isVisible())
+      await win.getByTitle('展开侧栏').click()
+      await win.getByRole('button', { name: /手动模式，逐点连线/ }).click()
+      await win.getByRole('button', { name: /手动模式已开启/ }).click()
+      assert.deepEqual(await camera(), start)
+      const cdp = await win.context().newCDPSession(win)
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 2 })
+      // A hidden Electron window may deliver each emulated event a second apart.
+      let stamp = Date.now() / 1000
+      const touch = (type, ...touchPoints) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints, timestamp: stamp += .06 })
+      const p = { x: Math.round(surface.width * .56), y: Math.round(surface.height * .42) }
+      const tap = async point => { await touch('touchStart', point); await touch('touchEnd') }
+      const pins = win.locator('[data-waypoint-index]')
+      await tap(p)
+      assert.equal(await pins.count(), 0)
+      await tap({ ...p, y: p.y + 2 })
+      await pins.first().waitFor()
+      await win.waitForTimeout(400)
+      assert.equal(await pins.count(), 1)
+      assert.deepEqual(await camera(), start)
+      await tap({ ...p, x: p.x + 90 })
+      await pins.nth(1).waitFor()
+      await win.waitForFunction(() => document.querySelectorAll('[data-stop-coordinates]')[1].title.includes('原始选点'))
+      assert.equal(await pins.count(), 2)
+      const pinned = await win.locator('[data-stop-coordinates]').nth(1).getAttribute('data-stop-coordinates')
+      const match = await win.evaluate(() => {
+        const pin = document.querySelector('[data-waypoint-index="1"]').getBoundingClientRect()
+        const [lat, lon] = document.querySelectorAll('[data-stop-coordinates]')[1].dataset.stopCoordinates.split(',').map(Number)
+        const at = window.__roadplanMap.project([lon, lat])
+        return Math.hypot(pin.left + pin.width / 2 - at.x, pin.top + pin.height / 2 - at.y)
+      })
+      assert(match < 1.5, 'Marker should sit on the confirmed road endpoint')
+      await tap({ ...p, x: p.x + 160, y: p.y + 84 })
+      await pins.nth(2).waitFor()
+      await win.waitForFunction(() => document.querySelectorAll('[data-stop-coordinates]')[2].title.includes('原始选点'))
+      assert.equal(await win.locator('[data-stop-coordinates]').nth(1).getAttribute('data-stop-coordinates'), pinned)
+      await win.getByRole('button', { name: '清空路线' }).click()
+      await touch('touchStart', { ...p, x: p.x - 40 }, { ...p, x: p.x + 40 })
+      for (let d = 50; d <= 100; d += 10) await touch('touchMove', { ...p, x: p.x - d }, { ...p, x: p.x + d })
+      await touch('touchEnd')
+      await win.waitForFunction(z => window.__roadplanMap.getZoom() > z, start.zoom)
+      assert.equal(await pins.count(), 0)
+      await cdp.detach()
+      assert.deepEqual(runtimeErrors, [])
+      console.log('E2E PASS: fallback, north, panel, manual mode, touch start, one pin per tap, snapped via and pinch zoom')
+      return
+    }
     if (process.argv.includes('--map-fullscreen')) {
       const enter = win.getByTestId('map-fullscreen')
       const inMode = on => win.locator('main[data-map-fullscreen="' + on + '"]').waitFor({ state: 'attached' })
@@ -574,12 +669,12 @@ async function main() {
         await win.getByTestId('map-fullscreen-exit').waitFor()
       }
       await revealActions()
-      await win.getByRole('button', { name: '手绘', exact: true }).click()
+      await win.getByRole('button', { name: '手动模式', exact: true }).click()
       await revealActions()
-      await win.getByRole('button', { name: '取消手绘', exact: true }).waitFor()
+      await win.getByRole('button', { name: '取消手动模式', exact: true }).waitFor()
       await win.keyboard.press('Escape')
       await inMode(true)
-      await win.getByRole('group', { name: '全屏操作' }).getByRole('button', { name: '手绘', exact: true }).waitFor()
+      await win.getByRole('group', { name: '全屏操作' }).getByRole('button', { name: '手动模式', exact: true }).waitFor()
       await win.getByTestId('map-fullscreen-exit').click()
       await inMode(false)
       assert.equal(await input.inputValue(), 'f')
@@ -1430,8 +1525,8 @@ async function main() {
     }
     await assert.rejects(win.evaluate((plan) => window.roadplan.exportRoute(plan, 'gpx'), previousWaterPlan),
       /手绘水上段缺少实际渡线/)
-    await win.getByRole('button', { name: /地图手绘无路网折线/ }).click()
-    await win.getByRole('button', { name: /正在手绘折线/ }).waitFor()
+    await win.getByRole('button', { name: /手动模式，逐点连线/ }).click()
+    await win.getByRole('button', { name: /手动模式已开启/ }).waitFor()
     await win.mouse.click(box.x + box.width * .38, box.y + box.height * .56)
     await win.mouse.click(box.x + box.width * .48, box.y + box.height * .46)
     await win.mouse.dblclick(box.x + box.width * .60, box.y + box.height * .57)

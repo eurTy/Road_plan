@@ -37,11 +37,12 @@ import {
 } from '@shared/opacity'
 import type { BasemapId, Coord, CuePoint, PrivacyZone, RouteLeg } from '@shared/types'
 import { isCyclingMode } from '@shared/route-choices'
-import { currentBendLeg, firstFrameStarts, hasEditableBends, interruptLegReview, mergedStopIndices, planStoreBend, selectMeasuredLegs, useAppStore } from '../store/useAppStore'
+import { currentBendLeg, firstFrameStarts, hasEditableBends, interruptLegReview, mergedStopIndices, planStoreBend, routingWaypoint, selectMeasuredLegs, useAppStore } from '../store/useAppStore'
 import { prepareBendPreview, prepareWaypointPreview, PreviewQueue, previewFeatures, previewRanges, previewHint as formatPreviewHint } from '@shared/route-preview'
 import { PreviewContext } from './preview-context'
+import { watchDoubleTap } from './map-taps'
 import { projectBends } from '@shared/route-bends'
-import { roadMatches, matchLabel } from '@shared/waypoint-snap'
+import { roadMatches, matchLabel, routedWaypoint } from '@shared/waypoint-snap'
 import { sourceNeedsUpdate, sameDisplayLine } from './map-source-data'
 import { prepareLegBend, projectOnCompletedRoute } from '@shared/route-measurements'
 import { MapRouteChoices } from './MapRouteChoices'
@@ -322,11 +323,17 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
       demTilesUrl
     })
 
+    const displayCenter = (point: LonLat): LonLat => {
+      if (useAppStore.getState().getActiveBasemap().crs !== 'GCJ02') return point
+      const [x, y] = wgs84ToGcj02Coord(point)
+      return [x, y]
+    }
     const map = new maplibregl.Map({
       container: containerRef.current,
       clickTolerance: DRAG_THRESHOLD_PX,
       style,
-      center: [116.397, 39.908],
+      center: displayCenter([120, 30]),
+      doubleClickZoom: false,
       zoom: 11,
       locale: {
         'NavigationControl.ZoomIn': '放大',
@@ -336,6 +343,8 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
       attributionControl: { compact: true }
     })
 
+    // MapLibre 6 also treats finger jitter after a tap as one-finger drag zoom.
+    map.touchZoomRotate._tapDragZoom?.setZoomRate(0)
     map.getCanvas().addEventListener('webglcontextlost', (e) => {
       e.preventDefault()
       useAppStore.getState().pushToast('地图 WebGL 上下文短暂中断，正在尝试恢复...', 'warning')
@@ -365,6 +374,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
     viewGroup.append(terrainButton)
     const progress = attachMapProgress(map, viewGroup)
     let activePath: string | undefined
+    let cameraClaimed = false
     let meshReady = false
     const terrainLabel = (active: boolean) => {
       progress.reset()
@@ -396,7 +406,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
     }
     const rememberCamera = () => {
       const st = useAppStore.getState()
-      if (!activePath || activePath !== st.project?.filePath || appliedBasemapRef.current !== st.basemapId ||
+      if (!cameraClaimed || !activePath || activePath !== st.project?.filePath || appliedBasemapRef.current !== st.basemapId ||
           !styleLoadedRef.current || (terrainRef.current && !meshReady)) return
       const center = map.getCenter().wrap().toArray()
       if (restriction(center)) return
@@ -439,6 +449,17 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
         unavailable('3D 地形未能启动，已回到二维地图')
       }
     }
+    const claimCamera = () => { cameraClaimed = true }
+    map.on('movestart', claimCamera)
+    canvas.addEventListener('pointerdown', claimCamera)
+    const locateEmptyMap = async (path: string) => {
+      if (cameraClaimed || !navigator.onLine || window.roadplan.offlineRouting) return
+      const center = await window.roadplan.startupLocation().catch(() => null)
+      const state = useAppStore.getState()
+      if (!center || cameraClaimed || mapRef.current !== map || activePath !== path ||
+          state.project?.filePath !== path || state.waypoints.length || state.project.privacyZones.some(z => z.enabled)) return
+      map.jumpTo({ center: displayCenter(center) })
+    }
     restoreCameraRef.current = () => {
       const state = useAppStore.getState()
       const path = state.project?.filePath
@@ -450,10 +471,17 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
       }
       if (terrainRef.current) returnToPlane()
       const view = savedCamera(path)
-      if (view && !restriction(view.center, view.basemap)) {
+      if (view && !terrainRestriction(view.basemap, false, state.project?.privacyZones, view.center, state.waypoints, state.legs)) {
         if (state.basemapId !== view.basemap) return state.setBasemapId(view.basemap)
         map.jumpTo({ center: view.center, zoom: view.zoom, bearing: view.bearing, pitch: view.terrain ? 0 : view.pitch })
-        if (view.terrain) enableTerrain(view.pitch)
+        if (view.terrain && !restriction(view.center, view.basemap)) enableTerrain(view.pitch)
+      } else if (state.waypoints.length && (!cameraClaimed || activePath)) {
+        const bounds = new maplibregl.LngLatBounds()
+        for (const wp of state.waypoints) bounds.extend(displayCenter([wp.lon, wp.lat]))
+        for (const leg of state.legs) for (const [x, y] of leg.coordinates) bounds.extend(displayCenter([x, y]))
+        map.fitBounds(bounds, { padding: Math.min(80, canvas.clientHeight / 5, canvas.clientWidth / 5), duration: 0, maxZoom: 15 })
+      } else if (!activePath && !state.waypoints.length && !state.project?.privacyZones.some(z => z.enabled)) {
+        void locateEmptyMap(path)
       }
       activePath = path
     }
@@ -632,6 +660,13 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
     window.addEventListener('keydown', escapeLine)
     window.addEventListener('blur', endLineDrag)
 
+    let touchClick: PointerEvent | undefined
+    const stopDoubleTap = watchDoubleTap(canvas, event => {
+      const st = useAppStore.getState()
+      if (!normalPlanner(st) || Date.now() < suppressMapClickUntilRef.current) return
+      touchClick = event
+      if (!st.waypoints.length) void st.addWaypoint(...cursorWgs(event))
+    })
     map.on('dblclick', (event) => {
       const st = useAppStore.getState()
       if (!normalPlanner(st) || event.originalEvent.target !== canvas) return
@@ -745,6 +780,12 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
       setRouteMenu(null)
 
       if (lineHandledClick) { lineHandledClick = false; return }
+      if (touchClick) {
+        const { timeStamp, clientX, clientY } = touchClick
+        touchClick = undefined
+        if (Math.abs(e.originalEvent.timeStamp - timeStamp) < 350 &&
+            Math.hypot(e.originalEvent.clientX - clientX, e.originalEvent.clientY - clientY) < 24) return
+      }
       if (Date.now() < suppressMapClickUntilRef.current) return
       const st = useAppStore.getState()
       if (st.isDrawingFreehand || st.isDrawingPrivacyPolygon) return
@@ -793,12 +834,15 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
       progress.destroy()
       map.off('moveend', checkTerrain)
       map.off('moveend', rememberCamera)
+      map.off('movestart', claimCamera)
+      canvas.removeEventListener('pointerdown', claimCamera)
       window.removeEventListener('pagehide', rememberCamera)
       restoreCameraRef.current = null
       terrainRef.current?.destroy()
       terrainRef.current = null
       leaveTerrainRef.current = null
       removeDragWatcher()
+      stopDoubleTap()
       mapContainer.removeEventListener('keydown', viewKey)
       controls.forEach(release => release?.())
       cancelAnimationFrame(bendFrame)
@@ -979,7 +1023,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
         })
         st.addFreehandLeg(coords)
         st.setDrawingFreehand(false)
-        st.pushToast('已添加手绘折线段', 'success')
+        st.pushToast('手动模式已完成连线', 'success')
       } else if (feat?.geometry.type === 'Polygon') {
         const ring = (feat.geometry.coordinates[0] ?? []).map((c) => {
           const p: [number, number] = [c[0], c[1]]
@@ -1011,6 +1055,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
       } catch {
         // ignore
       }
+      map.doubleClickZoom.disable()
       drawRef.current = null
     }
   }, [isDrawingFreehand, isDrawingPrivacyPolygon])
@@ -1393,7 +1438,8 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
     }
 
     waypoints.forEach((wp, idx) => {
-      const displayCoord = crs === 'GCJ02' ? wgs84ToGcj02Coord([wp.lon, wp.lat]) : [wp.lon, wp.lat]
+      const pin = routedWaypoint(legs, wp, idx)
+      const displayCoord = crs === 'GCJ02' ? wgs84ToGcj02Coord([pin.lon, pin.lat]) : [pin.lon, pin.lat]
       let entry = mapMarkers.get(wp.id)
 
       if (!entry) {
@@ -1425,8 +1471,9 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
           suppressMapClick(240)
           setRouteMenu(null)
           const st = useAppStore.getState()
-          const curWp = st.waypoints.find((w) => w.id === wp.id)
-          if (!curWp) return
+          const wpIndex = st.waypoints.findIndex((w) => w.id === wp.id)
+          if (wpIndex < 0) return
+          const curWp = routedWaypoint(st.legs, st.waypoints[wpIndex], wpIndex)
           const rect = containerRef.current?.getBoundingClientRect()
           const x = rect ? ev.clientX - rect.left : 200
           const y = rect ? ev.clientY - rect.top : 200
@@ -1446,7 +1493,6 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
               manualType: true
             })
           } else {
-            const wpIndex = st.waypoints.findIndex(w => w.id === curWp.id)
             const distM = projectOnCompletedRoute(st.legs, curWp.lon, curWp.lat, Math.max(0, wpIndex - 1),
               wpIndex > 0 ? Number.MAX_SAFE_INTEGER : 0)?.distanceM ?? 0
             const defaultName = curWp.label || ''
@@ -1480,7 +1526,10 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
           for (const leg of st.legs) {
             if (leg.fromWaypointId === wp.id || leg.toWaypointId === wp.id) interruptLegReview(leg)
           }
-          preview = prepareWaypointPreview(st.waypoints, st.legs, wp.id, st.defaultRoutingMode, mergedStopIndices)
+          const stops = st.waypoints.slice()
+          const index = stops.findIndex(w => w.id === wp.id)
+          for (const i of [index - 1, index + 1]) if (stops[i]) stops[i] = routingWaypoint(st, i)
+          preview = prepareWaypointPreview(stops, st.legs, wp.id, st.defaultRoutingMode, mergedStopIndices)
           suppressMapClick(5000)
 
           activeBlurHandler = () => {
@@ -1490,7 +1539,9 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
             preview = undefined
             stopPreviewRequests()
             clearPreviewLayer()
-            const cur = useAppStore.getState().waypoints.find((w) => w.id === wp.id)
+            const state = useAppStore.getState()
+            const i = state.waypoints.findIndex(w => w.id === wp.id)
+            const cur = i < 0 ? undefined : routedWaypoint(state.legs, state.waypoints[i], i)
             if (cur) {
               const crsNow = useAppStore.getState().getActiveBasemap().crs
               const pos = crsNow === 'GCJ02' ? wgs84ToGcj02Coord([cur.lon, cur.lat]) : [cur.lon, cur.lat]
@@ -1543,7 +1594,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
         entry.marker.setLngLat([displayCoord[0], displayCoord[1]])
       }
     })
-  }, [waypoints, mode, activeCrs, styleEpoch])
+  }, [waypoints, legs, mode, activeCrs, styleEpoch])
 
   useEffect(() => {
     const map = mapRef.current

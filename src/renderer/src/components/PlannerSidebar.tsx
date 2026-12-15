@@ -28,7 +28,7 @@ import {
 import { wgs84ToGcj02Coord } from '@shared/coords'
 import { normalizeWaypointPlace } from '@shared/waypoint-place'
 import { canResolvePlace, exceedsSegmentLimit, hasProhibitedCrossing, navigationExportIssue, resolveRiskDistanceSpan, ROUTE_LEG_LIMIT_MESSAGE } from '@shared/geo'
-import { matchLabel, roadMatches } from '@shared/waypoint-snap'
+import { matchLabel, roadMatches, routedWaypoint } from '@shared/waypoint-snap'
 import { footprintDraftRuns, measureCompletedRoutes, measuredRiskSpan } from '@shared/route-measurements'
 import { ferryStatus } from '@shared/route-ferry'
 import { canPrepareRoutingCoverage, isCyclingMode, lacksRoutingCoverage } from '@shared/route-choices'
@@ -52,7 +52,7 @@ const LEG_LABELS: Record<PlannerMode, string> = {
   'cycle-shortest': '骑行 · 最近距离',
   ferry: '水上段（手绘）',
   transfer: '推行 / 换乘 · 不计骑行里程',
-  freehand: '手绘折线 (Survey)'
+  freehand: '手动模式'
 }
 
 const ROUTING_ISSUE_LABELS: Record<RoutingIssue['code'], string> = {
@@ -95,11 +95,12 @@ function stopCoordinates({ lat, lon }: RouteWaypoint) {
   return lat.toFixed(6) + ', ' + lon.toFixed(6)
 }
 
-function StopTitle({ stop }: { stop: RouteWaypoint }) {
+function StopTitle({ stop, pin }: { stop: RouteWaypoint; pin: RouteWaypoint }) {
   const { id, lon, lat, place } = stop
   const project = useAppStore(s => s.project)
   const key = useAppStore(s => s.amapKey)
-  const allowed = canResolvePlace([lon, lat], project?.privacyZones ?? null)
+  const allowed = canResolvePlace([lon, lat], project?.privacyZones ?? null) &&
+    (stop === pin || canResolvePlace([pin.lon, pin.lat], project?.privacyZones ?? null))
   const [pending, setPending] = useState(!place)
   useEffect(() => {
     if (!allowed || !project || place) return
@@ -119,14 +120,15 @@ function StopTitle({ stop }: { stop: RouteWaypoint }) {
     return () => { active = false }
   }, [id, lon, lat, place, project, key, allowed])
   const selected = allowed && place ? normalizeWaypointPlace(place) : undefined
-  const full = [selected?.title, selected?.subtitle, allowed && stop.label, stopCoordinates(stop), '右键复制坐标'].filter(Boolean).join(' · ')
-  return <span title={full} className="block min-w-0" data-stop-coordinates={lat + ', ' + lon}>
+  const full = [selected?.title, selected?.subtitle, allowed && stop.label, stopCoordinates(pin), '右键复制坐标',
+    pin !== stop && '原始选点 ' + stopCoordinates(stop)].filter(Boolean).join(' · ')
+  return <span title={full} className="block min-w-0" data-stop-coordinates={pin.lat + ', ' + pin.lon}>
     {selected ? <>
       <span className="stop-title">{selected.title}</span>
       {selected.subtitle && <span className="stop-region">{selected.subtitle}</span>}
     </> : allowed && pending ? <span role="status" aria-label="正在解析地名" className="flex h-9 flex-col justify-center gap-2">
       <span className="h-2.5 w-16 rounded bg-hover" /><span className="h-2 w-24 rounded bg-hover" />
-    </span> : <span className="block truncate text-xs font-semibold tabular-nums">{lat.toFixed(5)}, {lon.toFixed(5)}</span>}
+    </span> : <span className="block truncate text-xs font-semibold tabular-nums">{pin.lat.toFixed(5)}, {pin.lon.toFixed(5)}</span>}
   </span>
 }
 
@@ -506,7 +508,7 @@ export const PlannerSidebar: React.FC = () => {
     { count: qualitySummary.missingCoverageCount, label: '缺少路网' },
   ].filter((item) => item.count > 0)
   const riskKinds = (Object.keys(RISK_LABELS) as SidebarRisk[]).filter((kind) => qualitySummary[`${kind}Count`] > 0)
-  const freehandLabel = isDrawingFreehand ? '正在手绘折线（双击结束）' : '地图手绘无路网折线 (Survey)'
+  const freehandLabel = isDrawingFreehand ? '手动模式已开启，双击结束' : '手动模式，逐点连线，不吸附道路'
 
   return (
     <div className="flex h-full min-h-0 flex-col text-xs text-ink">
@@ -562,7 +564,7 @@ export const PlannerSidebar: React.FC = () => {
           <button type="button" onClick={clearRoute} disabled={!waypoints.length}
             title="清空路线" aria-label="清空路线"><Trash2 aria-hidden="true" className="size-4" />清空</button>
           <button type="button" onClick={() => setDrawingFreehand(!isDrawingFreehand)}
-            title={freehandLabel} aria-label={freehandLabel} aria-pressed={isDrawingFreehand}><Pencil className="size-4" />手绘</button>
+            title={freehandLabel} aria-label={freehandLabel} aria-pressed={isDrawingFreehand}><Pencil className="size-4" />手动模式</button>
         </div>
 
         <div className="py-3">
@@ -642,6 +644,7 @@ export const PlannerSidebar: React.FC = () => {
           ) : (
             <div>
               {waypoints.map((wp, idx) => {
+                const pin = routedWaypoint(legs, wp, idx)
                 const legIndex = idx - 1
                 const leg = legs[legIndex]
                 const status = leg && legStatus(leg, measurements.legs[legIndex])
@@ -672,14 +675,14 @@ export const PlannerSidebar: React.FC = () => {
                     <span className={'stop-id ' + (idx === 0 ? 'first' : idx === waypoints.length - 1 ? 'last' : '')}>
                       {idx === 0 ? '起' : idx === waypoints.length - 1 ? '终' : idx}
                     </span>
-                    <button type="button" onClick={() => flyToWaypoint(wp)} title="点击定位到该途经点"
+                    <button type="button" onClick={() => flyToWaypoint(pin)} title="点击定位到该途经点"
                       onContextMenu={event => {
                         event.preventDefault()
-                        void navigator.clipboard.writeText(stopCoordinates(wp))
+                        void navigator.clipboard.writeText(stopCoordinates(pin))
                           .then(() => pushToast('已复制坐标', 'success')).catch(() => pushToast('复制坐标失败', 'warning'))
                       }}
                       className="min-w-0 flex-1 rounded text-left text-[13px] font-semibold hover:text-accent">
-                      <StopTitle stop={wp} />
+                      <StopTitle stop={wp} pin={pin} />
                     </button>
                     {leg && status && <span className="stop-distance flex shrink-0 items-center gap-1 text-xs tabular-nums text-muted"
                       title={leg.isDirectFallback ? leg.warning : undefined}>

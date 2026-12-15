@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
-  ChevronDown, ChevronUp, Compass, Eye, EyeOff, FilePlus, FolderOpen,
-  Layers, Moon, PanelLeftClose, PanelLeftOpen, SlidersHorizontal, Sun
+  ChevronDown, ChevronRight, ChevronUp, Compass, Eye, EyeOff, FilePlus, FolderOpen,
+  Layers, Moon, PanelLeftClose, SlidersHorizontal, Sun
 } from 'lucide-react'
 import { gcj02ToWgs84Coord } from '@shared/coords'
 import { BasemapPicker } from './components/BasemapPicker'
@@ -72,6 +72,22 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
   const [folded, setFolded] = useState(false)
   const collapsed = compact ? !drawer : folded
   const setCollapsed = (value: boolean) => compact ? setDrawer(!value) : setFolded(value)
+  const swipe = useRef<{ x: number; y: number } | null>(null)
+  const drawerGesture = {
+    onPointerDown(e: React.PointerEvent<HTMLButtonElement>) {
+      if (!e.isPrimary || e.button !== 0) return
+      swipe.current = { x: e.clientX, y: e.clientY }
+      e.currentTarget.setPointerCapture(e.pointerId)
+    },
+    onPointerUp(e: React.PointerEvent<HTMLButtonElement>) {
+      const start = swipe.current
+      swipe.current = null
+      if (!start) return
+      const dx = e.clientX - start.x
+      if (Math.abs(dx) > 32 && Math.abs(dx) > Math.abs(e.clientY - start.y)) setCollapsed(dx < 0)
+    },
+    onPointerCancel() { swipe.current = null }
+  }
   useEffect(() => {
     const narrow = window.matchMedia('(width < 920px)')
     const low = window.matchMedia('(height < 520px)')
@@ -189,7 +205,7 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
           if (e.target === e.currentTarget && e.propertyName === 'transform') surface.current?.dispatchEvent(new Event(controlsMoved))
         }}>
         <header className="workbench-head">
-          <button type="button" className="brand" onClick={() => setCollapsed(true)}
+          <button type="button" className="brand" {...drawerGesture} onClick={() => setCollapsed(true)}
             title="收起侧栏" aria-label="收起侧栏" aria-expanded="true" aria-controls="workbench">
             <span className="brand-icon"><Compass size={21} /><PanelLeftClose size={17} /></span>
             <span className="brand-lockup"><strong>Meridian</strong><span>子午线</span></span>
@@ -207,9 +223,9 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
           )}
         </div>
       </aside>
-      {collapsed && <button className="ui-glass ui-map-tool absolute left-3 top-[var(--map-top)] z-20" data-map-toolbar=""
+      {collapsed && <button type="button" className="workbench-tab" data-map-toolbar="" {...drawerGesture}
         title="展开侧栏" aria-label="展开侧栏" aria-expanded="false" aria-controls="workbench"
-        onClick={() => setCollapsed(false)}><PanelLeftOpen size={18} /></button>}
+        onClick={() => setCollapsed(false)}><ChevronRight size={17} aria-hidden="true" /></button>}
 
       <div className="map-bar">
         <SearchBox suspended={mapFullscreen} />
