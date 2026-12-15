@@ -33,7 +33,7 @@ function chartPalette() {
   const token = (name: string) => style.getPropertyValue(name).trim()
   return {
     profileColor: token('--profile'), focusColor: token('--color-ink'), gradeColor: token('--warn'),
-    text: token('--color-muted'), surface: token('--color-workspace'), grid: token('--key-edge')
+    estimate: token('--color-muted'), text: token('--color-ink'), surface: token('--color-workspace'), grid: token('--key-edge')
   }
 }
 
@@ -56,16 +56,21 @@ export interface SteepBandItem {
   gradeText: string
 }
 
+const bandCache = new WeakMap<RouteLeg[], SteepBandItem[]>()
 export function collectSteepBands(legs: RouteLeg[]): SteepBandItem[] {
+  const hit = bandCache.get(legs)
+  if (hit) return hit
   const items: SteepBandItem[] = []
   const measurements = measureCompletedRoutes(legs)
   legs.forEach((leg, legIndex) => {
     if (!measurements.legs[legIndex].hasPath) return
+    const range = measurements.ranges.find(r => r.legIndex === legIndex)
+    const preceding = range?.startIndex === 0 ? range.originalStartM : undefined
     const legRisks =
       leg.risks !== undefined ? leg.risks : detectSteepGradeRisks(leg.coordinates, unknownGradeEdges(leg.parts))
     for (const r of legRisks) {
       if (r.kind !== 'steep') continue
-      const span = measuredRiskSpan({ ...resolveRiskDistanceSpan(legs, legIndex, r), legIndex }, measurements)
+      const span = measuredRiskSpan({ ...resolveRiskDistanceSpan(legs, legIndex, r, preceding), legIndex }, measurements)
       if (!span) continue
       const isClimb = r.elevationChangeM == null ? !r.label.includes('下坡') : r.elevationChangeM >= 0
       const pct = r.averageGradePct == null ? '' : `${r.averageGradePct.toFixed(1)}%`
@@ -81,6 +86,7 @@ export function collectSteepBands(legs: RouteLeg[]): SteepBandItem[] {
       })
     }
   })
+  bandCache.set(legs, items)
   return items
 }
 
@@ -89,17 +95,14 @@ function interpolateEleAtDist(samples: ElevationSample[], distM: number): number
   if (distM <= samples[0].distanceM) return samples[0].ele
   const last = samples[samples.length - 1]
   if (distM >= last.distanceM) return last.ele
-  for (let i = 1; i < samples.length; i++) {
-    const a = samples[i - 1]
-    const b = samples[i]
-    if (distM <= b.distanceM) {
-      const span = b.distanceM - a.distanceM
-      if (span <= 0) return b.ele
-      const t = (distM - a.distanceM) / span
-      return a.ele + (b.ele - a.ele) * t
-    }
+  let low = 0, high = samples.length - 1
+  while (high - low > 1) {
+    const mid = (low + high) >>> 1
+    if (samples[mid].distanceM < distM) low = mid
+    else high = mid
   }
-  return last.ele
+  const a = samples[low], b = samples[high], span = b.distanceM - a.distanceM
+  return span > 0 ? a.ele + (b.ele - a.ele) * ((distM - a.distanceM) / span) : b.ele
 }
 
 interface OverlayPluginData {
@@ -369,6 +372,20 @@ export const ElevationChart: React.FC = () => {
         if (!chartArea || !xScale) return
 
         ctx.save()
+        const points = chart.getDatasetMeta(0).data
+        const leftEdge = points.at(0)?.x ?? chartArea.left
+        const rightEdge = points.at(-1)?.x ?? chartArea.right
+        for (const [from, to] of [[chartArea.left, leftEdge], [rightEdge, chartArea.right]]) {
+          if (to - from < 2) continue
+          ctx.fillStyle = overlayRef.current.palette.estimate + '20'
+          ctx.fillRect(from, chartArea.top, to - from, chartArea.height)
+          if (to - from >= 60) {
+            ctx.fillStyle = overlayRef.current.palette.text
+            ctx.textAlign = 'center'
+            ctx.font = '500 10px system-ui, sans-serif'
+            ctx.fillText('海拔未知', (from + to) / 2, (chartArea.top + chartArea.bottom) / 2 + 4)
+          }
+        }
         for (const band of bands) {
           const px1 = xScale.getPixelForValue(band.startDistM / 1000)
           const px2 = xScale.getPixelForValue(band.endDistM / 1000)
@@ -501,10 +518,38 @@ export const ElevationChart: React.FC = () => {
     []
   )
 
-  if (!domain || !sampled.length) {
+  const keyboardPoints = useMemo(() => sampled.filter((p): p is ProfilePoint => !!p), [sampled])
+  const [cursor, setCursor] = useState(0)
+  const activeIndex = Math.max(0, Math.min(cursor, keyboardPoints.length - 1))
+  const point = keyboardPoints[activeIndex]
+  const navigate = (event: React.KeyboardEvent<HTMLCanvasElement>) => {
+    const last = keyboardPoints.length - 1
+    const step = event.shiftKey ? 10 : 1
+    const positions: Record<string, number> = { ArrowLeft: activeIndex - step, ArrowDown: activeIndex - step,
+      ArrowRight: activeIndex + step, ArrowUp: activeIndex + step, Home: 0, End: last, Enter: activeIndex }
+    if (!Object.hasOwn(positions, event.key) || event.altKey || event.metaKey || event.ctrlKey) return
+    event.preventDefault()
+    event.stopPropagation()
+    const i = Math.min(last, Math.max(0, positions[event.key]))
+    const sample = keyboardPoints[i]
+    setCursor(i)
+    setHoverCoord([sample.lon, sample.lat])
+    const chart = ChartJS.getChart(event.currentTarget)
+    if (chart) {
+      const active = [{ datasetIndex: 0, index: sampled.indexOf(sample) }]
+      chart.setActiveElements(active)
+      chart.tooltip?.setActiveElements(active, { x: 0, y: 0 })
+      chart.update('none')
+    }
+    if (event.key === 'Enter' && !sample.estimated && !sample.terrain) {
+      const band = steepBands.find(b => sample.distanceM >= b.startDistM && sample.distanceM <= b.endDistM)
+      if (band) focusRiskSegment(band.legIndex, band.risk)
+    }
+  }
+  if (!domain || !sampled.length || !sampled.some((p, i) => p && i && sampled[i - 1] && p.distanceM > sampled[i - 1]!.distanceM)) {
     return (
       <div data-testid="elevation-empty" className="flex h-full items-center justify-center text-xs text-muted">
-        {legs.some((leg) => leg.isPending) ? '等待算路' : legs.length ? '暂无可用海拔' : '添加途经点后显示海拔'}
+        {legs.some((leg) => leg.isPending) ? '等待算路' : domain ? '有效海拔点不足' : legs.length ? '暂无可用海拔' : '添加途经点后显示海拔'}
       </div>
     )
   }
@@ -514,6 +559,31 @@ export const ElevationChart: React.FC = () => {
   const estimatedEdge = ({ p0DataIndex, p1DataIndex }: ScriptableLineSegmentContext) =>
     estimated(p0DataIndex) || estimated(p1DataIndex)
 
+  const hasEstimates = sampled.some((_, i) => estimated(i))
+  const hasIsland = sampled.some((p, i) => p && !sampled[i - 1] && !sampled[i + 1])
+  // A distance gradient gives exact risk boundaries in a single canvas stroke.
+  // Estimated traces retain per-edge styling and their separate fill.
+  const stroke = ({ chart }: { chart: Chart }) => {
+    const area = chart.chartArea
+    if (!area || (!steepBands.length && !focusedRisk)) return profileColor
+    const line = chart.ctx.createLinearGradient(area.left, 0, area.right, 0)
+    const edges = [0, distanceM]
+    for (const band of steepBands) edges.push(band.startDistM, band.endDistM)
+    if (focusedRisk) edges.push(focusedRisk.startDistM, focusedRisk.endDistM)
+    edges.sort((a, b) => a - b)
+    let j = 0
+    for (let i = 1; i < edges.length; i++) {
+      const a = Math.max(0, edges[i - 1]), b = Math.min(distanceM, edges[i])
+      if (a >= b) continue
+      const mid = (a + b) / 2
+      while (j < steepBands.length && steepBands[j].endDistM < mid) j++
+      const color = focusedRisk && mid >= focusedRisk.startDistM && mid <= focusedRisk.endDistM ? focusColor :
+        steepBands[j]?.startDistM <= mid ? gradeColor : profileColor
+      line.addColorStop(a / distanceM, color)
+      line.addColorStop(b / distanceM, color)
+    }
+    return line
+  }
   const data = {
     datasets: [
       {
@@ -523,7 +593,7 @@ export const ElevationChart: React.FC = () => {
           y: s?.ele ?? Number.NaN
         })),
         fill: true,
-        borderColor: profileColor,
+        borderColor: hasEstimates ? profileColor : stroke,
         backgroundColor: ({ chart }: { chart: Chart }) => {
           const area = chart.chartArea
           if (!area) return 'transparent'
@@ -533,17 +603,17 @@ export const ElevationChart: React.FC = () => {
           return gradient
         },
         borderWidth: 2,
-        pointRadius: ({ dataIndex }: { dataIndex: number }) =>
+        pointRadius: !hasIsland ? 0 : ({ dataIndex }: { dataIndex: number }) =>
           sampled[dataIndex] && !sampled[dataIndex - 1] && !sampled[dataIndex + 1] ? 3 : 0,
         pointHoverRadius: 4,
-        pointHoverBackgroundColor: ({ dataIndex }: { dataIndex: number }) =>
-          estimated(dataIndex) ? palette.text : profileColor,
+        pointHoverBackgroundColor: !hasEstimates ? profileColor : ({ dataIndex }: { dataIndex: number }) =>
+          estimated(dataIndex) ? palette.estimate : profileColor,
         cubicInterpolationMode: 'monotone' as const,
         spanGaps: false,
-        segment: {
-          backgroundColor: (ctx: ScriptableLineSegmentContext) => estimatedEdge(ctx) ? palette.text + '30' : undefined,
+        segment: !hasEstimates ? undefined : {
+          backgroundColor: (ctx: ScriptableLineSegmentContext) => estimatedEdge(ctx) ? palette.estimate + '30' : undefined,
           borderColor: (ctx: ScriptableLineSegmentContext) => {
-            if (estimatedEdge(ctx)) return palette.text
+            if (estimatedEdge(ctx)) return palette.estimate
             const a = sampled[ctx.p0DataIndex]
             const b = sampled[ctx.p1DataIndex]
             if (!a || !b) return profileColor
@@ -570,6 +640,7 @@ export const ElevationChart: React.FC = () => {
     maintainAspectRatio: false,
     layout: { padding: { bottom: 3 } },
     animation: false as const,
+    parsing: false as const,
     interaction: { mode: 'nearest' as const, axis: 'x' as const, intersect: false },
     plugins: {
       legend: { display: false },
@@ -639,7 +710,18 @@ export const ElevationChart: React.FC = () => {
 
   return (
     <div data-testid="elevation-chart-container" className="w-full h-full px-3 py-1">
-      <Line {...controls.handlers} className="touch-none cursor-crosshair" data={data} options={options} plugins={[overlayPlugin]} />
+      <Line {...controls.handlers} role="slider" tabIndex={0} aria-label="海拔与坡度，方向键定位，回车查看陡坡"
+        aria-valuemin={0} aria-valuemax={Math.ceil(distanceM)} aria-valuenow={Math.round(point.distanceM)}
+        aria-valuetext={[(point.distanceM / 1000).toFixed(2) + ' km', (point.terrain || point.estimated ? '估算 ' : '') +
+          Math.round(point.ele) + ' m', point.gradePct == null ? '坡度未知' : point.gradePct.toFixed(1) + '%'].join('，')}
+        onKeyDown={navigate} onBlur={event => {
+          controls.reset()
+          setHoverCoord(null)
+          const chart = ChartJS.getChart(event.currentTarget)
+          chart?.setActiveElements([])
+          chart?.tooltip?.setActiveElements([], { x: 0, y: 0 })
+          chart?.update('none')
+        }} className="touch-none cursor-crosshair" data={data} options={options} plugins={[overlayPlugin]} />
     </div>
   )
 }

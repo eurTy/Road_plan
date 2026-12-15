@@ -93,16 +93,13 @@ export function cyclingRouteMetrics(route: MeasuredRoute): CyclingRouteMetrics {
     }
   }
   const elevationSource = route.elevationSource ?? (route.source.startsWith('local-') ? route.source : undefined)
-  const unknownGrades = unknownGradeEdges(route.parts)
+  const unknownGrades = unknownGradeEdges(route.parts, false)
   const hasElevation = elevationSource && !route.auditIncomplete && !unknownGrades?.size && Number.isFinite(route.ascentM) &&
     route.coordinates.length >= 2 && route.coordinates.every((point) => isValidElevation(point[2]))
   const hasFerry = route.parts?.some((part) => part.ferry)
   let ascentM = hasElevation ? route.ascentM : undefined
   if (hasElevation && hasFerry) {
-    const water = Object.assign(new Set<number>(), { protectedEdges: unknownGrades?.protectedEdges })
-    for (const part of route.parts!) {
-      if (part.ferry) for (let i = part.startIndex + 1; i <= part.endIndex; i++) water.add(i)
-    }
+    const water = unknownGradeEdges(route.parts)
     ascentM = Math.round(computeElevationGain(route.coordinates, 0, route.coordinates.length - 1, water).ascentM)
   }
   const fromOneGraph = route.source !== 'direct' && route.source !== 'amap-cycling'
@@ -242,18 +239,20 @@ export function mainRoadSelection(baseline: CyclingRouteMetrics, candidates: Cyc
     route.distanceM - baseline.distanceM <= cap + scoreEpsilon && route.classifiedM + 2 >= route.distanceM &&
     baseline.classifiedM + 2 >= baseline.distanceM ? [i + 1] : [])
   const gains = [0, ...candidates.map((route) => comparableAscentSaving(baseline, route))]
-  // A single absolute ascent term would bias routes with partial or different-source elevation.
-  const elevationComparable = eligible.length > 0 ? eligible.every((i) => gains[i] !== undefined) :
-    comparableAscentSaving(baseline, baseline) !== undefined
-  const weight = elevationComparable ? 8 : 0
-  const score = (i: number) => weightedRoadDistance(pool[i]) - weight * (gains[i] ?? 0)
-  let index = 0
-  for (const i of eligible) {
-    const costDiff = score(i) - score(index)
+  const known = eligible.filter(i => gains[i] !== undefined)
+  const better = (index: number, i: number, weight: number) => {
+    const costDiff = weightedRoadDistance(pool[i]) - weightedRoadDistance(pool[index]) -
+      weight * ((gains[i] ?? 0) - (gains[index] ?? 0))
     const distanceDiff = pool[i].distanceM - pool[index].distanceM
-    if (costDiff < -scoreEpsilon || Math.abs(costDiff) <= scoreEpsilon &&
-        (distanceDiff < -scoreEpsilon || Math.abs(distanceDiff) <= scoreEpsilon && pool[i].continuityM > pool[index].continuityM)) index = i
+    return costDiff < -scoreEpsilon || Math.abs(costDiff) <= scoreEpsilon &&
+      (distanceDiff < -scoreEpsilon || Math.abs(distanceDiff) <= scoreEpsilon && pool[i].continuityM > pool[index].continuityM)
   }
+  let index = 0
+  for (const i of known) if (better(index, i, 8)) index = i
+  for (const i of eligible) if (gains[i] === undefined && better(index, i, 0)) index = i
+  const elevationComparable = index === 0
+    ? (eligible.length ? known.length > 0 : comparableAscentSaving(baseline, baseline) !== undefined)
+    : gains[index] !== undefined
   return { index, elevationComparable }
 }
 
@@ -281,4 +280,16 @@ export function chooseCyclingStrategy(mode: CyclingStrategy, baseline: CyclingRo
     }
   }
   return best
+}
+
+/** Select only from the caller's snap-, access-, ferry- and bypass-checked pool. */
+export function selectMeasuredCandidate(mode: CyclingStrategy, measured: CyclingRouteMetrics[], reviewedFirst: boolean) {
+  if (!measured.length) throw new Error('缺少可比较的已核验路线')
+  const baseline = mode === 'cycle-low-climb' && reviewedFirst && measured[0].distanceM <= ROUTE_LEG_LIMIT_M
+    ? 0 : measured.reduce((at, metrics, i) => metrics.distanceM < measured[at].distanceM ? i : at, 0)
+  const order = measured.map((_, i) => i).filter(i => i !== baseline)
+  const rest = order.map(i => measured[i])
+  const main = mode === 'cycle-main' ? mainRoadSelection(measured[baseline], rest) : undefined
+  const index = main?.index ?? chooseCyclingStrategy(mode, measured[baseline], rest)
+  return { baseline, selected: index ? order[index - 1] : baseline, comparable: main?.elevationComparable }
 }

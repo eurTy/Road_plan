@@ -33,6 +33,8 @@ import { canReconstructCorridor, isCyclingMode, routeGeometry } from '@shared/ro
 import { usesRestrictedCarriageway } from '@shared/route-alignment'
 import { ferryStatus } from '@shared/route-ferry'
 import { projectBends } from '@shared/route-bends'
+import { checkpoint, LegCache, pushHistory } from './route-memory'
+import { reverseCues, syncCueDistances } from '@shared/route-cues'
 import { bendSolvePoints, measureCompletedRoutes, normalizeRouteElevations, planLegBend, projectOnCompletedRoute,
   type BendEdit } from '@shared/route-measurements'
 import { DEFAULT_PASSAGE_PREFERENCES, normalizePassagePreferences, plannerMode, ROUTE_TASKS, type PassagePreferences } from '@shared/types'
@@ -429,9 +431,9 @@ export function planStoreBend(leg: RouteLeg, bend: BendEdit, target: BendPoint, 
   return plan && { ...plan, origin: previous ?? picked }
 }
 
-const LEG_CACHE_MAX = 500
+let routingScope = 0
 const MAX_BEND_SNAP_M = 250
-const legCache = new Map<string, RouteLeg>()
+const legCache = new LegCache()
 // Coordinates are weak keys only. Retiring a leg or cancelling a frame needs no
 // retained track, timer or observer per request.
 export const firstFrameStarts = new WeakMap<Coord[], number>()
@@ -635,7 +637,7 @@ function clearAllLegJobs(): void {
   useAppStore.setState({ routeProgress: {}, routeTileProgress: {}, routeWork: {} })
 }
 
-type RouteJobOptions = Pick<RouteComputeOptions, 'strategyChange' | 'dragEdit'> & { mergedPart?: boolean; reuseLocalGraph?: boolean }
+type RouteJobOptions = Pick<RouteComputeOptions, 'strategyChange' | 'dragEdit' | 'refreshGraph'> & { mergedPart?: boolean; reuseLocalGraph?: boolean }
 
 function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: string, token: number,
   cacheKey: string, options: RouteJobOptions = {}): Promise<RouteResult | undefined> {
@@ -708,11 +710,12 @@ function requestLegRoute(points: [number, number][], mode: RoutingMode, legId: s
   })
 }
 
-function buildComputeRouteArg(requestKey: string, { strategyChange, dragEdit, reuseLocalGraph }: RouteJobOptions): RouteComputeOptions {
+function buildComputeRouteArg(requestKey: string, { strategyChange, dragEdit, reuseLocalGraph, refreshGraph }: RouteJobOptions): RouteComputeOptions {
   const { amapKey, preferLocal, passagePreferences } = useAppStore.getState()
   return {
     requestKey,
     strategyChange,
+    ...(refreshGraph && { refreshGraph }),
     dragEdit,
     preferLocal: preferLocal || reuseLocalGraph || undefined,
     passagePreferences,
@@ -748,22 +751,6 @@ export function clearLegCacheForTests(): void {
   } catch {
     // store not yet initialized
   }
-}
-
-/**
- * 同步更新所有码表路点提示（CuePoint）在整条路线上的累计里程并按里程升序排列。
- */
-function syncCueDistances(cuePoints: CuePoint[], legs: RouteLeg[]): CuePoint[] {
-  if (cuePoints.length === 0 || legs.length === 0) return cuePoints
-  return cuePoints
-    .map((cp) => {
-      const snapped = projectOnCompletedRoute(legs, cp.lon, cp.lat)
-      return {
-        ...cp,
-        distanceM: snapped?.distanceM ?? 0
-      }
-    })
-    .sort((a, b) => a.distanceM - b.distanceM)
 }
 
 function transferLeg(id: string, from: RouteWaypoint, to: RouteWaypoint, fromIndex: number): RouteLeg {
@@ -822,11 +809,13 @@ function buildLegCacheKey(
           .join(';')
       : ''
   const { localRoutingStatus, preferLocal, passagePreferences: { river, mountain } } = useAppStore.getState()
-  return `${projectRevision}|${providerRevision}|${from.lon},${from.lat}->${to.lon},${to.lat}|${mode}|${viaStr}|${nogoStr}|${localRoutingStatus?.revision ?? ''}|${preferLocal}|${river}|${mountain}`
+  return `${routingScope}|${providerRevision}|${from.lon},${from.lat}->${to.lon},${to.lat}|${mode}|${viaStr}|${nogoStr}|${localRoutingStatus?.revision ?? ''}|${preferLocal}|${river}|${mountain}`
 }
 
-function cloneCoords(coords: Coord[]): Coord[] {
-  return coords.map((c) => (c.length === 3 ? [c[0], c[1], c[2]] : [c[0], c[1]]))
+function logicalStop(stop: RouteWaypoint, original?: RouteWaypoint) {
+  if (!original || (stop.lon === original.lon && stop.lat === original.lat)) return stop
+  const zones = useAppStore.getState().project?.privacyZones ?? null
+  return canResolvePlace([original.lon, original.lat], zones) === canResolvePlace([stop.lon, stop.lat], zones) ? original : stop
 }
 
 function keepsRoadEndpoints(previous: Coord[], proposed: Coord[]): boolean {
@@ -859,9 +848,6 @@ function getCachedLeg(
 ): RouteLeg | null {
   const hit = legCache.get(key)
   if (!hit || (isCyclingMode(mode) && hit.distanceM > ROUTE_LEG_LIMIT_M)) return null
-  // Refresh LRU order & clone coordinates so downstream edits never mutate cache (D26)
-  legCache.delete(key)
-  legCache.set(key, hit)
   const filteredRisks = filterDismissedRisks(hit.risks, currentDismissedRiskSet)
   return {
     ...hit,
@@ -872,7 +858,6 @@ function getCachedLeg(
     fromWaypointId: from.id,
     toWaypointId: to.id,
     viaCoords: viaCoords?.length ? viaCoords.map(copyBend) : undefined,
-    coordinates: cloneCoords(hit.coordinates),
     needsManualVerify: needsVerification(hit, mode, filteredRisks),
     risks: filteredRisks
   }
@@ -902,23 +887,14 @@ function cacheAcceptedLeg(key: string, leg: ComputedLeg, result: RouteResult, ri
     diagnostics: provisional && leg.diagnostics
       ? { ...leg.diagnostics, reviewStatus: status ?? 'unavailable' } : leg.diagnostics,
     needsManualVerify: result.needsManualVerify,
-    coordinates: cloneCoords(leg.coordinates),
+    coordinates: checkpoint(leg.coordinates),
     viaCoords: leg.viaCoords?.map(copyBend)
   }
   // A snapped road can still be rejected by the caller's join check. Only
   // publish accepted replacements, including the sublegs of a merged route.
-  const publish = () => storeAcceptedLeg(provisional ? snapshotKey : key, stored)
+  const publish = () => legCache.set(provisional ? snapshotKey : key, stored)
   if (pendingWrites) pendingWrites.push(publish)
   else publish()
-}
-
-function storeAcceptedLeg(key: string, stored: RouteLeg): void {
-  if (legCache.has(key)) legCache.delete(key)
-  legCache.set(key, stored)
-  if (legCache.size > LEG_CACHE_MAX) {
-    const oldest = legCache.keys().next().value
-    if (oldest) legCache.delete(oldest)
-  }
 }
 
 function createSnapshot(s: AppState, passageChange = false): PlannerSnapshot {
@@ -929,7 +905,7 @@ function createSnapshot(s: AppState, passageChange = false): PlannerSnapshot {
       ...l,
       ...(l.reviewPending || (passageChange && activeLegTokens.has(l.id)) ? { reviewPending: undefined, isPending: true } : {}),
       viaCoords: l.viaCoords ? l.viaCoords.map(copyBend) : undefined,
-      coordinates: cloneCoords(l.coordinates)
+      coordinates: checkpoint(l.coordinates)
     })),
     cuePoints: s.cuePoints.map((c) => ({ ...c })),
     routeName: s.routeName
@@ -1086,10 +1062,6 @@ async function computeLeg(
   }
   // Strategy changes can submit snapped neighbours instead of the original stops.
   // Reuse only when the cached road actually meets those anchors and privacy scope is unchanged.
-  const zones = useAppStore.getState().project?.privacyZones ?? null
-  const logicalStop = (stop: RouteWaypoint, original?: RouteWaypoint) =>
-    !original || (stop.lon === original.lon && stop.lat === original.lat) ||
-    canResolvePlace([original.lon, original.lat], zones) !== canResolvePlace([stop.lon, stop.lat], zones) ? stop : original
   const cacheFrom = logicalStop(from, options?.originalStops?.[0])
   const cacheTo = logicalStop(to, options?.originalStops?.[1])
   let cacheKey = buildLegCacheKey(cacheFrom, cacheTo, mode, viaCoords)
@@ -1122,7 +1094,7 @@ async function computeLeg(
         const leg = legCache.get(key) ?? legCache.get(strategySnapshotKey(key, preserveId))
         return leg?.id === preserveId && !!leg.parts?.length && leg.parts.every(part => part.source === 'local-brouter')
       })
-    res = await requestLegRoute(routePts, mode, preserveId, jobToken, cacheKey, { ...options, reuseLocalGraph })
+    res = await requestLegRoute(routePts, mode, preserveId, jobToken, cacheKey, { ...options, reuseLocalGraph, refreshGraph: options?.bypassCache || undefined })
     const job = reviews.get(preserveId)
     if (viaCoords && res?.removedShapeIndices?.length && isLegJobActive(preserveId, jobToken)) {
       const count = viaCoords.length
@@ -1375,6 +1347,38 @@ function checkTransferJoin(legs: RouteLeg[], i: number, result: ComputedLeg): Co
 
 type SetAppState = (partial: Partial<AppState> | ((curr: AppState) => Partial<AppState> | AppState)) => void
 
+function reuseStrategy(state: AppState, requested: RouteLeg[], jobs: number[], mode: CyclingStrategy) {
+  if (!jobs.length) return
+  const legs = requested.slice()
+  const started = performance.now()
+  for (const i of jobs) {
+    const leg = state.legs[i], from = state.waypoints[i], to = state.waypoints[i + 1]
+    if (!from || !to || leg.isPending || leg.isDirectFallback || activeLegTokens.has(leg.id) ||
+        leg.mergedBreaks?.length || mergedStopIndices(leg)?.length || reviews.has(leg.id)) return
+    const start = routedAnchor(state.legs[i - 1], true), end = routedAnchor(state.legs[i + 1], false)
+    const a = start ? { ...from, lon: start[0], lat: start[1] } : from
+    const b = end ? { ...to, lon: end[0], lat: end[1] } : to
+    const key = buildLegCacheKey(logicalStop(a, from), logicalStop(b, to), mode, leg.viaCoords)
+    const read = (id: string) => getCachedLeg(a, b, i, i + 1, mode, leg.viaCoords, leg.id, id)
+    const hit = read(key) ?? read(strategySnapshotKey(key, leg.id))
+    if (!hit || hit.mode !== mode || hit.reviewPending || hit.isPending || hit.selectedAlternativeId ||
+        !keepsRoadEndpoints(leg.coordinates, hit.coordinates)) return
+    legs[i] = hit
+  }
+  for (const i of jobs) {
+    if (checkTransferJoin(legs, i, legs[i]).isDirectFallback) return
+    for (const [a, b] of [[i - 1, i], [i, i + 1]]) {
+      const start = routedAnchor(legs[a], true), end = routedAnchor(legs[b], false)
+      if (start && end && fastHaversineMeters(start[0], start[1], end[0], end[1]) > 2) return
+    }
+  }
+  legCache.reuseMeasurements(legs)
+  let routingLogs = state.routingLogs
+  for (const i of jobs) routingLogs = appendLog(routingLogs,
+    routeLog(routeJobKey(++legJobTokenSeq), legs[i], performance.now() - started, state.passagePreferences))
+  return { legs, routingLogs, cuePoints: syncCueDistances(state.cuePoints, legs) }
+}
+
 async function changeCyclingStrategy(get: () => AppState, set: SetAppState, mode: CyclingStrategy, legIndex?: number): Promise<void> {
   const s = get()
   const indices = legIndex === undefined ? s.legs.flatMap((leg, i) => isCyclingMode(leg.mode) ? [i] : []) : [legIndex]
@@ -1398,7 +1402,10 @@ async function changeCyclingStrategy(get: () => AppState, set: SetAppState, mode
     jobs.push(index)
   }
   if (!changed) return
-  set({ legs, isRouting: activeLegTokens.size > 0, ...cyclingHistory(s, mode, legIndex), focusedRisk: null })
+  legCache.rememberMeasurements(s.legs)
+  const reused = reuseStrategy(get(), legs, jobs, mode)
+  set({ legs, isRouting: activeLegTokens.size > 0, ...cyclingHistory(s, mode, legIndex), focusedRisk: null, ...reused })
+  if (reused) return
   await recomputeLegsBatch(get, set, jobs, { strategyChange: true, refreshInPlace: true,
     keepSolvedOnFailure: true, surfaceWarningToast: false })
 }
@@ -1562,6 +1569,10 @@ async function recomputeLegsBatch(
   await Promise.all(jobs)
 }
 
+export function resumeDraftLegs() {
+  resumePendingLegs(useAppStore.getState, useAppStore.setState, useAppStore.getState().legs)
+}
+
 function resumePendingLegs(get: () => AppState, set: SetAppState, legs: RouteLeg[]): void {
   const cyclingChanges: number[] = []
   const newLegs: number[] = []
@@ -1666,8 +1677,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     const routingScopeChanged = previous?.filePath !== project.filePath ||
       JSON.stringify(previous?.privacyZones) !== JSON.stringify(project.privacyZones)
     projectRevision++
-    legCache.clear()
     if (routingScopeChanged) {
+      routingScope++
+      legCache.clear()
       const clearReviews = (legs: RouteLeg[]) => legs.map((leg) => leg.review ?
         { ...leg, review: undefined, originalPath: undefined, selectedAlternativeId: undefined } : leg)
       const clearSnapshotReview = (snapshot: PlannerSnapshot) => ({ ...snapshot, legs: clearReviews(snapshot.legs) })
@@ -1765,7 +1777,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       return s.pushToast(ROUTE_LEG_LIMIT_MESSAGE, 'warning')
     }
     set({ legs, cuePoints: syncCueDistances(s.cuePoints, legs), focusedRisk: null,
-      undoStack: [...s.undoStack.slice(-24), createSnapshot(s)], redoStack: [] })
+      undoStack: pushHistory(s.undoStack, createSnapshot(s)), redoStack: [] })
   },
   focusRiskSegment: (legIndex, risk) => {
     const s = get()
@@ -1974,7 +1986,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     const before = createSnapshot(s, true)
     set({ passagePreferences, choicePrompt: null, focusedRisk: null,
-      undoStack: [...s.undoStack.slice(-24), before], redoStack: [] })
+      undoStack: pushHistory(s.undoStack, before), redoStack: [] })
     await recomputeLegsBatch(get, set, 'all', {
       refreshInPlace: true, keepSolvedOnFailure: true, toastOnErrorPrefix: '通行偏好重算未完成'
     })
@@ -2071,7 +2083,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         waypoints: nextWps,
         legs: [],
-        undoStack: [...s.undoStack.slice(-24), snap],
+        undoStack: pushHistory(s.undoStack, snap),
         redoStack: []
       })
       return
@@ -2087,7 +2099,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         waypoints: nextWps,
         legs: nextLegs,
         cuePoints: syncCueDistances(s.cuePoints, nextLegs),
-        undoStack: [...s.undoStack.slice(-24), snap],
+        undoStack: pushHistory(s.undoStack, snap),
         redoStack: []
       })
       return
@@ -2100,7 +2112,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({
       waypoints: nextWps,
       legs: reindexLegs([...s.legs, pendingLeg], nextWps),
-      undoStack: [...s.undoStack.slice(-24), snap],
+      undoStack: pushHistory(s.undoStack, snap),
       redoStack: [],
       isRouting: activeLegTokens.size > 0
     })
@@ -2183,7 +2195,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       waypoints: nextWps,
       legs: nextLegs,
       cuePoints: jobs.length ? s.cuePoints : syncCueDistances(s.cuePoints, nextLegs),
-      undoStack: [...s.undoStack.slice(-24), snap],
+      undoStack: pushHistory(s.undoStack, snap),
       redoStack: [],
       isRouting: activeLegTokens.size > 0
     })
@@ -2253,7 +2265,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         waypoints: nextWps,
         legs: [],
         pendingInsertLegIndex: null,
-        undoStack: [...s.undoStack.slice(-24), snap],
+        undoStack: pushHistory(s.undoStack, snap),
         redoStack: [],
         isRouting: activeLegTokens.size > 0
       })
@@ -2306,7 +2318,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       legs: reindexed,
       cuePoints: pendingJobs.length === 0 ? syncCueDistances(s.cuePoints, reindexed) : s.cuePoints,
       pendingInsertLegIndex: null,
-      undoStack: [...s.undoStack.slice(-24), snap],
+      undoStack: pushHistory(s.undoStack, snap),
       redoStack: [],
       isRouting: activeLegTokens.size > 0
     })
@@ -2415,7 +2427,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         legs: reindexed,
         cuePoints: syncCueDistances(s.cuePoints, reindexed),
         pendingInsertLegIndex: null,
-        undoStack: [...s.undoStack.slice(-24), snap],
+        undoStack: pushHistory(s.undoStack, snap),
         redoStack: [],
         isRouting: activeLegTokens.size > 0
       })
@@ -2439,7 +2451,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       waypoints: nextWps,
       legs: reindexLegs(initLegs, nextWps),
       pendingInsertLegIndex: null,
-      undoStack: [...s.undoStack.slice(-24), snap],
+      undoStack: pushHistory(s.undoStack, snap),
       redoStack: [],
       isRouting: activeLegTokens.size > 0
     })
@@ -2505,7 +2517,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         waypoints: nextWps,
         legs: [],
-        undoStack: [...s.undoStack.slice(-24), snap],
+        undoStack: pushHistory(s.undoStack, snap),
         redoStack: []
       })
       return
@@ -2521,7 +2533,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({
       waypoints: nextWps,
       legs: reindexLegs([pendingFirst, ...s.legs.slice(1)], nextWps),
-      undoStack: [...s.undoStack.slice(-24), snap],
+      undoStack: pushHistory(s.undoStack, snap),
       redoStack: [],
       isRouting: activeLegTokens.size > 0
     })
@@ -2578,7 +2590,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         waypoints: nextWps,
         legs: [],
         pendingInsertLegIndex: null,
-        undoStack: [...s.undoStack.slice(-24), snap],
+        undoStack: pushHistory(s.undoStack, snap),
         redoStack: [],
         isRouting: false
       })
@@ -2595,7 +2607,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         legs: nextLegs,
         cuePoints: syncCueDistances(s.cuePoints, nextLegs),
         pendingInsertLegIndex: null,
-        undoStack: [...s.undoStack.slice(-24), snap],
+        undoStack: pushHistory(s.undoStack, snap),
         redoStack: [],
         isRouting: activeLegTokens.size > 0
       })
@@ -2612,7 +2624,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         legs: nextLegs,
         cuePoints: syncCueDistances(s.cuePoints, nextLegs),
         pendingInsertLegIndex: null,
-        undoStack: [...s.undoStack.slice(-24), snap],
+        undoStack: pushHistory(s.undoStack, snap),
         redoStack: [],
         isRouting: activeLegTokens.size > 0
       })
@@ -2643,7 +2655,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         legs: nextLegs,
         cuePoints: syncCueDistances(s.cuePoints, nextLegs),
         pendingInsertLegIndex: null,
-        undoStack: [...s.undoStack.slice(-24), snap],
+        undoStack: pushHistory(s.undoStack, snap),
         redoStack: [],
         isRouting: activeLegTokens.size > 0
       })
@@ -2659,7 +2671,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       legs: reindexLegs([...beforeLegs, placeholderLeg, ...afterLegs], nextWps),
       pendingInsertLegIndex: null,
       focusedRisk: null,
-      undoStack: [...s.undoStack.slice(-24), snap],
+      undoStack: pushHistory(s.undoStack, snap),
       redoStack: [],
       isRouting: activeLegTokens.size > 0
     })
@@ -2712,7 +2724,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         legs[i] = buildPendingLeg(nextLegId(), waypoints[i], waypoints[i + 1], i, i + 1, legs[i].mode)
       }
       set({ waypoints, legs, cuePoints: syncCueDistances(s.cuePoints, legs), pendingInsertLegIndex: null,
-        choicePrompt: null, focusedRisk: null, undoStack: [...s.undoStack.slice(-24), createSnapshot(s)], redoStack: [] })
+        choicePrompt: null, focusedRisk: null, undoStack: pushHistory(s.undoStack, createSnapshot(s)), redoStack: [] })
       await recomputeLegsBatch(get, set, changed, { surfaceWarningToast: false })
       const current = get().legs
       if (current[index] !== legs[index]) return
@@ -2760,7 +2772,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     legs.splice(index, 1, ...sides)
     const updated = reindexLegs(legs, waypoints)
     set({ waypoints, legs: updated, cuePoints: syncCueDistances(s.cuePoints, updated),
-      undoStack: [...s.undoStack.slice(-24), createSnapshot(s)], redoStack: [],
+      undoStack: pushHistory(s.undoStack, createSnapshot(s)), redoStack: [],
       pendingInsertLegIndex: null, choicePrompt: null, focusedRisk: null, isRouting: activeLegTokens.size > 0 })
     const riding = sides.filter(l => l.mode !== 'transfer')
     if (!riding.length) return
@@ -2793,7 +2805,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ waypoints, ...nextModeHistory(s, wp.id, mode) })
       return
     }
-    set({ waypoints, undoStack: [...s.undoStack.slice(-24), createSnapshot(s)], redoStack: [] })
+    set({ waypoints, undoStack: pushHistory(s.undoStack, createSnapshot(s)), redoStack: [] })
   },
 
   isLegRouting: (legId) => activeLegTokens.has(legId),
@@ -2866,7 +2878,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         const legs = [...curr.legs]
         legs[newIndex] = { ...result, fromIndex: newIndex, toIndex: newIndex + 1 }
         return { legs, cuePoints: syncCueDistances(curr.cuePoints, legs), focusedRisk: null,
-          undoStack: [...curr.undoStack.slice(-24), createSnapshot(curr)], redoStack: [] }
+          undoStack: pushHistory(curr.undoStack, createSnapshot(curr)), redoStack: [] }
       })
     } catch {
       if (isLegJobActive(leg.id, token)) preserveRoute()
@@ -2921,7 +2933,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       legs: curr.legs.map((l, i) => (i === legIndex ? { ...l, id: targetLegId, mode, review: undefined,
         requestedMode: undefined, strategyIssue: undefined, limitExceededM: undefined,
         originalPath: undefined, selectedAlternativeId: undefined } : l)),
-      undoStack: [...curr.undoStack.slice(-24), createSnapshot(curr)], redoStack: [],
+      undoStack: pushHistory(curr.undoStack, createSnapshot(curr)), redoStack: [],
       focusedRisk: null
     }))
 
@@ -2997,7 +3009,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       cuePoints: syncCueDistances(s.cuePoints, reindexed),
       pendingInsertLegIndex: null,
       focusedRisk: null,
-      undoStack: [...s.undoStack.slice(-24), snap],
+      undoStack: pushHistory(s.undoStack, snap),
       redoStack: []
     })
     if (isCyclingMode(mode) && !mergedLeg.mergedBreaks && typeof plannerApi()?.onRouteReviewUpdate === 'function') {
@@ -3027,7 +3039,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({
       waypoints: nextWps,
       legs: reindexLegs(reversedPending, nextWps),
-      undoStack: [...s.undoStack.slice(-24), snap],
+      cuePoints: reverseCues(s.cuePoints, s.legs, reversedPending),
+      undoStack: pushHistory(s.undoStack, snap),
       redoStack: []
     })
 
@@ -3048,7 +3061,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       waypoints: [],
       legs: [],
       cuePoints: [],
-      undoStack: [...s.undoStack.slice(-24), snap],
+      undoStack: pushHistory(s.undoStack, snap),
       redoStack: [],
       focusedRisk: null,
       isRouting: false
@@ -3071,10 +3084,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       lat: cp.lat,
       distanceM: Math.round(computedDist)
     }
-    const nextCues = [...s.cuePoints, newCp].sort((a, b) => a.distanceM - b.distanceM)
+    const nextCues = [...s.cuePoints, ...syncCueDistances([newCp], s.legs)].sort((a, b) => a.distanceM - b.distanceM)
     set({
       cuePoints: nextCues,
-      undoStack: [...s.undoStack.slice(-24), snap],
+      undoStack: pushHistory(s.undoStack, snap),
       redoStack: []
     })
   },
@@ -3083,11 +3096,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     const s = get()
     const snap = createSnapshot(s)
     const nextCues = s.cuePoints
-      .map((c) => (c.id === id ? { ...c, ...patch } : c))
+      .map((c) => (c.id !== id ? c : patch.lat !== undefined || patch.lon !== undefined || patch.distanceM !== undefined
+        ? syncCueDistances([{ ...c, ...patch, anchor: undefined }], s.legs)[0] : { ...c, ...patch }))
       .sort((a, b) => a.distanceM - b.distanceM)
     set({
       cuePoints: nextCues,
-      undoStack: [...s.undoStack.slice(-24), snap],
+      undoStack: pushHistory(s.undoStack, snap),
       redoStack: []
     })
   },
@@ -3196,7 +3210,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       legs: reindexed,
       cuePoints: syncCueDistances(s.cuePoints, reindexed),
       focusedRisk: null,
-      undoStack: [...s.undoStack.slice(-24), snap],
+      undoStack: pushHistory(s.undoStack, snap),
       redoStack: []
     })
   },
@@ -3215,7 +3229,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       cuePoints: syncCueDistances(prev.cuePoints, prev.legs),
       routeName: prev.routeName,
       undoStack: s.undoStack.slice(0, -1),
-      redoStack: [...s.redoStack, currSnap],
+      redoStack: pushHistory(s.redoStack, currSnap),
       focusedRisk: null,
       isRouting: false
     })
@@ -3236,7 +3250,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       cuePoints: syncCueDistances(next.cuePoints, next.legs),
       routeName: next.routeName,
       redoStack: s.redoStack.slice(0, -1),
-      undoStack: [...s.undoStack, currSnap],
+      undoStack: pushHistory(s.undoStack, currSnap),
       focusedRisk: null,
       isRouting: false
     })
@@ -3256,7 +3270,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       waypoints: s.waypoints.map(w => w.place && !canResolvePlace([w.lon, w.lat], s.project?.privacyZones ?? null)
         ? { ...w, place: undefined } : w),
       legs,
-      cuePoints: measured.legs.some((leg) => !leg.complete) ? syncCueDistances(s.cuePoints, legs) : s.cuePoints,
+      cuePoints: measured.ranges.length ? syncCueDistances(s.cuePoints, legs) :
+        s.cuePoints.map(cp => ({ ...cp, distanceM: 0, detached: true })),
       totalDistanceM,
       totalAscentM,
       totalDescentM

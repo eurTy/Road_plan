@@ -113,6 +113,23 @@ describe('online BRouter and bundled fallback', () => {
     expect(download).not.toHaveBeenCalled()
   })
 
+  it.each(['no route', 'timeout', 'missing E5_N45.rd5'])('memoizes only a definitive offline miss and honors explicit retry (%s)', async reason => {
+    vi.spyOn(BRouterTileCache.prototype, 'has').mockResolvedValue(true)
+    vi.spyOn(net, 'onlineNetworkAvailable').mockReturnValue(false)
+    const graph = vi.spyOn(localRuntime, 'localHttp').mockImplementation(async () => new Response(reason, { status: 500 }))
+    const args = { requestKey: 'seg', reviewContext: { projectRevision: 3, legRevision: 1, legId: 'a', inputHash: 'a' } }
+    const run = (refreshGraph?: true) => service.route(points, 'cycle-main', { ...args, strategyChange: true, refreshGraph }, undefined, [], undefined, vi.fn())
+    await run()
+    const first = graph.mock.calls.length
+    expect(first).toBeGreaterThan(0)
+    await run()
+    if (reason === 'no route') expect(graph).toHaveBeenCalledTimes(first)
+    else expect(graph.mock.calls.length).toBeGreaterThan(first)
+    const second = graph.mock.calls.length
+    await run(true)
+    expect(graph.mock.calls.length).toBeGreaterThan(second)
+  })
+
   it.each(['online', 'local'])('reuses only matching %s graph replies between strategies and never repeats the BRF upload', async engine => {
     const queries: URLSearchParams[] = []
     const solve = (url: string) => {

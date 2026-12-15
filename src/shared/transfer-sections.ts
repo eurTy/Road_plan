@@ -35,7 +35,7 @@ export function transferSections(plan: RoutePlan): RoutePlan[] {
     let best: { section: RoutePlan; offset: number; error: number; distanceM: number } | undefined
     let priorM = 0
     for (const section of sections) {
-      const hit = projectOnCompletedRoute(section.legs, cue.lon, cue.lat)
+      const hit = projectOnCompletedRoute(section.legs, cue.lon, cue.lat, undefined, cue.distanceM - priorM)
       if (hit) {
         const offset = fastHaversineMeters(cue.lon, cue.lat, hit.snappedLon, hit.snappedLat)
         const error = Math.abs(priorM + hit.distanceM - cue.distanceM)

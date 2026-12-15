@@ -190,7 +190,8 @@ describe('manual non-riding transfer', () => {
   })
 
   const data = new Map<string, unknown>()
-  it.each([false, true])('restores an empty transfer and preserves its approaches without a solve (legacy mode %s)', async legacy => {
+  it.each(['current', 'legacy', 'pending'])('restores a transfer and only solves unfinished approaches (%s)', async scenario => {
+    const legacy = scenario === 'legacy'
     data.clear()
     const request = (result: unknown) => {
       const req = { result, onsuccess: () => {} }
@@ -211,6 +212,7 @@ describe('manual non-riding transfer', () => {
       journeys: [], segments: [], visits: [], decisions: [], releases: [] }
     state().setProject(project)
     await state().setTransfer(0, access)
+    if (scenario === 'pending') useAppStore.setState({ legs: state().legs.map((l, i) => i === 2 ? { ...l, isPending: true } : l) })
     await openPlannerProject({ ...project, filePath: 'two.gpkg' })
     expect(state().legs).toHaveLength(0)
     if (legacy) {
@@ -225,6 +227,10 @@ describe('manual non-riding transfer', () => {
       expect(state().legs[0]).toMatchObject({ mode: 'cycle-main', coordinates: [start, access[0]] })
       expect(state().waypoints.at(-1)?.nextMode).toBe('cycle-main')
     }
-    expect(solve).toHaveBeenCalledTimes(2)
+    if (scenario === 'pending') {
+      await vi.waitFor(() => expect(state().legs[2].isPending).toBeFalsy())
+      expect(solve.mock.calls[2][0]).toEqual([access[1], end])
+    }
+    expect(solve).toHaveBeenCalledTimes(scenario === 'pending' ? 3 : 2)
   })
 })

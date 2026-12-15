@@ -168,11 +168,13 @@ async function test() {
         assert(Math.abs(end[0] - .003) < .00005 && Math.abs(end[1] - .001) < 1e-8)
         console.log(JSON.stringify({ theme, scale, gray, start, end }))
         await page.evaluate(theme => window.plot(theme, 9, undefined, [[0, 0, 9], [.005, 0]], 500), theme)
-        await page.waitForFunction(() => window.getChart()?.data.datasets[0].data.at(-1).y === 9)
+        await page.getByTestId('elevation-empty').getByText('有效海拔点不足').waitFor({ timeout: 5000 })
+        await page.evaluate(theme => window.plot(theme, 9, 12, [[0, 0, 9], [.002, 0, 12], [.005, 0]], 500), theme)
+        await page.waitForFunction(() => window.getChart()?.data.datasets[0].data.at(-1).y === 12)
         assert(await page.evaluate(() => {
           const chart = window.getChart(), data = chart.data.datasets[0].data
-          return chart.scales.x.max > .55 && data.at(-1).x <= chart.scales.x.max && data.every(p => p.y === 9)
-        }), 'A missing tail should extend to the actual road end, even with a shorter reported length')
+          return chart.scales.x.max > .55 && data.at(-1).x < .23 && data.length === 2
+        }), 'Retain the full distance axis without fabricating heights beyond the last measured point')
         await page.evaluate(theme => window.plot(theme, undefined, undefined), theme)
         await page.getByTestId('elevation-empty').getByText('暂无可用海拔').waitFor({ timeout: 5000 })
       }

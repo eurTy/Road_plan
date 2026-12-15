@@ -72,12 +72,13 @@ export function attachMapProgress(map: MapLibreMap, group: HTMLDivElement) {
     const terrain = !!map.getTerrain()
     if (terrain && !event.sourceId.startsWith('terrain-')) return
     if (hide) reset()
+    if (terrain) bar.setAttribute('aria-label', event.sourceId === 'terrain-contours' ? '载入等高线' : '载入地形')
     settledFrames = 0
     tiles.start(event.tile)
     if (!show && bar.hidden) {
       show = setTimeout(() => {
         show = undefined
-        bar.setAttribute('aria-label', terrain ? '载入地形' : '载入地图')
+        if (!terrain) bar.setAttribute('aria-label', '载入地图')
         bar.hidden = false
         draw()
       }, 180)

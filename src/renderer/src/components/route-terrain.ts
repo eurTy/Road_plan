@@ -1,7 +1,7 @@
-import { isValidElevation } from '@shared/elevation-quality'
-import { canResolvePlace, completedRouteParts } from '@shared/geo'
+import { alongTrack, isValidElevation } from '@shared/elevation-quality'
+import { canResolvePlace, completedRouteParts, interpolateRouteCoordinate } from '@shared/geo'
 import { isCyclingMode } from '@shared/route-choices'
-import type { PrivacyZone, RouteLeg, RouteWaypoint } from '@shared/types'
+import type { Coord, PrivacyZone, RouteLeg, RouteWaypoint } from '@shared/types'
 import { terrainTileAllowed } from './terrain-view'
 
 type Sample = { leg: number; index: number; x: number; y: number }
@@ -16,6 +16,47 @@ function height(tile: Float32Array, x: number, y: number) {
   return (a + (b - a) * (u - i)) * (1 - v + j) + (c + (d - c) * (u - i)) * (v - j)
 }
 
+const estimated = new WeakSet<Coord>()
+export const terrainSample = (coord: Coord) => estimated.has(coord)
+
+function resample(leg: RouteLeg, limit: number) {
+  const line = leg.coordinates
+  const targets = completedRouteParts(leg).filter(p => p.source === 'amap-cycling' &&
+    !p.gradeCorrected && !p.gradeUnknown && !p.ferry)
+  if (!targets.length) return leg
+  const d = alongTrack(line)
+  const grid = new Map<number, number[]>()
+  for (const p of targets) {
+    const from = p.startIndex, to = p.endIndex, span = d[to] - d[from]
+    if (span < 2 || !line.slice(from, to + 1).some(c => c[2] === undefined)) continue
+    const step = Math.max(12, 40075016.686 / (4096 * 256) * Math.cos(line[from][1] * Math.PI / 180))
+    const n = Math.min(limit, Math.max(1, Math.round(span / step)))
+    let edge = from + 1
+    for (let i = 1; i < n; i++) {
+      const at = d[from] + span * i / n
+      while (edge < to && d[edge] < at) edge++
+      if (d[edge] - at < .25 || at - d[edge - 1] < .25 ||
+          (line[edge - 1][2] !== undefined && line[edge][2] !== undefined)) continue
+      const times = grid.get(edge) ?? []
+      times.push((at - d[edge - 1]) / (d[edge] - d[edge - 1]))
+      grid.set(edge, times)
+    }
+    limit -= n
+    if (limit <= 0) break
+  }
+  if (!grid.size) return leg
+  const indices: number[] = []
+  const coordinates: Coord[] = []
+  for (const [i, point] of line.entries()) {
+    for (const t of grid.get(i) ?? []) coordinates.push(interpolateRouteCoordinate(line[i - 1], point, t))
+    indices.push(coordinates.length)
+    coordinates.push(point)
+  }
+  return { ...leg, coordinates, parts: leg.parts?.map(p => ({ ...p,
+    startIndex: indices[p.startIndex], endIndex: indices[p.endIndex] })),
+    mergedBreaks: leg.mergedBreaks?.map(i => indices[i]) }
+}
+
 /** A display-only copy. Never put ground samples into a routing candidate, export or draft. */
 export async function terrainProfile(
   legs: RouteLeg[], stops: RouteWaypoint[], zones: PrivacyZone[] | undefined,
@@ -25,7 +66,14 @@ export async function terrainProfile(
   if (zones.length && (stops.some(p => !canResolvePlace([p.lon, p.lat], zones)) ||
     legs.some(l => l.viaCoords?.some(p => !canResolvePlace(p, zones))))) return
   const requests = new Map<string, Sample[]>()
-  for (const [leg, l] of legs.entries()) {
+  let remaining = 32768
+  const views = legs.map(l => {
+    if (remaining <= 0 || !isCyclingMode(l.mode)) return l
+    const view = resample(l, Math.min(8192, remaining))
+    remaining -= view.coordinates.length - l.coordinates.length
+    return view
+  })
+  for (const [leg, l] of views.entries()) {
     if (!isCyclingMode(l.mode)) continue
     const parts = completedRouteParts(l)
     const eligible = new Set<number>()
@@ -66,9 +114,10 @@ export async function terrainProfile(
       for (const { leg, index, x, y } of samples) {
         const z = height(tile, x, y)
         if (z === undefined) continue
-        if (legs[leg] === result[leg]) result[leg] = { ...legs[leg], coordinates: legs[leg].coordinates.slice() }
+        if (legs[leg] === result[leg]) result[leg] = { ...views[leg], coordinates: views[leg].coordinates.slice() }
         const line = result[leg].coordinates
         line[index] = [line[index][0], line[index][1], z]
+        estimated.add(line[index])
       }
     }
   }

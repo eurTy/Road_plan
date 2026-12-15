@@ -19,6 +19,26 @@ export function contourIntervalsFor(mode: 'auto' | 200 | 100 | 50) {
   }
 }
 
+export function contourPlan(z: number, surface: Surface) {
+  const normal: Record<number, number[]> = contourIntervalsFor('auto')
+  const primary = (normal[z] ?? normal[10])[0]
+  const fine = lowReliefIntervals[z as keyof typeof lowReliefIntervals]?.[0]
+  const levels = [primary, 200]
+  if (!fine) return { levels, primary }
+  const step = surface.width / 16
+  for (const x of [0, 8, 16]) for (const y of [0, 8, 16]) {
+    let low = Infinity, high = -Infinity
+    for (let i = -4; i <= 4; i++) for (let j = -4; j <= 4; j++) {
+      const z = surface.get(Math.floor((x + i) * step), Math.floor((y + j) * step))
+      if (!Number.isFinite(z)) continue
+      low = Math.min(low, z)
+      high = Math.max(high, z)
+    }
+    if (high - low >= 2 && high - low <= primary * .55) return { levels: [fine, 200], primary }
+  }
+  return { levels, primary }
+}
+
 interface Vertex { x: number; y: number }
 
 interface Surface { width: number; get(x: number, y: number): number }
@@ -26,7 +46,7 @@ interface Surface { width: number; get(x: number, y: number): number }
 // Test both sides of an isoline before accepting a clipped piece. Sample on a
 // world-aligned 8 px grid with half a tile of context on all four sides.
 // Thresholds describe horizontal footprint and relief relative to the line.
-function landforms(surface: Surface, extent: number, detail: boolean, interval?: number) {
+function landforms(surface: Surface, extent: number, detail: boolean, interval?: number, primary = interval) {
   const cells = 64, margin = cells / 2, side = 2 * cells + 2
   const heights = new Float32Array(side * side).fill(NaN)
   const labels = new Uint8Array(heights.length)
@@ -38,7 +58,7 @@ function landforms(surface: Surface, extent: number, detail: boolean, interval?:
   const minSpan = detail ? 32 : 24
   const minArea = (minSpan / 2) ** 2
   const offsets = [-1, 1, -side, side]
-  return (level: number) => {
+  return (level: number, secondary = false) => {
     labels.fill(0)
     // Four-way connectivity keeps diagonally touching specks separate.
     // Label each connected region just once for all paths at this height.
@@ -78,6 +98,17 @@ function landforms(surface: Surface, extent: number, detail: boolean, interval?:
     return (path: readonly Vertex[]) => {
       const samples = Math.min(12, path.length)
       let supported = 0, crowded = 0
+      if (secondary) {
+        const mid = path[path.length >> 1]
+        const ix = cell(Math.round(2 * mid.x / extent) * extent / 2)
+        const iy = cell(Math.round(2 * mid.y / extent) * extent / 2)
+        let lo = Infinity, hi = -Infinity
+        for (let y = iy - 16; y <= iy + 16; y += 4) for (let x = ix - 16; x <= ix + 16; x += 4) {
+          const v = heights[y * side + x]
+          if (Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v) }
+        }
+        if (primary && hi - lo > primary * .55) return false
+      }
       for (let n = 0; n < samples; n++) {
         const p = path[Math.floor((n + .5) * path.length / samples)]
         const index = cell(p.y) * side + cell(p.x)
@@ -92,12 +123,23 @@ function landforms(surface: Surface, extent: number, detail: boolean, interval?:
           const across = Math.abs(heights[index - 2] - heights[index + 2])
           const along = Math.abs(heights[index - 2 * side] - heights[index + 2 * side])
           const change = Math.hypot(across, along)
-          let spacing = interval
+          let spacing = !secondary && primary ? primary : interval
           while (Number.isFinite(change) && change >= 2 * spacing) spacing *= 2
           if (level % spacing !== 0) crowded++
         }
       }
       // Decide once per line, never cut individual vertices out of it.
+      const a = path[0], b = path[path.length - 1]
+      if (!detail && edge(a, extent) && edge(b, extent) && crowded * 3 < samples * 2) {
+        const supportedEdge = (p: Vertex) => {
+          const border = (n: number) => cell(n <= 0 ? 0 : n >= extent ? extent : n)
+          const center = border(p.y) * side + border(p.x)
+          let sides = 0
+          for (let i = -2; i <= 2; i++) for (let j = -2; j <= 2; j++) sides |= classify(center + i * side + j)
+          return (sides & 6) === 6
+        }
+        if (supportedEdge(a) && supportedEdge(b)) return true
+      }
       return supported * 2 >= samples && crowded * 3 < samples * 2
     }
   }
@@ -109,7 +151,7 @@ const edge = ({ x, y }: Vertex, extent: number) =>
 // Work in 512 px vector tiles. A path crossing two tile edges can be part
 // of a much longer ridge even when very little of it is visible here.
 function usefulPath(path: readonly Vertex[], extent: number, detail: boolean, neighbours: readonly Vertex[][],
-  supported?: (path: readonly Vertex[]) => boolean) {
+  sharedDetail: boolean, supported?: (path: readonly Vertex[]) => boolean) {
   if (path.length < 2) return false
   const first = path[0], last = path[path.length - 1]
   const unit = extent / 512
@@ -135,10 +177,9 @@ function usefulPath(path: readonly Vertex[], extent: number, detail: boolean, ne
     if (!supported(path)) return false
     // A winding line can cross the same tile edge twice within a few pixels.
     // The adjoining landforms distinguish a real bend from a clipped island.
-    // Only regular lines are guaranteed the same interval in adjacent tiles.
-    // Optional detail must stand on its own if the next tile has a main line.
-    if (detail && span < 96 * unit) return false
-    if (a && b && !detail) return endpointSpan >= (sharedEdge ? 24 : 16) * unit
+    // Context from the adjoining tiles can validate a short clip of a broad slope.
+    if (detail && !a && !b && span < 96 * unit) return false
+    if (a && b && (!detail || sharedDetail)) return endpointSpan >= (sharedEdge ? 12 : 4) * unit
   }
   if (a && b && !sharedEdge) return span >= (detail ? 48 : 16) * unit
   if (!sharedEdge) return span >= (detail ? 160 : 48) * unit
@@ -159,12 +200,12 @@ function usefulPath(path: readonly Vertex[], extent: number, detail: boolean, ne
 
 // maplibre-contour packs every line at the same elevation into one feature.
 // Filter its individual paths so labels and strokes share the exact same geometry.
-export function filterContourTile(data: ArrayBuffer, detail = false, surface?: Surface, interval?: number): ArrayBuffer {
+export function filterContourTile(data: ArrayBuffer, detail = false, surface?: Surface, interval?: number, primary = interval): ArrayBuffer {
   if (!data.byteLength) return data
   const tile = new VectorTile(new PbfReader(new Uint8Array(data)))
   const layer = tile.layers.contours
   if (!layer?.length) return new ArrayBuffer(0)
-  const atLevel = surface && landforms(surface, layer.extent, detail, interval)
+  const atLevel = surface && landforms(surface, layer.extent, detail, interval, primary)
   let changed = false
   const features: VectorTileFeatureLike[] = []
   for (let i = 0; i < layer.length; i++) {
@@ -174,8 +215,9 @@ export function filterContourTile(data: ArrayBuffer, detail = false, surface?: S
       continue
     }
     const paths = f.loadGeometry()
-    const supported = atLevel?.(f.properties.ele)
-    const kept = paths.filter(path => usefulPath(path, layer.extent, detail, paths, supported))
+    const secondary = !!primary && primary !== interval && f.properties.ele % primary !== 0
+    const supported = atLevel?.(f.properties.ele, secondary)
+    const kept = paths.filter(path => usefulPath(path, layer.extent, detail || secondary, paths, secondary, supported))
     changed ||= kept.length !== paths.length
     if (kept.length) features.push({
       id: f.id, type: f.type, extent: f.extent, properties: f.properties, loadGeometry: () => kept
@@ -187,12 +229,4 @@ export function filterContourTile(data: ArrayBuffer, detail = false, surface?: S
     name: layer.name, version: layer.version, extent: layer.extent,
     length: features.length, feature: i => features[i]
   } } }).slice().buffer
-}
-
-// filterContourTile normalizes empty layers, including older cached layer headers.
-export function lowReliefUrl(url: string, data: ArrayBuffer, template: string): string | undefined {
-  if (data.byteLength) return
-  const tile = /:\/\/((\d+)\/\d+\/\d+)(?:\?|$)/.exec(url)
-  if (!tile || Number(tile[2]) < 13) return
-  return template.replace('{z}/{x}/{y}', tile[1])
 }

@@ -271,6 +271,7 @@ export interface RouteComputeOptions {
   reviewContext?: RouteReviewContext
   requestKey?: string
   strategyChange?: true
+  refreshGraph?: true
   nogos?: NogoPoint[]
   amapReviewKey?: string
   onlineFallback?: 'never'
@@ -493,6 +494,8 @@ export interface RouteLeg {
 }
 
 export interface CuePoint {
+  anchor?: { legId: string; fraction: number; offsetM: number }
+  detached?: true
   id: string
   name: string
   type: 'lodging' | 'water' | 'food' | 'summit' | 'generic'

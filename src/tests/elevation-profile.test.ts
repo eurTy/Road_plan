@@ -54,12 +54,11 @@ describe('display-only elevation estimates', () => {
     expect(plot([leg(at(0, 0), at(300, 64.8))]).some(p => p?.estimated)).toBe(true)
   })
 
-  it('extends one known height at either end without turning it into zero grade', () => {
+  it('does not extrapolate a single known height to the ends', () => {
     const out = plot([leg(at(0), at(100, -12), at(200))])
     expect(out.every(p => p?.ele === -12 && p.gradePct === null)).toBe(true)
-    expect(out[0]).toMatchObject({ estimated: true, distanceM: 0 })
-    expect(out.at(-1)!.distanceM).toBeCloseTo(200)
-    expect(out.at(-1)!.estimated).toBe(true)
+    expect(out).toHaveLength(1)
+    expect(out[0]!.distanceM).toBeCloseTo(100)
     expect(plot([leg(at(0), at(200))])).toEqual([])
   })
 

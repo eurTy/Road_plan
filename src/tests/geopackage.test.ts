@@ -2,7 +2,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { decodeGpkgGeometry, encodeGpkgGeometry, GeoPackageStore } from '../main/db/geopackage'
+import { sha256Buffer, decodeGpkgGeometry, encodeGpkgGeometry, GeoPackageStore } from '../main/db/geopackage'
 import { passesToOpacity } from '../shared/opacity'
 
 const tmpDirs: string[] = []
@@ -166,4 +166,19 @@ describe('OGC GeoPackage Engine & 7-Table Ledger', () => {
     const snapsDir = path.join(path.dirname(gpkgPath), 'snapshots')
     expect(fs.readdirSync(snapsDir).length).toBeGreaterThanOrEqual(2)
   })
+})
+
+it('serializes large writes, closes before switching projects and reopens the exact snapshot', async () => {
+  const store = new GeoPackageStore()
+  const first = makeTmpGpkg(), second = makeTmpGpkg()
+  await store.openOrCreate(first)
+  const sql = (store as unknown as { db: { run(query: string): void } }).db
+  sql.run('CREATE TABLE payload (data BLOB); INSERT INTO payload VALUES (zeroblob(4300000));')
+  const [, hash] = await Promise.all([store.save(), store.save(), store.openOrCreate(second)])
+  expect(fs.statSync(first).size).toBeGreaterThan(4300000)
+  expect(hash).toBe(sha256Buffer(fs.readFileSync(first)))
+  expect(store.getLastSha256()).toBe(sha256Buffer(fs.readFileSync(second)))
+  expect(fs.readdirSync(path.dirname(first))).toEqual(['footprints.gpkg'])
+  await store.openOrCreate(first)
+  expect(store.getLastSha256()).toBe(hash)
 })

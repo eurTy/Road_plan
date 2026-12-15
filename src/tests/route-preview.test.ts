@@ -46,6 +46,26 @@ describe('road preview', () => {
     expect(display).not.toHaveBeenCalled()
   })
 
+  it('cancels a distant stale fast preview while preserving single flight and rejecting its late response', async () => {
+    vi.useFakeTimers()
+    const jobs: ((result: RoutePreview) => void)[] = []
+    const solve = vi.fn(() => new Promise<RoutePreview>(resolve => jobs.push(resolve)))
+    const cancel = vi.fn(), display = vi.fn()
+    const queue = new PreviewQueue(solve, display, cancel, (a, b) => a[0] === b[0])
+    queue.move({ legs: [left], ranges: [] }, [1, 0])
+    await vi.advanceTimersByTimeAsync(110)
+    queue.move({ legs: [right], ranges: [] }, [2, 0])
+    await vi.advanceTimersByTimeAsync(325)
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(solve).toHaveBeenCalledOnce()
+    jobs[0]({ aborted: false, segments: [ready] })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(solve).toHaveBeenCalledTimes(2)
+    expect(display).toHaveBeenCalledTimes(2)
+    queue.stop()
+    jobs[1]({ aborted: true, segments: [] })
+  })
+
   it('requests a strategy comparison only after settling and drops late results on motion and release', async () => {
     vi.useFakeTimers()
     const finish: ((result: RoutePreview) => void)[] = []

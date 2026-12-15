@@ -84,6 +84,7 @@ export class GeoPackageStore {
 
   async openOrCreate(filePath: string): Promise<void> {
     const SQL = await getSqlJs()
+    await this.saveQueue
     const dir = path.dirname(filePath)
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true })
@@ -124,23 +125,33 @@ export class GeoPackageStore {
    * Serialized atomic write via unique temp file + rename to prevent concurrent write races (D8).
    */
   async save(): Promise<string> {
+    const target = this.filePath
+    const database = this.db
     const task = this.saveQueue.then(async () => {
-      if (!this.db) throw new Error('GeoPackage 数据库尚未打开')
+      if (!database || database !== this.db || target !== this.filePath) throw new Error('GeoPackage 项目已关闭或切换')
       this.updateContentsExtent()
-      const data = this.db.export()
-      const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`
+      const data = database.export()
+      const tmpPath = `${target}.${crypto.randomUUID()}.tmp`
+      const file = await fs.promises.open(tmpPath, 'wx')
       try {
-        fs.writeFileSync(tmpPath, data)
-        fs.renameSync(tmpPath, this.filePath)
-      } catch (err) {
+        const hash = crypto.createHash('sha256')
+        const chunk = 2 * 1024 * 1024
         try {
-          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
-        } catch {
-          // ignore
+          for (let offset = 0; offset < data.length; offset += chunk) {
+            const bytes = data.subarray(offset, offset + chunk)
+            hash.update(bytes)
+            await file.writeFile(bytes)
+          }
+        } finally {
+          await file.close()
         }
+        if (database !== this.db || target !== this.filePath) throw new Error('保存过程中项目已切换')
+        await fs.promises.rename(tmpPath, target)
+        this.lastSha256 = hash.digest('hex')
+      } catch (err) {
+        await fs.promises.unlink(tmpPath).catch(() => undefined)
         throw err
       }
-      this.lastSha256 = sha256Buffer(data)
       return this.lastSha256
     })
     this.saveQueue = task.catch(() => this.lastSha256)
@@ -709,6 +720,7 @@ export class GeoPackageStore {
     const currentWithdrawals = this.listDecisions().filter((d) => d.status === 'withdrawn')
 
     const SQL = await getSqlJs()
+    await this.saveQueue
     if (this.db) {
       try {
         this.db.close()

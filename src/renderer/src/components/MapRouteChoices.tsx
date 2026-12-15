@@ -1,3 +1,4 @@
+import { sourceNeedsUpdate } from './map-source-data'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { controlsMoved, movablePanel } from './movable-panel'
@@ -19,12 +20,17 @@ interface Badge extends BadgeBranch {
 }
 
 const nodeKey = (c: Coord) => c[0].toFixed(6) + ',' + c[1].toFixed(6)
+const edgesByLine = new WeakMap<Coord[], string[]>()
 function edgeKeys(coords: Coord[]): string[] {
+  const hit = edgesByLine.get(coords)
+  if (hit) return hit
   const nodes = coords.map(nodeKey)
-  return nodes.slice(1).map((b, i) => {
+  const result = nodes.slice(1).map((b, i) => {
     const a = nodes[i]
     return a < b ? a + '/' + b : b + '/' + a
   })
+  edgesByLine.set(coords, result)
+  return result
 }
 
 type DetailAction = 'preview' | 'pin' | 'leave' | 'dismiss'
@@ -139,12 +145,12 @@ export function MapRouteChoices({ map, legs, crs, enabled, interactive, styleEpo
       const originalEdges = new Set(edgeKeys(original.coordinates))
       const edges = choices.map((choice) => edgeKeys(choice.path.coordinates))
       const frequency = new Map<string, number>()
-      for (const keys of edges) for (const edge of new Set(keys)) frequency.set(edge, (frequency.get(edge) ?? 0) + 1)
+      if (edges.length > 1) for (const keys of edges) for (const edge of new Set(keys)) frequency.set(edge, (frequency.get(edge) ?? 0) + 1)
       for (const [index, choice] of choices.entries()) {
         if (choice.id !== leg.selectedAlternativeId) addLine(choice.id, choice.path.coordinates, choice.path.distanceM)
         const [x, y] = transformLineCoordsForDisplay([choice.anchor], crs)[0]
         const branch = edges[index].flatMap((key, i) => originalEdges.has(key) ? [] : [{ key, i }])
-        const unique = branch.filter(({ key }) => frequency.get(key) === 1)
+        const unique = edges.length === 1 ? branch : branch.filter(({ key }) => frequency.get(key) === 1)
         const candidates = unique.length ? unique : branch
         const display = transformLineCoordsForDisplay(choice.path.coordinates, crs)
         badges.push({ key: leg.id + '/' + choice.id, leg, choice, number: badges.length + 1, palette, position: [x, y],
@@ -155,8 +161,10 @@ export function MapRouteChoices({ map, legs, crs, enabled, interactive, styleEpo
   }, [legs, enabled, crs])
   useEffect(() => {
     const source = map?.getSource('planner-route-review') as GeoJSONSource | undefined
-    source?.setData(data)
-  }, [data, map, styleEpoch])
+    if (source && sourceNeedsUpdate(source, [styleEpoch, crs, enabled, ...legs.flatMap(leg =>
+      !enabled || !leg.review?.alternatives?.length || leg.isPending ? [] :
+        [leg.id, leg.mode, leg.originalPath, leg.review.alternatives, leg.selectedAlternativeId])])) source.setData(data)
+  }, [data, map, styleEpoch, crs, legs, enabled])
   useEffect(() => {
     if (!map || !badges.length || !interactive) return
     let frame = 0, dirty = true

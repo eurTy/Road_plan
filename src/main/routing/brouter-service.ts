@@ -80,7 +80,7 @@ import { BRouterTileCache, brouterTileName, brouterTileNames, isBRouterTileName 
 import { bundledBRouterEntry, copyRuntimeSeed, localHttp, reserveLoopbackPort, runtimeJavaEnvironment } from './brouter-local-runtime'
 import { addRouteAlternative, anchorReviewCorridor, bypassesReviewedCrossing, corridorGuides, followsCorridor } from './route-alternatives'
 import { compareRoutePaths, MIN_MEANINGFUL_SAVING_M } from './route-equivalence'
-import { chooseCyclingStrategy, comparableAscentSaving, compareAscent, cyclingRouteMetrics, mainRoadBudgetClipped, mainRoadSelection, safetyDetourLimit, weightedRoadDistance } from './cycling-strategy'
+import { selectMeasuredCandidate, chooseCyclingStrategy, comparableAscentSaving, compareAscent, cyclingRouteMetrics, mainRoadBudgetClipped, mainRoadSelection, safetyDetourLimit, weightedRoadDistance } from './cycling-strategy'
 import { mergeReviewedRoute, newTimings, timed, REVIEW_TIMEOUT_MS } from './route-phases'
 import { hasContinuousProviderSteps, matchesCyclingPath, queryAmapCyclingPaths, usesRestrictedCarriageway, usesReviewedCrossing, verifyAmapCycling, CyclingQueryCache, sameReviewCorridor, type RouteAlignmentWorker } from './amap-cycling-review'
 import { buildProviderFerryRoute, markFerryParts } from './ferry-routing'
@@ -777,6 +777,8 @@ export class BRouterService {
   private readonly uploadedProfiles = new Map<string, string>()
   private readonly graphResponses = new Map<string, { json: string; expires: number }>()
   private graphResponseBytes = 0
+  private readonly localMisses = new Map<string, number>()
+  private readonly roadCandidates = new Map<string, { expires: number; route: RouteSpanResult }>()
   private readonly profileUploads = new Map<string, Promise<string>>()
   private proc: ChildProcess | null = null
   private localRunning = false
@@ -2099,8 +2101,8 @@ export class BRouterService {
   }
 
   private describeCyclingStrategy(mode: CyclingStrategy, baseline: RouteSpanResult, selected: RouteSpanResult,
-    exact: boolean, comparable?: boolean): RouteSpanResult {
-    const d0 = cyclingRouteMetrics(baseline), measured = cyclingRouteMetrics(selected)
+    exact: boolean, comparable?: boolean, metrics: (r: RouteSpanResult) => ReturnType<typeof cyclingRouteMetrics> = cyclingRouteMetrics): RouteSpanResult {
+    const d0 = metrics(baseline), measured = baseline === selected ? d0 : metrics(selected)
     const classified = measured.classifiedM + 2 >= measured.distanceM && measured.distanceM > 0
     const comparison = compareAscent(d0, measured)
     const benefit = comparison?.saving
@@ -2131,6 +2133,14 @@ export class BRouterService {
   private async selectCyclingRoute(waypoints: [number, number][], mode: CyclingStrategy,
     original: RouteSpanResult, base: RouteSpanResult, opts: RouteSearchOptions,
     zones: PrivacyZone[] | undefined, signal: AbortSignal): Promise<RouteSpanResult> {
+    const measurements = new Map<RouteSpanResult, ReturnType<typeof cyclingRouteMetrics>>()
+    const metrics = (route: RouteSpanResult) => {
+      const hit = measurements.get(route)
+      if (hit) return hit
+      const result = cyclingRouteMetrics(route)
+      measurements.set(route, result)
+      return result
+    }
     const frozen = this.isNavigationCandidate(base) ?
       matchRoutedStops(base, waypoints)?.map((stop) => stop.point) : undefined
     // A distance profile still prices turns and crossings. Only the physical
@@ -2161,7 +2171,7 @@ export class BRouterService {
         if (constrained && opts.onlineBase) {
           const terrain = await this.routeWithChunking(frozen, 'cycle-low-climb', signal, false, opt, zones)
           if (signal.aborted || fixed(terrain) && completeGraphRoute(terrain) && terrain.distanceM <= ROUTE_LEG_LIMIT_M &&
-              mainRoadSelection(cyclingRouteMetrics(base), [cyclingRouteMetrics(terrain)]).index) return terrain
+              mainRoadSelection(metrics(base), [metrics(terrain)]).index) return terrain
         }
         const profile = mode === 'cycle-shortest' ? 'cycle-low-climb' : mode
         const candidate = await this.routeWithChunking(frozen, profile, signal, false, opt, zones)
@@ -2174,10 +2184,18 @@ export class BRouterService {
         return candidate
       })
     }
-    const nationalCandidate = opts.phase !== 'first' && mayCompare && mode === 'cycle-main' && this.nationalRoads && !this.offlineOnly &&
-      opts.onlineAllowed !== false && waypoints.every(isMainlandPoint) && !zones?.some((zone) => zone.enabled)
+    const nationalAllowed = mayCompare && !!this.nationalRoads && !this.offlineOnly && !opts.preview &&
+      opts.onlineAllowed !== false && waypoints.every(isMainlandPoint) && !zones?.some(zone => zone.enabled)
+    const roadKey = nationalAllowed && opts.graphScope && crypto.createHash('sha256').update(JSON.stringify([
+      opts.graphScope, waypoints, frozen, opts.shapeIndices, opts.onlineBase, this.tiles?.revision, opts.passagePreferences,
+      opts.nogos, opts.restrictedRoadNogos, opts.strictBikeAccess, base.source, base.elevationSource
+    ])).digest('hex')
+    if (roadKey && (!opts.strategyChange || opts.refreshGraph)) this.roadCandidates.delete(roadKey)
+    const previous = roadKey ? this.roadCandidates.get(roadKey) : undefined
+    const priorRoad = previous && previous.expires > Date.now() && fixed(previous.route) ? previous.route : undefined
+    const nationalCandidate = priorRoad ?? (opts.phase !== 'first' && nationalAllowed && frozen && mode === 'cycle-main'
       ? this.preferNationalRoad(frozen, base, { ...opts, reserveEndpoints: !!opts.onlineBase &&
-          !!resolveAmapKey(opts.amapReviewKey) && unmarkedCrossings(base).length > 0 }, zones, signal) : undefined
+          !!resolveAmapKey(opts.amapReviewKey) && unmarkedCrossings(base).length > 0 }, zones, signal) : undefined)
     const compareMain = () => {
       if (mode === 'cycle-main' || !mayCompare || signal.aborted) return
       const reserve = opts.onlineBase && (tunnels.length || resolveAmapKey(opts.amapReviewKey)) ? 2 : 0
@@ -2209,10 +2227,10 @@ export class BRouterService {
         continue
       }
       if (valid.some((v) => v.coordinates === route.coordinates)) continue
-      const raw = cyclingRouteMetrics(route)
+      const raw = metrics(route)
       if (valid.length) {
         const shortest = mode === 'cycle-low-climb' ? valid[0] : valid.reduce((a, b) => a.distanceM <= b.distanceM ? a : b)
-        const m0 = cyclingRouteMetrics(shortest)
+        const m0 = metrics(shortest)
         if (unknownBoarding(route) > unknownBoarding(shortest)) continue
         if (!safeGraphBypass(route) && !exposedTunnels(route).length && mode !== 'cycle-main' && raw.distanceM >= m0.distanceM &&
             chooseCyclingStrategy(mode, m0, [raw]) === 0) continue
@@ -2220,7 +2238,17 @@ export class BRouterService {
       const checked = await study(route, route === extraMain ? 'cycle-main' : route.objective === 'climb' ? 'cycle-low-climb' : mode)
       if (checked) {
         valid.push(checked)
-        if (route === national) reviewedNational = checked
+        if (route === national) {
+          reviewedNational = checked
+          // Only retain raw graph geometry which survived this review. On
+          // reuse it still goes through fixed(), study() and the safety pool.
+          if (roadKey && !priorRoad && !signal.aborted && auditedGraphRoute(route) && auditedGraphRoute(checked) &&
+              route.coordinates.length <= 12000 && !route.review && !route.transientFailure &&
+              !checked.transientFailure && !checked.blockedByProhibition && checked.distanceM <= ROUTE_LEG_LIMIT_M) {
+            this.roadCandidates.set(roadKey, { expires: Date.now() + 5 * 60_000, route })
+            if (this.roadCandidates.size > 6) this.roadCandidates.delete(this.roadCandidates.keys().next().value!)
+          }
+        }
       }
     }
     if (!valid.length) return reviewed
@@ -2231,17 +2259,10 @@ export class BRouterService {
     const pool = bypasses.length ? bypasses : reviewedBypass ? [reviewed] : valid
     const boarding = Math.min(...pool.map(unknownBoarding))
     const eligible = pool.filter((r) => unknownBoarding(r) === boarding)
-    const measured = eligible.map(cyclingRouteMetrics)
-    // An incidental shorter climb candidate must not tighten the main-road
-    // allowance, or replace a measured baseline with missing elevation.
-    const shortestIndex = mode === 'cycle-low-climb' && eligible[0] === reviewed && reviewed.distanceM <= ROUTE_LEG_LIMIT_M
-      ? 0 : measured.reduce((at, metrics, i) => metrics.distanceM < measured[at].distanceM ? i : at, 0)
-    const shortest = eligible[shortestIndex], d0 = measured[shortestIndex]
-    const other = eligible.filter((_, i) => i !== shortestIndex)
-    const candidateMetrics = measured.filter((_, i) => i !== shortestIndex)
-    const main = mode === 'cycle-main' ? mainRoadSelection(d0, candidateMetrics) : undefined
-    const index = main?.index ?? chooseCyclingStrategy(mode, d0, candidateMetrics)
-    let selected = index ? other[index - 1] : shortest
+    const measured = eligible.map(metrics)
+    const choice = selectMeasuredCandidate(mode, measured, eligible[0] === reviewed)
+    const shortest = eligible[choice.baseline], d0 = measured[choice.baseline]
+    let selected = eligible[choice.selected]
     if (opts.phase === 'review' && reviewedNational && reviewedNational !== selected &&
         eligible.includes(reviewedNational) && reviewedNational.distanceM <= ROUTE_LEG_LIMIT_M) {
       const roadRef = reviewedNational.parts?.find(p => p.roadRef)?.roadRef
@@ -2256,12 +2277,12 @@ export class BRouterService {
       }
     }
     const assessed = [strategyRoute, extraMain].filter((r): r is RouteSpanResult => !!r && fixed(r))
-    const comparable = main?.elevationComparable ?? (index !== 0 || (assessed.length
-      ? assessed.some(route => comparableAscentSaving(d0, cyclingRouteMetrics(route)) !== undefined) : d0.ascentM !== undefined))
+    const comparable = choice.comparable ?? (choice.selected !== choice.baseline || (assessed.length
+      ? assessed.some(route => comparableAscentSaving(d0, metrics(route)) !== undefined) : d0.ascentM !== undefined))
     const reference = bypasses.length || reviewedBypass ? base : shortest
     const exact = reference.objective === 'distance' && !unknownBoarding(reference)
     return { ...this.describeCyclingStrategy(mode, reference, selected, exact,
-      bypasses.length ? undefined : comparable),
+      bypasses.length ? undefined : comparable, metrics),
       dynamicSnap: base.dynamicSnap || selected.dynamicSnap }
   }
 
@@ -3672,7 +3693,16 @@ export class BRouterService {
           return await untilCancelled(existing, externalSignal)
         }
         const cacheKey = replyKey(url)
-        const hit = cacheKey && this.graphReply(cacheKey, !!options?.strategyChange)
+        const reuse = !!options?.strategyChange && !options.refreshGraph
+        const hit = cacheKey && this.graphReply(cacheKey, reuse)
+        // A definite local graph miss is scoped to this exact query, not to
+        // the whole leg. Never suppress a fresh online attempt or a retry.
+        const missKey = cacheKey && this.bundled && !options?.onlineAllowed ? cacheKey : undefined
+        if (missKey && reuse && (this.localMisses.get(missKey) ?? 0) > Date.now()) {
+          if (options?.timings) options.timings.localReuses++
+          return { ...directResult(waypoints, '点位附近暂无连通道路'), routingIssue: { code: 'no-route' } }
+        }
+        if (cacheKey) this.localMisses.delete(cacheKey)
         if (hit) {
           const coords = extractLineCoords(hit)
           const result = finishMatched(hit, coords, 'local-brouter')
@@ -3710,7 +3740,13 @@ export class BRouterService {
               return { ...directResult(waypoints, `本地缺少 ${missing}`),
                 routingIssue: { code: 'outside-coverage' }, transientFailure: true } as RouteSpanResult
             }
-            const unavailable = response.status >= 500 && !/not mapped|island|no route|disconnected/i.test(body)
+            const stableMiss = /not mapped|island|no route|no track found|disconnected/i.test(body) &&
+              !/timed? ?out|timeout|busy|cancel|memory|error reading|missing|limit exceeded/i.test(body)
+            if (missKey && stableMiss && !externalSignal?.aborted && [400, 404, 500].includes(response.status)) {
+              this.localMisses.set(missKey, Date.now() + 45_000)
+              if (this.localMisses.size > 64) this.localMisses.delete(this.localMisses.keys().next().value!)
+            }
+            const unavailable = response.status >= 500 && !stableMiss
             return { ...directResult(waypoints, '本地引擎未能完成算路'),
               routingIssue: { code: unavailable ? 'unavailable' : 'no-route' }, transientFailure: unavailable || undefined } as RouteSpanResult
           } finally {
@@ -3757,7 +3793,7 @@ export class BRouterService {
           const existing = budget?.replies.get(url)
           if (existing) return untilCancelled(existing, externalSignal)
           cacheKey = replyKey(url)
-          const hit = cacheKey && this.graphReply(cacheKey, !!options?.strategyChange)
+          const hit = cacheKey && this.graphReply(cacheKey, !!options?.strategyChange && !options.refreshGraph)
           if (hit) {
             budget?.replies.set(url, Promise.resolve(hit))
             cacheKey = undefined

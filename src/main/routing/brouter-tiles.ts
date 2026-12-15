@@ -15,7 +15,8 @@ const tileHeaderSize = degreeCount * 8
 const tileFooterSize = 12 + degreeCount * 4
 const maxTileBytes = 1024 ** 3
 const lookupMajor = 11
-const downloadTimeoutMs = 120_000
+const queueTimeoutMs = 120_000
+const idleTimeoutMs = 30_000
 const concurrentDownloads = 2
 const mebibyte = 1024 ** 2
 const defaultLimitMiB = 1024
@@ -241,11 +242,14 @@ async function validateTile(path: string, size: number, version: number, signal?
   }
 }
 
+class InterruptedDownload extends Error {}
+
 async function* readDownload(
   body: ReadableStream<Uint8Array>,
   totalBytes: number | undefined,
   signal: AbortSignal,
-  onProgress: (bytes: number) => void
+  onProgress: (bytes: number) => void,
+  onData: () => void
 ): AsyncGenerator<Uint8Array> {
   const reader = body.getReader()
   const cancel = () => { void reader.cancel(signal.reason).catch(() => undefined) }
@@ -255,9 +259,12 @@ async function* readDownload(
   try {
     while (true) {
       signal.throwIfAborted()
-      const { done, value } = await reader.read()
+      const { done, value } = await reader.read().catch((cause: unknown) => {
+        throw new InterruptedDownload('RD5 网络流中断', { cause })
+      })
       signal.throwIfAborted()
       if (done) break
+      if (value.byteLength) onData()
       received += value.byteLength
       if (received > maxTileBytes || (totalBytes !== undefined && received > totalBytes)) {
         throw new Error('RD5 下载数据超过声明大小')
@@ -268,7 +275,6 @@ async function* readDownload(
         nextUpdate = Date.now() + 100
       }
     }
-    if (totalBytes !== undefined && received !== totalBytes) throw new Error('RD5 下载未完成')
     onProgress(received)
   } finally {
     signal.removeEventListener('abort', cancel)
@@ -755,37 +761,82 @@ export class BRouterTileCache {
     this.activeDownloads++
   }
 
+  private async receive(name: string, path: string, signal: AbortSignal, update: TileProgressListener) {
+    const url = new URL(name, segmentUrl).toString()
+    let resume: { offset: number; total: number; tag: string } | undefined
+    for (;;) {
+      signal.throwIfAborted()
+      const idle = new AbortController()
+      const stop = AbortSignal.any([signal, idle.signal])
+      const timer = setTimeout(() => idle.abort(new DOMException('瓦片下载长时间没有进展', 'TimeoutError')), idleTimeoutMs)
+      try {
+        const headers: Record<string, string> = {
+          'User-Agent': 'RoadPlanStudio (BRouter tile client)', 'Accept-Encoding': 'identity'
+        }
+        if (resume) {
+          headers.Range = `bytes=${resume.offset}-`
+          headers['If-Range'] = resume.tag
+        }
+        const response = await fetchWithProxy(url, { signal: stop, credentials: 'omit', redirect: 'error', headers })
+        const body = response.body
+        const reject = (reason: string): never => {
+          void body?.cancel().catch(() => undefined)
+          throw new Error(`BRouter 瓦片 ${name} ${reason}`)
+        }
+        if (response.status !== 200 && !(resume && response.status === 206)) reject(`下载失败（HTTP ${response.status}）`)
+        if (!body) throw new Error('RD5 响应为空')
+        const size = response.headers.get('content-length')
+        const length = size === null ? undefined : Number(size)
+        const tag = response.headers.get('etag')
+        const identity = (response.headers.get('content-encoding') ?? 'identity').toLowerCase() === 'identity'
+        const offset = resume && response.status === 206 ? resume.offset : 0
+        if (resume && offset && (!identity || tag !== resume.tag || length !== resume.total - offset ||
+          response.headers.get('content-range') !== `bytes ${offset}-${resume.total - 1}/${resume.total}`)) {
+          reject('续传版本或范围不匹配')
+        }
+        const totalBytes = length === undefined ? undefined : offset + length
+        if (totalBytes !== undefined &&
+            (!Number.isSafeInteger(totalBytes) || totalBytes < tileHeaderSize || totalBytes > maxTileBytes)) reject('大小不合法')
+        let receivedBytes = offset
+        const report = (bytes: number) => {
+          receivedBytes = offset + bytes
+          update({ tile: name, receivedBytes, totalBytes })
+        }
+        timer.refresh()
+        report(0)
+        const input = readDownload(body, length, stop, report, () => timer.refresh())
+        try {
+          await pipeline(Readable.from(input), createWriteStream(path, { flags: offset ? 'a' : resume ? 'w' : 'wx' }), { signal: stop })
+          if (totalBytes !== undefined && receivedBytes !== totalBytes) throw new InterruptedDownload('RD5 下载未完成')
+          return
+        } catch (error) {
+          signal.throwIfAborted()
+          if (resume || !identity || !totalBytes || !tag || !/^"[^"]+"$/.test(tag) ||
+            response.headers.get('accept-ranges')?.toLowerCase() !== 'bytes' ||
+            (!(error instanceof InterruptedDownload) && !idle.signal.aborted)) throw error
+          const stored = await stat(path).catch(() => undefined)
+          if (!stored || stored.size <= 0 || stored.size >= totalBytes) throw error
+          resume = { offset: stored.size, tag, total: totalBytes }
+        }
+      } catch (error) {
+        stop.throwIfAborted()
+        throw error
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+  }
+
   private async download(name: string, cancellation: AbortSignal, onProgress: TileProgressListener): Promise<string> {
-    const signal = AbortSignal.any([cancellation, AbortSignal.timeout(downloadTimeoutMs)])
-    await this.acquireSlot(signal)
+    await this.acquireSlot(AbortSignal.any([cancellation, AbortSignal.timeout(queueTimeoutMs)]))
+    const signal = cancellation
     const path = join(this.cacheDir, name)
     const pending = `${path}.${randomUUID()}.part`
     try {
       const version = await this.getVersion()
       await mkdir(this.cacheDir, { recursive: true })
       signal.throwIfAborted()
-      const url = new URL(name, segmentUrl).toString()
-      const response = await fetchWithProxy(url, {
-        signal,
-        credentials: 'omit',
-        redirect: 'error',
-        headers: { 'User-Agent': 'RoadPlanStudio (BRouter tile client)', 'Accept-Encoding': 'identity' }
-      })
-      if (response.status !== 200 || !response.body) {
-        void response.body?.cancel().catch(() => undefined)
-        throw new Error(`BRouter 瓦片 ${name} 下载失败（HTTP ${response.status}）`)
-      }
-      const contentLength = response.headers.get('content-length')
-      const totalBytes = contentLength === null ? undefined : Number(contentLength)
-      if (totalBytes !== undefined && (!Number.isSafeInteger(totalBytes) || totalBytes < tileHeaderSize || totalBytes > maxTileBytes)) {
-        void response.body.cancel().catch(() => undefined)
-        throw new Error(`BRouter 瓦片 ${name} 大小不合法`)
-      }
-      onProgress({ tile: name, receivedBytes: 0, totalBytes })
-      const body = readDownload(response.body, totalBytes, signal, (receivedBytes) => {
-        onProgress({ tile: name, receivedBytes, totalBytes })
-      })
-      await pipeline(Readable.from(body), createWriteStream(pending, { flags: 'wx' }), { signal })
+      await this.receive(name, pending, signal, onProgress)
       const { size } = await stat(pending)
       await validateTile(pending, size, version, signal)
       await this.serialize(async () => {

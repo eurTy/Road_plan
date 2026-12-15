@@ -32,6 +32,7 @@ export class PreviewQueue {
   private pending?: PendingPreview
   private timer?: ReturnType<typeof setTimeout>
   private running = false
+  private runningTarget?: PreviewPoint
   private precise = false
   private session = 0
   private next = 0
@@ -60,6 +61,7 @@ export class PreviewQueue {
 
   private invalidate() {
     this.session++
+    this.runningTarget = undefined
     this.precise = false
     if (this.running) this.cancel()
   }
@@ -73,7 +75,15 @@ export class PreviewQueue {
 
   private schedule() {
     clearTimeout(this.timer)
-    if (!this.pending || this.running) return
+    if (!this.pending) return
+    if (this.running) {
+      if (this.runningTarget && !this.near(this.runningTarget, this.pending.target)) {
+        const staleAt = this.next + 180
+        if (Date.now() >= staleAt) this.invalidate()
+        else this.timer = setTimeout(() => this.schedule(), staleAt - Date.now())
+      }
+      return
+    }
     const wait = this.pending.due - Date.now()
     if (wait > 0) this.timer = setTimeout(() => void this.flush(), wait)
     else void this.flush()
@@ -85,6 +95,7 @@ export class PreviewQueue {
     const { frame, target } = sample
     this.pending = undefined
     this.running = true
+    this.runningTarget = target
     this.precise = !!frame.legs[0]?.precise
     if (!this.precise) this.next = Date.now() + 170
     try {
@@ -101,6 +112,7 @@ export class PreviewQueue {
     } catch {
       // Keep the previous visual feedback on a cancelled or unavailable service.
     } finally {
+      this.runningTarget = undefined
       this.running = this.precise = false
       this.schedule()
     }

@@ -1,5 +1,5 @@
 import mlcontour from 'maplibre-contour'
-import { contourIntervalsFor, filterContourTile, lowReliefIntervals } from '@shared/contour-quality'
+import { contourPlan, filterContourTile } from '@shared/contour-quality'
 import { MAX_SHADE_SPACING_M, repairTerrain, terrainLighting, terrainResolution } from '@shared/terrain-quality'
 import { requestTile, serveTile } from './terrain-channel'
 
@@ -81,7 +81,6 @@ async function shade(data: Blob, z: number, x: number, y: number) {
   return lit === ground ? data : encode(lit)
 }
 
-const normal = contourIntervalsFor('auto')
 self.onmessage = serveTile(async (url, controller) => {
   const [, , z, x, y] = url.split('?')[0].split('/').map(Number)
   if (url.startsWith('dem-shared://')) {
@@ -97,11 +96,10 @@ self.onmessage = serveTile(async (url, controller) => {
     }
     return (await image).arrayBuffer()
   }
-  const detail = url.endsWith('detail')
-  const steps: Record<number, number[]> = detail ? lowReliefIntervals : normal
-  const levels = steps[z] ?? normal[10]
-  const pending = manager.fetchContourTile(z, x, y, { levels }, controller)
-  const [tile, surface] = await Promise.all([pending, neighbourhood(z, x, y, controller)])
+  const surface = await neighbourhood(z, x, y, controller)
   controller.signal.throwIfAborted()
-  return filterContourTile(tile.arrayBuffer, detail, surface, levels[0])
+  const { levels, primary } = contourPlan(z, surface)
+  const tile = await manager.fetchContourTile(z, x, y, { levels }, controller)
+  controller.signal.throwIfAborted()
+  return filterContourTile(tile.arrayBuffer, false, surface, levels[0], primary)
 })

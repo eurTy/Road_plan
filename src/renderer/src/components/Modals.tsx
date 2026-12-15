@@ -39,9 +39,16 @@ export const Modals: React.FC = () => {
   useEffect(() => {
     const element = dialog.current
     if (!element) return
+    const origin = document.activeElement
     element.showModal()
     const release = movablePanel(element)
-    return () => { release?.(); element.close() }
+    return () => {
+      release?.()
+      element.close()
+      if (origin instanceof HTMLElement && origin !== document.body && origin.isConnected) {
+        origin.focus({ preventScroll: true })
+      }
+    }
   }, [activeModal])
 
   useEffect(() => {

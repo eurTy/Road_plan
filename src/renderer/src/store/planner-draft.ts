@@ -1,6 +1,6 @@
 import { canResolvePlace } from '@shared/geo'
 import { plannerMode, type ProjectStatePayload, type RouteLeg } from '@shared/types'
-import { mergedStopIndices, restoreMergedStops, selectMeasuredLegs, useAppStore } from './useAppStore'
+import { mergedStopIndices, restoreMergedStops, resumeDraftLegs, selectMeasuredLegs, useAppStore } from './useAppStore'
 
 type State = ReturnType<typeof useAppStore.getState>
 type Draft = Pick<State, 'routeName' | 'waypoints' | 'cuePoints'> & {
@@ -24,7 +24,7 @@ function withoutPrivateNames(waypoints: State['waypoints'], project: ProjectStat
 }
 
 async function save(s: State) {
-  if (!s.project || s.legs.some(l => l.isPending)) return
+  if (!s.project) return
   const db = await open()
   const tx = db.transaction('drafts', 'readwrite')
   const store = tx.objectStore('drafts')
@@ -33,7 +33,13 @@ async function save(s: State) {
     const draft: Draft = {
       routeName: s.routeName,
       waypoints: withoutPrivateNames(s.waypoints, s.project),
-      legs: s.legs.map(({ diagnostics, reviewPending, ...leg }) => ({ ...leg, mergedStops: mergedStopIndices(leg) })),
+      legs: s.legs.map(({ diagnostics, reviewPending, ...leg }) => {
+        const mergedStops = mergedStopIndices(leg)
+        if (!leg.isPending) return { ...leg, mergedStops }
+        const { id, fromIndex, toIndex, fromWaypointId, toWaypointId, viaCoords, lockedGeometry } = leg
+        return { id, fromIndex, toIndex, fromWaypointId, toWaypointId, viaCoords, lockedGeometry, mergedStops,
+          mode: leg.requestedMode ?? leg.mode, isPending: true, coordinates: [], distanceM: 0, ascentM: 0, descentM: 0 }
+      }),
       cuePoints: s.cuePoints
     }
     store.put(draft, s.project.filePath)
@@ -66,7 +72,10 @@ export function watchPlannerDraft() {
       (s.waypoints === previous.waypoints && s.legs === previous.legs &&
        s.cuePoints === previous.cuePoints && s.routeName === previous.routeName)) return
     clearTimeout(pending)
-    pending = setTimeout(() => { void save(useAppStore.getState()).catch(failed) }, 120)
+    if (s.waypoints !== previous.waypoints || s.cuePoints !== previous.cuePoints || !s.waypoints.length ||
+        s.legs.some((leg, i) => leg.isPending && leg !== previous.legs[i] || leg.requestedMode !== previous.legs[i]?.requestedMode)) {
+      void save(s).catch(failed)
+    } else pending = setTimeout(() => { void save(s).catch(failed) }, 120)
   })
   const flush = () => {
     clearTimeout(pending)
@@ -80,7 +89,9 @@ export function watchPlannerDraft() {
   }
 }
 
+let opening = 0
 export async function openPlannerProject(project: ProjectStatePayload, fresh = false) {
+  const revision = ++opening
   const initial = useAppStore.getState()
   if (initial.project?.filePath === project.filePath && !fresh) return initial.setProject(project)
   clearTimeout(pending)
@@ -88,7 +99,7 @@ export async function openPlannerProject(project: ProjectStatePayload, fresh = f
     if (initial.project) await save(initial)
     const draft = fresh ? undefined : await read(project.filePath)
     const current = useAppStore.getState()
-    if (current.project !== initial.project) return
+    if (revision !== opening || current.project !== initial.project) return
     if (current.waypoints !== initial.waypoints || (!initial.project && current.waypoints.length)) {
       current.setProject(project)
       return
@@ -107,7 +118,9 @@ export async function openPlannerProject(project: ProjectStatePayload, fresh = f
       legs: selectMeasuredLegs({ legs, dismissedRiskKeys: current.dismissedRiskKeys }), cuePoints: draft?.cuePoints ?? [], undoStack: [], redoStack: [],
       activeBendLegId: undefined, focusedRisk: null, pendingInsertLegIndex: null
     })
+    if (legs.some(leg => leg.isPending || (leg.requestedMode && !leg.strategyIssue))) resumeDraftLegs()
   } catch {
+    if (revision !== opening) return
     initial.setProject(project)
     failed()
   }

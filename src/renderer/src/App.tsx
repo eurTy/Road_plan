@@ -38,7 +38,10 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
   const showDraftLayer = useAppStore((s) => s.showDraftLayer)
   const showRawTracks = useAppStore((s) => s.showRawTracks)
   const showLegend = useAppStore((s) => s.showLegend)
-  const showElevationDrawer = useAppStore((s) => s.showElevationDrawer)
+  const chartVisible = useAppStore((s) => s.showElevationDrawer)
+  const [smallChart, setSmallChart] = useState(false)
+  const [short, setShort] = useState(() => window.innerHeight < 520)
+  const showElevationDrawer = short ? smallChart : chartVisible
   const showHeatmapOverlay = useAppStore((s) => s.showHeatmapOverlay)
   const showContours = useAppStore((s) => s.showContours)
   const showAlternatives = useAppStore((s) => s.showRouteAlternatives)
@@ -64,7 +67,27 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
     try { return localStorage.getItem('meridian_terrain_contours') !== '0' } catch { return true }
   })
 
-  const [collapsed, setCollapsed] = useState(false)
+  const [compact, setCompact] = useState(() => window.innerWidth < 920)
+  const [drawer, setDrawer] = useState(false)
+  const [folded, setFolded] = useState(false)
+  const collapsed = compact ? !drawer : folded
+  const setCollapsed = (value: boolean) => compact ? setDrawer(!value) : setFolded(value)
+  useEffect(() => {
+    const narrow = window.matchMedia('(width < 920px)')
+    const low = window.matchMedia('(height < 520px)')
+    const resize = () => {
+      setDrawer(false)
+      setCompact(narrow.matches)
+      setShort(low.matches)
+      setSmallChart(false)
+    }
+    narrow.addEventListener('change', resize)
+    low.addEventListener('change', resize)
+    return () => {
+      narrow.removeEventListener('change', resize)
+      low.removeEventListener('change', resize)
+    }
+  }, [])
   const [mapFullscreen, setMapFullscreen] = useState(false)
   const [edgeTools, setEdgeTools] = useState(false)
   const [projectLoaded, setProjectLoaded] = useState(false)
@@ -159,6 +182,8 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
         terrainContours={terrainContours} onTerrainChange={setTerrainActive} />
       {window.roadplan.windowAction && <WindowControls />}
 
+      {compact && !collapsed && !mapFullscreen && <button aria-label="返回地图" className="absolute inset-0 z-[27] cursor-default bg-transparent"
+        onClick={() => setDrawer(false)} />}
       <aside id="workbench" className="ui-glass workbench" data-map-toolbar={collapsed ? undefined : ''} inert={collapsed}
         onTransitionEnd={e => {
           if (e.target === e.currentTarget && e.propertyName === 'transform') surface.current?.dispatchEvent(new Event(controlsMoved))
@@ -231,7 +256,7 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
           )}
 
           <button onClick={() => setActiveModal('local-routing')} title="算路与缓存" className="ui-glass project-action">
-            <SlidersHorizontal size={16} /><span>算路与缓存</span>
+            <SlidersHorizontal size={16} /><span className="routing-label">算路与缓存</span>
           </button>
           <button onClick={toggleTheme} title="切换深/浅灰界面亮度" data-testid="theme-toggle"
             aria-label={isDark ? '切换日间模式' : '切换深色模式'} className="ui-glass ui-map-tool theme-toggle">
@@ -397,7 +422,7 @@ export const App: React.FC<{ onReady?: () => void }> = ({ onReady }) => {
           <div className="flex h-9 items-center gap-2 px-3.5 text-xs">
             <ElevationHeading />
             {showElevationDrawer && <ElevationHeaderBadges />}
-            <button onClick={() => toggleLayer('showElevationDrawer')} aria-expanded={showElevationDrawer}
+            <button onClick={() => short ? setSmallChart(value => !value) : toggleLayer('showElevationDrawer')} aria-expanded={showElevationDrawer}
               className="ui-tool -mr-1.5 ml-auto text-muted">
               {showElevationDrawer ? <>收起 <ChevronDown size={13} /></> : <>展开 <ChevronUp size={13} /></>}
             </button>

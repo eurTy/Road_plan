@@ -281,3 +281,29 @@ it('rolls back partial setup when the renderer rejects terrain', () => {
   expect(sources.size).toBe(0)
   expect(vi.getTimerCount()).toBe(0)
 })
+
+it('distinguishes terrain mesh, empty viewport, visible lines and failed contours', () => {
+  vi.useFakeTimers()
+  const { map, on, options } = fakeTerrainMap()
+  const onStatus = vi.fn()
+  let zoom = 9
+  const features: object[] = []
+  Object.assign(map, { getZoom: () => zoom, isSourceLoaded: () => true, queryRenderedFeatures: () => features })
+  const view = mountTerrain(map, { ...options, onStatus })
+  const emit = (kind: string, event = {}) => on.mock.calls.find(([type]) => type === kind)![1](event)
+  emit('sourcedata', { sourceId: 'terrain-mesh', tile: { dem: {} } })
+  expect(onStatus).toHaveBeenLastCalledWith('放大地图可查看等高线')
+  zoom = 13
+  emit('moveend')
+  expect(onStatus).toHaveBeenLastCalledWith('已显示地形，等高线载入中')
+  emit('idle')
+  expect(onStatus).toHaveBeenLastCalledWith('当前视野无可显示的连续等高线')
+  features.push({})
+  emit('moveend')
+  emit('idle')
+  expect(onStatus).toHaveBeenLastCalledWith('地形与等高线已显示')
+  emit('error', { sourceId: 'terrain-contours' })
+  emit('idle')
+  expect(onStatus).toHaveBeenLastCalledWith('部分等高线未载入，可关闭后重试')
+  view.destroy()
+})

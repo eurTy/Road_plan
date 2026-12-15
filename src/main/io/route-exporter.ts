@@ -9,10 +9,11 @@ import path from 'node:path'
 import { Encoder, Profile } from '@garmin/fitsdk'
 import {
   bearingRadians,
-  computeDistanceAlongRouteMeters,
   fastHaversineMeters,
   navigationExportIssue
 } from '../../shared/geo'
+import { syncCueDistances } from '../../shared/route-cues'
+import { longitudeAt } from '../../shared/geodesic'
 import { CUE_TYPE_META } from '../../shared/opacity'
 import { measureCompletedRoutes, normalizeRouteElevations, projectOnCompletedRoute } from '../../shared/route-measurements'
 import { ferryStatus } from '../../shared/route-ferry'
@@ -77,7 +78,9 @@ function prepareExport(plan: RoutePlan, mode: 'navigation' | 'draft') {
   const legs = normalizeRouteElevations(plan.legs)
   const coords: Coord[] = []
   if (!draftIssue && !legs.some(leg => leg.mode === 'transfer')) {
-    for (const leg of legs) for (const point of leg.coordinates) {
+    const joined = new Set(measureCompletedRoutes(legs).ranges.filter(r => r.joined).map(r => r.legIndex))
+    for (const [index, leg] of legs.entries()) for (const [i, point] of leg.coordinates.entries()) {
+      if (!i && joined.has(index)) continue
       const last = coords.at(-1)
       if (last && last[0] === point[0] && last[1] === point[1]) {
         if (!Number.isFinite(last[2]) && Number.isFinite(point[2])) coords[coords.length - 1] = point
@@ -86,7 +89,8 @@ function prepareExport(plan: RoutePlan, mode: 'navigation' | 'draft') {
       }
     }
   }
-  return { ...plan, legs, coords, draftIssue }
+  const cuePoints = plan.cuePoints.filter(cp => !cp.detached)
+  return { ...plan, legs, coords, draftIssue, cuePoints }
 }
 
 type PreparedExport = ReturnType<typeof prepareExport>
@@ -102,7 +106,7 @@ function sampleCoordAtDist(coords: Coord[], cumDist: number[], targetDist: numbe
       if (span <= 0) return [coords[i][0], coords[i][1]]
       const t = (targetDist - cumDist[i - 1]) / span
       return [
-        coords[i - 1][0] + t * (coords[i][0] - coords[i - 1][0]),
+        longitudeAt(coords[i - 1][0], coords[i][0], t),
         coords[i - 1][1] + t * (coords[i][1] - coords[i - 1][1])
       ]
     }
@@ -169,9 +173,11 @@ function autoNavigationCues(plan: PreparedExport): ExportNavCuePoint[] {
   }
 
   // 2. ClimbPro summit detection on sustained uphill segments
-  const steepRisks = plan.legs.flatMap(leg => leg.risks?.filter(r => r.kind === 'steep') ?? [])
+  const ranges = measureCompletedRoutes(plan.legs).ranges
+  const steepRisks = plan.legs.flatMap((leg, index) => (leg.risks ?? []).filter(r => r.kind === 'steep')
+    .map(r => ({ r, origin: ranges.find(range => range.legIndex === index)?.startM ?? 0 })))
   for (let rIdx = 0; rIdx < steepRisks.length; rIdx++) {
-    const r = steepRisks[rIdx]
+    const { r, origin } = steepRisks[rIdx]
     if (r.coordinates.length < 2 || (r.elevationChangeM === undefined ? r.label.includes('下坡') : r.elevationChangeM <= 0)) continue
     let peakCoord = r.coordinates[0]
     const startEle = peakCoord[2]
@@ -185,7 +191,9 @@ function autoNavigationCues(plan: PreparedExport): ExportNavCuePoint[] {
     }
     const gain = peakEle - startEle
     if (gain >= 25 || (typeof r.maxGradePct === 'number' && r.maxGradePct >= 7 && gain >= 20)) {
-      const snapped = computeDistanceAlongRouteMeters(plan.legs, peakCoord[0], peakCoord[1])
+      const snapped = projectOnCompletedRoute(plan.legs, peakCoord[0], peakCoord[1], undefined,
+        origin + (r.startOffsetM ?? 0) + r.distanceM)
+      if (!snapped) continue
       candidates.push({
         id: `auto_summit_${rIdx}`,
         name: `坡顶 +${Math.round(gain)}m`,
@@ -398,9 +406,7 @@ export function buildRouteGeoJson(input: RoutePlan): GeoJSON.FeatureCollection<G
 
   // The draft keeps its control geometry for recovery. Do not generate turns
   // or claim mileage on an uncomputed connection.
-  const cues = draftIssue ? plan.cuePoints.map((cp) => ({
-    ...cp, distanceM: projectOnCompletedRoute(plan.legs, cp.lon, cp.lat)?.distanceM ?? 0
-  })) : plan.legs.some(leg => leg.mode === 'transfer')
+  const cues = draftIssue ? syncCueDistances(plan.cuePoints, plan.legs) : plan.legs.some(l => l.mode === 'transfer')
     ? [...plan.cuePoints, ...generateAutoNavigationCuePoints(plan)].sort((a, b) => a.distanceM - b.distanceM)
     : getAllExportCuePoints(plan)
   for (const cp of cues) {

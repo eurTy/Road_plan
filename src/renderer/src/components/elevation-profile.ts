@@ -1,4 +1,5 @@
-import { fastHaversineMeters } from '@shared/geodesic'
+import { terrainSample } from './route-terrain'
+import { fastHaversineMeters, longitudeAt } from '@shared/geodesic'
 import { measureCompletedRoutes, normalizeRouteElevations } from '@shared/route-measurements'
 import type { ElevationSample, RouteLeg, RouteRiskSegment } from '@shared/types'
 
@@ -98,15 +99,15 @@ export function sampleRouteElevation(legs: RouteLeg[], width: number, distanceM:
   const profiles: ProfilePoint[][] = []
   let chain: ProfilePoint[] = []
   const finish = () => {
-    let left = -1
-    for (let i = 0; i < chain.length; i++) {
-      if (chain[i].estimated) continue
-      if (i > left + 1) fillGap(chain, left, i)
-      left = i
-    }
-    if (left >= 0) {
-      if (left + 1 < chain.length) fillGap(chain, left, chain.length)
-      profiles.push(chain)
+    const start = chain.findIndex(p => !p.estimated)
+    let left = start
+    if (start >= 0) {
+      for (let i = start + 1; i < chain.length; i++) {
+        if (chain[i].estimated) continue
+        if (i > left + 1) fillGap(chain, left, i)
+        left = i
+      }
+      profiles.push(chain.slice(start, left + 1))
     }
     chain = []
   }
@@ -119,12 +120,12 @@ export function sampleRouteElevation(legs: RouteLeg[], width: number, distanceM:
     const last = previous && normalized[previous.legIndex].coordinates
     const tail = last && previous?.endIndex === last.length - 1 ? last.at(-1) : undefined
     // An omitted part or transfer can share the same chart mileage as its neighbors.
-    const joined = previous && tail && previous.legIndex + 1 === legIndex && !startIndex &&
+    const joined = range.joined || previous && tail && previous.legIndex + 1 === legIndex && !startIndex &&
       first[0] === tail[0] && first[1] === tail[1] &&
       (first[2] === tail[2] || first[2] === undefined || tail[2] === undefined)
     if (!joined) finish()
     for (let i = startIndex; i <= endIndex; i++) {
-      if (i === startIndex && joined && first[2] === tail?.[2]) continue
+      if (i === startIndex && range.joined) continue
       const [lon, lat, ele] = line[i], prev = chain.at(-1)
       let point: ProfilePoint
       if (ele === undefined) {
@@ -133,7 +134,8 @@ export function sampleRouteElevation(legs: RouteLeg[], width: number, distanceM:
       } else {
         const source = measured.profiles[profile]
         point = source[sample++]
-        if (roads && roads[legIndex].coordinates[i][2] === undefined) point = { ...point, gradePct: null, terrain: true }
+        if (roads && (terrainSample(legs[legIndex].coordinates[i]) ||
+          (roads[legIndex].coordinates.length === line.length && roads[legIndex].coordinates[i][2] === undefined))) point = { ...point, gradePct: null, terrain: true }
         else if (prev?.terrain) point = { ...point, gradePct: null }
         if (sample === source.length) { profile++; sample = 0 }
       }
@@ -144,7 +146,7 @@ export function sampleRouteElevation(legs: RouteLeg[], width: number, distanceM:
         const steps = Math.max(prev.estimated || point.estimated ? 1 : 2, Math.ceil(span * perMeter / 2))
         for (let k = 1; k < steps; k++) {
           const t = k / steps
-          chain.push({ lon: prev.lon + t * (lon - prev.lon), lat: prev.lat + t * (lat - prev.lat),
+          chain.push({ lon: longitudeAt(prev.lon, lon, t), lat: prev.lat + t * (lat - prev.lat),
             distanceM: prev.distanceM + t * span, ele: NaN, gradePct: null, estimated: true })
         }
       }

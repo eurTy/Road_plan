@@ -86,6 +86,7 @@ interface TerrainOptions {
   basemap: BasemapId
   onFailure: (reason: string) => void
   onReady?: () => void
+  onStatus?: (message: string) => void
   restorePitch?: number
 }
 
@@ -138,16 +139,43 @@ export function mountTerrain(map: MapLibreMap, options: TerrainOptions) {
   ]
   let removed = false
   let initialTimeout: ReturnType<typeof setTimeout> | undefined
+  let enabled = options.showContours, ready = false, reported = false, failed = false
+  const resetStatus = () => {
+    reported = false
+    failed = false
+    options.onStatus?.(!ready ? '载入地形' : !enabled ? '地形已加载，等高线已关' :
+      map.getZoom() < 10 ? '放大地图可查看等高线' : '已显示地形，等高线载入中')
+  }
+  const onError = (event: object) => {
+    if ('sourceId' in event && event.sourceId === 'terrain-contours' && enabled) {
+      failed = true
+      options.onStatus?.('部分等高线未载入，可关闭后重试')
+    }
+  }
+  const onIdle = () => {
+    if (removed || !enabled || !ready || reported || failed || map.getZoom() < 10 ||
+        !map.getLayer('terrain-isolines') || !map.isSourceLoaded('terrain-contours')) return
+    reported = true
+    const visible = map.queryRenderedFeatures({ layers: ['terrain-isolines'] }).length > 0
+    options.onStatus?.(visible ? '地形与等高线已显示' : '当前视野无可显示的连续等高线')
+  }
   const onData = (event: MapSourceDataEvent) => {
     if (event.sourceId === 'terrain-mesh' && event.tile?.dem) {
       clearTimeout(initialTimeout)
       map.off('sourcedata', onData)
+      ready = true
+      if (!failed) resetStatus()
       options.onReady?.()
     }
   }
   const destroy = () => {
     if (removed) return
     removed = true
+    if (options.onStatus) {
+      map.off('moveend', resetStatus)
+      map.off('idle', onIdle)
+      map.off('error', onError)
+    }
     clearTimeout(initialTimeout)
     map.off('sourcedata', onData)
     if (map.getTerrain()?.source === 'terrain-mesh') map.setTerrain(null)
@@ -164,6 +192,11 @@ export function mountTerrain(map: MapLibreMap, options: TerrainOptions) {
     map.addSource('terrain-contours', { type: 'vector', tiles: [options.contours], minzoom: 10, maxzoom: 15 })
     for (const layer of layers) map.addLayer(layer, before)
     map.on('sourcedata', onData)
+    if (options.onStatus) {
+      map.on('moveend', resetStatus)
+      map.on('idle', onIdle)
+      map.on('error', onError)
+    }
     initialTimeout = setTimeout(() => options.onFailure('地形数据暂不可用，已回到二维地图'), 14000)
     map.setTerrain({ source: 'terrain-mesh', exaggeration: 1 })
     if (options.restorePitch == null) map.easeTo({ pitch: 41, duration: 350 })
@@ -175,7 +208,9 @@ export function mountTerrain(map: MapLibreMap, options: TerrainOptions) {
   return {
     destroy,
     setContours(value: boolean) {
-      if (removed) return
+      if (removed || enabled === value) return
+      enabled = value
+      resetStatus()
       for (const id of ['terrain-isolines', 'terrain-elevations']) {
         map.setLayoutProperty(id, 'visibility', value ? 'visible' : 'none')
       }

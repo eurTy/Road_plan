@@ -4,7 +4,7 @@ import { fromVectorTileJs } from '@maplibre/vt-pbf'
 import Point from '@mapbox/point-geometry'
 import mlcontour from 'maplibre-contour'
 import { expect, it } from 'vitest'
-import { lowReliefIntervals, lowReliefUrl, contourIntervalsFor, filterContourTile } from '../shared/contour-quality'
+import { lowReliefIntervals, contourPlan, contourIntervalsFor, filterContourTile } from '../shared/contour-quality'
 
 const ring = (width: number, height: number) => [[20, 20], [20 + width, 20], [20 + width, 20 + height],
   [20, 20 + height], [20, 20]]
@@ -82,24 +82,29 @@ it.each([false, true])('keeps supported seam bends without restoring isolated do
   expect(filterContourTile(filtered, detail)).toBe(filtered)
 })
 
-it('only falls back on empty close views, sharing the worker DEM and keeping the real 25 m contour', async () => {
-  const source = new mlcontour.DemSource({ url: 'synthetic/{z}/{x}/{y}', maxzoom: 15, worker: false })
-  source.manager.fetchAndParseTile = async (_z, tx) => {
-    const data = new Float32Array(128 * 128)
-    for (let i = 0; i < data.length; i++) data[i] = 10 + ((tx - 1) * 128 + i % 128 + .5) * 33 / 128
-    return { width: 128, height: 128, data }
+it('selects the same 425 m line on both sides of a continuous slope with a 400 m line on one side only', async () => {
+  const manager = new mlcontour.LocalDemManager({
+    demUrlPattern: 'fixture/{z}/{x}/{y}', cacheSize: 12, maxzoom: 15, timeoutMs: 2000, encoding: 'terrarium'
+  })
+  const surface = (dx: number) => new mlcontour.HeightTile(256, 256,
+    (x, y) => 390 + .04 * (x + 256 * dx + .5) + .14 * (y + .5))
+  manager.fetchAndParseTile = async (_z, tx, ty) => {
+    const heights = surface(tx - 2)
+    return { width: 256, height: 256, data: Float32Array.from({ length: 256 * 256 },
+      (_, i) => heights.get(i % 256, (ty - 2) * 256 + Math.floor(i / 256))) }
   }
-  const main = source.contourProtocolUrl({ thresholds: contourIntervalsFor('auto') }).replace('{z}/{x}/{y}', '15/1/1')
-  const template = source.contourProtocolUrl({ thresholds: lowReliefIntervals })
-  const { data } = await source.contourProtocolV4({ url: main }, new AbortController())
-  const detail = lowReliefUrl(main, filterContourTile(data), template)
-  expect(detail).toBe(template.replace('{z}/{x}/{y}', '15/1/1'))
-  expect(lowReliefUrl(main.replace('15/1/1', '12/1/1'), filterContourTile(data), template)).toBeUndefined()
-  expect(lowReliefUrl(main, tile([ridge], 50), template)).toBeUndefined()
-  const finer = await source.contourProtocolV4({ url: detail! }, new AbortController())
-  const lines = new VectorTile(new PbfReader(new Uint8Array(filterContourTile(finer.data, true)))).layers.contours
-  expect(lines.length).toBe(1)
-  expect(lines.feature(0).properties.ele).toBe(25)
+  const lines: number[][] = []
+  for (const dx of [0, 1]) {
+    const heights = surface(dx)
+    const { levels, primary } = contourPlan(15, heights)
+    const { arrayBuffer } = await manager.fetchContourTile(15, 2 + dx, 2, { levels }, new AbortController())
+    const data = filterContourTile(arrayBuffer, false, heights, levels[0], primary)
+    const layer = new VectorTile(new PbfReader(new Uint8Array(data))).layers.contours
+    lines.push(Array.from({ length: layer?.length ?? 0 }, (_, i) => Number(layer.feature(i).properties.ele)))
+  }
+  expect(lines[0]).toContain(400)
+  expect(lines[1]).not.toContain(400)
+  expect(lines.every(side => side.includes(425))).toBe(true)
 })
 
 it('never reintroduces tiny rings, thin slivers, short seam fragments or invalid elevations as detail', () => {

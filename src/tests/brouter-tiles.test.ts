@@ -138,8 +138,7 @@ describe('BRouter tile caching', () => {
   })
 
   it('cleans the temporary download when the deadline expires and allows a retry', async () => {
-    const deadline = new AbortController()
-    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal)
+    const schedule = vi.spyOn(globalThis, 'setTimeout')
     const partial = new ReadableStream<Uint8Array>({
       start(controller) { controller.enqueue(tileBytes().subarray(0, headerSize)) }
     })
@@ -150,12 +149,39 @@ describe('BRouter tile caching', () => {
     await vi.waitFor(async () => {
       expect((await readdir(home)).some((name) => name.endsWith('.part'))).toBe(true)
     })
-    const ms = timeout.mock.calls[0][0]
-    expect(ms).toBe(120_000)
-    deadline.abort(new DOMException('deadline expired', 'TimeoutError'))
+    const idle = schedule.mock.calls.find(([, ms]) => ms === 30_000)
+    expect(idle).toBeDefined()
+    ;(idle![0] as () => void)()
     await result
     expect(await readdir(home)).toEqual([])
     expect(await cache.ensure(tileName)).toBe(join(home, tileName))
+  })
+
+  it.each(['same', 'changed', 'bad-offset', 'full', 'weak', 'socket'])('resumes RD5 only with a matching validator and exact byte range (%s)', async mode => {
+    const bytes = tileBytes()
+    const offset = Math.floor(bytes.length / 2)
+    const headers = { 'Accept-Ranges': 'bytes', ETag: mode === 'weak' ? 'W/"A"' : '"A"', 'Content-Length': String(bytes.length) }
+    const prefix = bytes.subarray(0, offset)
+    const body = mode === 'socket' ? new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(prefix)
+        setTimeout(() => controller.error(Object.assign(new Error('socket reset'), { code: 'ECONNRESET' })), 100)
+      }
+    }) : prefix
+    request.mockResolvedValueOnce(new Response(body, { headers }))
+    request.mockResolvedValueOnce(mode === 'full' ? successfulResponse(bytes) : new Response(bytes.subarray(offset), {
+      status: 206, headers: { ETag: mode === 'changed' ? '"B"' : '"A"', 'Content-Length': String(bytes.length - offset),
+        'Content-Range': `bytes ${mode === 'bad-offset' ? 0 : offset}-${bytes.length - 1}/${bytes.length}` }
+    }))
+    const result = new BRouterTileCache(home).ensure(tileName)
+    if (mode === 'same' || mode === 'full' || mode === 'socket') {
+      expect((await readFile(await result)).equals(bytes)).toBe(true)
+    } else {
+      await expect(result).rejects.toThrow()
+      expect(await readdir(home)).toEqual([])
+    }
+    expect(request).toHaveBeenCalledTimes(mode === 'weak' ? 1 : 2)
+    if (mode !== 'weak') expect(request.mock.calls[1][1]?.headers).toMatchObject({ Range: `bytes=${offset}-`, 'If-Range': '"A"' })
   })
 
   it('rejects a corrupt payload, a truncated footer, an incompatible lookup version and an HTTP error', async () => {

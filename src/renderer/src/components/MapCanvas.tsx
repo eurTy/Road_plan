@@ -11,7 +11,6 @@ import React, { useEffect, useRef, useState } from 'react'
 import { X } from 'lucide-react'
 import * as maplibregl from 'maplibre-gl'
 import maplibreWorkerCode from 'maplibre-gl/dist/maplibre-gl-worker.mjs?raw'
-import { lowReliefUrl } from '@shared/contour-quality'
 import TerrainWorker from './terrain.worker?worker&inline'
 import { requestTile, serveTile } from './terrain-channel'
 import { TerraDraw, TerraDrawLineStringMode, TerraDrawPolygonMode } from 'terra-draw'
@@ -42,6 +41,8 @@ import { currentBendLeg, firstFrameStarts, hasEditableBends, interruptLegReview,
 import { prepareBendPreview, prepareWaypointPreview, PreviewQueue, previewFeatures, previewRanges, previewHint as formatPreviewHint } from '@shared/route-preview'
 import { PreviewContext } from './preview-context'
 import { projectBends } from '@shared/route-bends'
+import { roadMatches, matchLabel } from '@shared/waypoint-snap'
+import { sourceNeedsUpdate, sameDisplayLine } from './map-source-data'
 import { prepareLegBend, projectOnCompletedRoute } from '@shared/route-measurements'
 import { MapRouteChoices } from './MapRouteChoices'
 import { routeChoiceAt, draggedPastThreshold, DRAG_THRESHOLD_PX } from './route-hit'
@@ -108,7 +109,7 @@ let demTilesUrl: string | undefined
 let readHeights: ReadHeights | undefined
 
 function checkTerrainRequest(url: string, neighbours: boolean) {
-  if (window.roadplan.offlineRouting || !terrainTileAllowed(url, useAppStore.getState().project?.privacyZones, neighbours)) {
+  if (!terrainTileAllowed(url, useAppStore.getState().project?.privacyZones, neighbours)) {
     throw new DOMException('AbortError', 'AbortError')
   }
 }
@@ -118,13 +119,13 @@ function ensureMapLibreWorker(): void {
   const blob = new Blob([maplibreWorkerCode], { type: 'text/javascript' })
   maplibregl.setWorkerUrl(URL.createObjectURL(blob))
   workerInitialized = true
-  if (window.roadplan.offlineRouting) return
   const worker = new TerrainWorker()
   const send = (url: string, port: MessagePort) => worker.postMessage(url, [port])
   worker.onmessage = serveTile(async (url, controller) => {
     const tile = /^dem-shared:\/\/(\d+\/\d+\/\d+)$/.exec(url)
     if (!tile) throw new Error('地形瓦片地址错误')
     const result = await cachedTerrainTile(url, controller.signal, () => checkTerrainRequest(url, false), async signal => {
+      if (window.roadplan.offlineRouting || !navigator.onLine) throw new Error('无本地地形数据')
       const response = await fetch('https://s3.amazonaws.com/elevation-tiles-prod/terrarium/' + tile[1] + '.png',
         { signal })
       if (!response.ok) throw new Error('地形数据暂不可用')
@@ -140,17 +141,15 @@ function ensureMapLibreWorker(): void {
   }
   demTilesUrl = 'dem-shared://{z}/{x}/{y}'
   readHeights = async (url, signal) => new Float32Array((await load(url + '?heights', signal, false)).data)
+  if (window.roadplan.offlineRouting) {
+    demTilesUrl = undefined
+    return
+  }
   maplibregl.addProtocol('dem-shared', (req, controller) => load(req.url, controller.signal, false))
   // Invalidate derived contours only. Reuse previously downloaded source DEMs.
-  contourTilesUrl = 'dem-contour://{z}/{x}/{y}?surface=5'
-  const detailTemplate = contourTilesUrl + '&detail'
-  maplibregl.addProtocol('dem-contour', async (req, { signal }) => {
-    const read = (url: string) =>
-      cachedTerrainTile(url, signal, () => checkTerrainRequest(url, true), () => load(url, signal, true))
-    const normal = await read(req.url)
-    const detail = lowReliefUrl(req.url, normal.data, detailTemplate)
-    return detail ? read(detail) : normal
-  })
+  contourTilesUrl = 'dem-contour://{z}/{x}/{y}?surface=7'
+  maplibregl.addProtocol('dem-contour', (req, { signal }) =>
+    cachedTerrainTile(req.url, signal, () => checkTerrainRequest(req.url, true), () => load(req.url, signal, true)))
 }
 
 interface MapCanvasProps {
@@ -283,12 +282,12 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
 
   useEffect(() => {
     const zones = project?.privacyZones
-    if (!zones || window.roadplan.offlineRouting || !legs.some(l => l.parts?.some(p => p.source === 'amap-cycling'))) return
+    if (!zones || !legs.some(l => l.parts?.some(p => p.source === 'amap-cycling'))) return
     const controller = new AbortController()
     const refresh = async () => {
       const current = () => !controller.signal.aborted && useAppStore.getState().legs === legs &&
         useAppStore.getState().project?.privacyZones === zones
-      if (!readHeights || !navigator.onLine || !current()) return
+      if (!readHeights || !current()) return
       const profile = await terrainProfile(legs, useAppStore.getState().waypoints, zones, readHeights, controller.signal)
       if (profile && current()) useAppStore.setState({ terrainProfile: { source: legs, zones, legs: profile } })
     }
@@ -372,6 +371,8 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
       terrainButton.textContent = active ? '2D' : '3D'
       terrainButton.title = active ? '俯视（U）' : '开启 3D 地形'
       terrainButton.setAttribute('aria-label', terrainButton.title)
+      if (active) terrainButton.setAttribute('aria-description', '载入地形')
+      else terrainButton.removeAttribute('aria-description')
       terrainButton.setAttribute('aria-pressed', String(active))
       onTerrainChange(active)
     }
@@ -427,7 +428,11 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
         terrainRef.current = mountTerrain(map, {
           dem: demTilesUrl, contours: contourTilesUrl, showContours: terrainContoursRef.current,
           basemap: useAppStore.getState().basemapId, onFailure: unavailable, restorePitch,
-          onReady: () => { meshReady = true; rememberCamera() }
+          onReady: () => { meshReady = true; rememberCamera() },
+          onStatus: status => {
+            terrainButton.title = '俯视（U） · ' + status
+            terrainButton.setAttribute('aria-description', status)
+          }
         })
         terrainLabel(true)
       } catch {
@@ -564,6 +569,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
       const entry = waypointMarkersRef.current.get(id)
       if (entry?.isDragging) entry.marker.setLngLat(map.unproject(event.point.sub(offset)))
     })
+    let bendFrame = 0
     const moveLine = (event: MouseEvent) => {
       const drag = lineDragRef.current
       if (!drag) return
@@ -583,14 +589,18 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
         setCueEditor(null)
         canvas.style.cursor = 'grabbing'
       }
-      const target = cursorWgs(event)
-      const plan = planStoreBend(drag.leg, drag.bend, target, drag.picked, drag.radius)
-      if (!plan) {
-        stopPreviewRequests()
-        clearPreviewLayer()
-        return
-      }
-      previews.move(prepareBendPreview(drag.leg, drag.bend, plan, target), target)
+      cancelAnimationFrame(bendFrame)
+      bendFrame = requestAnimationFrame(() => {
+        if (lineDragRef.current !== drag) return
+        const target = cursorWgs(event)
+        const plan = planStoreBend(drag.leg, drag.bend, target, drag.picked, drag.radius)
+        if (!plan) {
+          stopPreviewRequests()
+          clearPreviewLayer()
+          return
+        }
+        previews.move(prepareBendPreview(drag.leg, drag.bend, plan, target), target)
+      })
     }
     const releaseLine = (event: MouseEvent) => {
       const drag = lineDragRef.current
@@ -791,6 +801,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
       removeDragWatcher()
       mapContainer.removeEventListener('keydown', viewKey)
       controls.forEach(release => release?.())
+      cancelAnimationFrame(bendFrame)
       window.removeEventListener('mousemove', moveLine, true)
       window.removeEventListener('mouseup', releaseLine, true)
       window.removeEventListener('keydown', escapeLine)
@@ -1219,46 +1230,55 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
     const src = map.getSource('planner-route') as maplibregl.GeoJSONSource | undefined
     if (!src) return
 
-    const routeFc: GeoJSON.FeatureCollection = {
-      type: 'FeatureCollection',
-      features: legs.flatMap((leg, legIndex) => {
-        const routeColor = isCyclingMode(leg.mode) ? CYCLING_ROUTE_PALETTE[leg.mode].active : leg.mode === 'ferry' ? '#0891B2' : '#EC4899'
-        // A recalculation may retain audited parts of the previous road geometry.
-        const parts = leg.isPending && leg.parts?.length ? completedRouteParts({ ...leg, isPending: false }) : completedRouteParts(leg)
-        // Grade metadata may split a road into parts. Only break the map line at a real gap or style change.
-        const runs: typeof parts = []
-        for (const part of parts) {
-          const last = runs.at(-1)
-          if (last && last.endIndex === part.startIndex && last.source === part.source &&
-              !last.ferry && !part.ferry && last.profile === part.profile) last.endIndex = part.endIndex
-          else runs.push({ ...part })
-        }
-        return runs.flatMap(({ startIndex, endIndex, ferry, source }): GeoJSON.Feature[] => {
-          if (endIndex <= startIndex) return []
-          const waterStatus = leg.mode === 'ferry' ? 'manual' : source !== 'direct' ? ferry?.bicycle : undefined
-          return [{
-            type: 'Feature',
-            properties: {
-              legIndex, legId: leg.id, startIndex, choiceId: leg.selectedAlternativeId ?? '',
-              mode: leg.mode,
-              color: waterStatus === 'manual' || waterStatus === 'unknown' ? '#647c8b' : waterStatus ? '#087e9c' : routeColor,
-              ...(waterStatus && { waterStatus }),
-              isDirectFallback: false,
-              isPending: Boolean(leg.isPending)
-            },
-            geometry: {
-              type: 'LineString',
-              coordinates: leg.coordinates.slice(startIndex, endIndex + 1).map((c) => [c[0], c[1]])
-            }
-          }]
+    const roadChanged = sourceNeedsUpdate(src, [styleEpoch, activeCrs, ...legs.flatMap(l => [
+      l.id, l.mode, l.selectedAlternativeId, l.coordinates, l.isPending, l.isDirectFallback,
+      l.parts, l.distanceM, l.limitExceededM, l.mergedBreaks, l.viaCoords?.length
+    ])])
+    if (roadChanged) {
+      const routeFc: GeoJSON.FeatureCollection = {
+        type: 'FeatureCollection',
+        features: legs.flatMap((leg, legIndex) => {
+          const routeColor = isCyclingMode(leg.mode) ? CYCLING_ROUTE_PALETTE[leg.mode].active : leg.mode === 'ferry' ? '#0891B2' : '#EC4899'
+          // A recalculation may retain audited parts of the previous road geometry.
+          const parts = leg.isPending && leg.parts?.length ? completedRouteParts({ ...leg, isPending: false }) : completedRouteParts(leg)
+          // Grade metadata may split a road into parts. Only break the map line at a real gap or style change.
+          const runs: typeof parts = []
+          for (const part of parts) {
+            const last = runs.at(-1)
+            if (last && last.endIndex === part.startIndex && last.source === part.source &&
+                !last.ferry && !part.ferry && last.profile === part.profile) last.endIndex = part.endIndex
+            else runs.push({ ...part })
+          }
+          return runs.flatMap(({ startIndex, endIndex, ferry, source }): GeoJSON.Feature[] => {
+            if (endIndex <= startIndex) return []
+            const waterStatus = leg.mode === 'ferry' ? 'manual' : source !== 'direct' ? ferry?.bicycle : undefined
+            return [{
+              type: 'Feature',
+              properties: {
+                legIndex, legId: leg.id, startIndex, choiceId: leg.selectedAlternativeId ?? '',
+                mode: leg.mode,
+                color: waterStatus === 'manual' || waterStatus === 'unknown' ? '#647c8b' : waterStatus ? '#087e9c' : routeColor,
+                ...(waterStatus && { waterStatus }),
+                isDirectFallback: false,
+                isPending: Boolean(leg.isPending)
+              },
+              geometry: {
+                type: 'LineString',
+                coordinates: leg.coordinates.slice(startIndex, endIndex + 1).map((c) => [c[0], c[1]])
+              }
+            }]
+          })
         })
-      })
+      }
+      previewContext.roads = routeFc.features
+      src.setData(transformGeoJSONForDisplay(routeFc, activeCrs))
     }
-    previewContext.roads = routeFc.features
-    src.setData(transformGeoJSONForDisplay(routeFc, activeCrs))
 
     const riskSrc = map.getSource('planner-risks') as maplibregl.GeoJSONSource | undefined
-    if (riskSrc) {
+    if (riskSrc && sourceNeedsUpdate(riskSrc, [styleEpoch, activeCrs, ...riskLegs.flatMap((l, i) =>
+      l.isPending || !l.risks?.length ? [] : [i, l.isDirectFallback, ...l.risks.flatMap(r => [
+        r.kind, r.label, r.access, r.coordinates
+      ])])], sameDisplayLine)) {
       const riskFeatures: GeoJSON.Feature[] = []
       riskLegs.forEach((l, legIdx) => {
         if (l.isPending) return
@@ -1299,6 +1319,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
       }
     }
     map.on('render', onFrame)
+    if (!roadChanged) map.triggerRepaint()
     return () => { map.off('render', onFrame) }
   }, [legs, riskLegs, activeCrs, styleEpoch])
 
@@ -1425,7 +1446,9 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
               manualType: true
             })
           } else {
-            const distM = projectOnCompletedRoute(st.legs, curWp.lon, curWp.lat)?.distanceM ?? 0
+            const wpIndex = st.waypoints.findIndex(w => w.id === curWp.id)
+            const distM = projectOnCompletedRoute(st.legs, curWp.lon, curWp.lat, Math.max(0, wpIndex - 1),
+              wpIndex > 0 ? Number.MAX_SAFE_INTEGER : 0)?.distanceM ?? 0
             const defaultName = curWp.label || ''
             const inferred = inferCueTypeFromText(defaultName)
             setCueEditor({
@@ -1521,6 +1544,40 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
       }
     })
   }, [waypoints, mode, activeCrs, styleEpoch])
+
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || mode !== 'planner') return
+    const pins: { pin: maplibregl.Marker; stop: maplibregl.Marker }[] = []
+    waypoints.forEach((wp, idx) => {
+      const entry = waypointMarkersRef.current.get(wp.id)
+      const matches = roadMatches(legs, wp, idx)
+      if (!entry) return
+      entry.badge.classList.toggle('requested-stop', !!matches.length)
+      entry.wrapper.style.zIndex = matches.length ? '1' : ''
+      for (const { lon, lat, distanceM } of matches) {
+        const el = document.createElement('div')
+        el.className = 'matched-stop'
+        el.title = '接道点 · 偏移 ' + matchLabel(distanceM)
+        const [x, y] = activeCrs === 'GCJ02' ? wgs84ToGcj02Coord([lon, lat]) : [lon, lat]
+        const pin = new maplibregl.Marker({ element: el }).setLngLat([x, y]).addTo(map)
+        pins.push({ pin, stop: entry.marker })
+      }
+    })
+    if (!pins.length) return
+    const syncSpacing = () => {
+      for (const { pin, stop } of pins) {
+        const gap = map.project(pin.getLngLat()).dist(map.project(stop.getLngLat()))
+        pin.getElement().style.visibility = gap < 20 ? 'hidden' : ''
+      }
+    }
+    syncSpacing()
+    map.on('moveend', syncSpacing)
+    return () => {
+      map.off('moveend', syncSpacing)
+      for (const { pin } of pins) pin.remove()
+    }
+  }, [waypoints, legs, mode, activeCrs, styleEpoch])
 
   // Sync CuePoint markers separately so cue edits never recreate draggable waypoint markers
   useEffect(() => {

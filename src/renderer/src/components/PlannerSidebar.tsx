@@ -28,6 +28,7 @@ import {
 import { wgs84ToGcj02Coord } from '@shared/coords'
 import { normalizeWaypointPlace } from '@shared/waypoint-place'
 import { canResolvePlace, exceedsSegmentLimit, hasProhibitedCrossing, navigationExportIssue, resolveRiskDistanceSpan, ROUTE_LEG_LIMIT_MESSAGE } from '@shared/geo'
+import { matchLabel, roadMatches } from '@shared/waypoint-snap'
 import { footprintDraftRuns, measureCompletedRoutes, measuredRiskSpan } from '@shared/route-measurements'
 import { ferryStatus } from '@shared/route-ferry'
 import { canPrepareRoutingCoverage, isCyclingMode, lacksRoutingCoverage } from '@shared/route-choices'
@@ -140,7 +141,8 @@ function LegStrategy({ leg, index }: { leg: RouteLeg; index: number }) {
   const changeStatus = (intended !== current || leg.strategyIssue) ? [LEG_LABELS[current], leg.strategyIssue].filter(Boolean).join('。') : undefined
   return <>
     <div className="relative -ml-1 w-[116px] shrink-0">
-      <select aria-label={`第 ${index + 1} 段骑行策略`} data-leg-mode={leg.mode} value={intended}
+      <select aria-label={`第 ${index + 1} 段骑行策略`} data-leg-mode={leg.mode} data-leg-status={leg.isPending ? 'pending' :
+        leg.routingIssue?.code ?? (leg.isDirectFallback ? 'unresolved' : leg.strategyIssue ? 'unchanged' : 'ready')} value={intended}
         title={changeStatus} aria-description={changeStatus}
         onChange={(event) => void changeMode(index, event.target.value as CyclingStrategy)}
         className="h-6 w-full cursor-pointer appearance-none rounded bg-transparent pl-1 pr-4 text-xs font-medium text-ink hover:bg-hover focus-visible:bg-hover [&>option]:bg-panel">
@@ -343,6 +345,7 @@ export const PlannerSidebar: React.FC = () => {
     return status === 'manual' || status === 'unknown'
   })
   const elevation = terrain ? measureCompletedRoutes(terrain) : measurements
+  const hasElevation = elevation.legs.some(l => l.elevationM > 0)
   const partialElevation = incomplete || elevation.partialElevation
   const elevationLabel = terrain ? (partialElevation ? '部分估算' : '估算') : partialElevation ? '已知' : '累计'
   const displayedRisks = React.useMemo(() => measuredLegs.map((leg, i) => {
@@ -519,13 +522,13 @@ export const PlannerSidebar: React.FC = () => {
           <div>
             <div>{elevationLabel}爬升</div>
             <div data-testid="plan-ascent" data-long={elevation.ascentM >= 10000} className="tabular-nums">
-              {elevation.profiles.length ? <>+{elevation.ascentM} <span className="text-[11px] font-normal text-muted">m</span></> : '—'}
+              {hasElevation ? <>+{elevation.ascentM} <span className="text-[11px] font-normal text-muted">m</span></> : '—'}
             </div>
           </div>
           <div>
             <div>{elevationLabel}下降</div>
             <div data-testid="plan-descent" data-long={elevation.descentM >= 10000} className="tabular-nums">
-              {elevation.profiles.length ? <>{elevation.descentM > 0 && '−'}{elevation.descentM} <span className="text-[11px] font-normal text-muted">m</span></> : '—'}
+              {hasElevation ? <>{elevation.descentM > 0 && '−'}{elevation.descentM} <span className="text-[11px] font-normal text-muted">m</span></> : '—'}
             </div>
           </div>
         </div>
@@ -544,7 +547,7 @@ export const PlannerSidebar: React.FC = () => {
             {strategyScope === 'all' && intendedModes.size > 1 && <span>分段设置</span>}
             {(['all', 'next'] as const).map((scope) => <button type="button" key={scope} data-strategy-scope={scope}
               aria-pressed={strategyScope === scope} onClick={() => setStrategyScope(scope)}
-              className="rounded py-0.5 text-muted hover:text-ink aria-pressed:font-medium aria-pressed:text-ink">
+              className="min-h-6 rounded px-1.5 text-muted hover:text-ink aria-pressed:font-medium aria-pressed:text-ink">
               {scope === 'all' ? '全程' : '下一段'}
             </button>)}
           </div>
@@ -700,6 +703,18 @@ export const PlannerSidebar: React.FC = () => {
                       </button>
                     </div>
                   </div>
+                  {roadMatches(legs, wp, idx).map(match => (
+                    <details key={match.leg} className="ml-6 text-xs text-muted" data-testid={'stop-road-match-' + idx}>
+                      <summary className="cursor-pointer py-1 hover:text-ink">接道偏移 {matchLabel(match.distanceM)}</summary>
+                      <div className="flex gap-1 pb-1">
+                        <button type="button" className="ui-tool" onClick={() => flyToWaypoint(match)}>定位接道点</button>
+                        <button type="button" className="ui-tool" title="点位移到当前路线，可撤销"
+                          onClick={() => void useAppStore.getState().moveWaypoint(idx, match.lon, match.lat)}>采用接道点</button>
+                        <button type="button" className="ui-tool" title="定位后拖动编号重新选点"
+                          onClick={() => { flyToWaypoint(wp); pushToast('拖动地图上的编号重新选点', 'info') }}>重新选点</button>
+                      </div>
+                    </details>
+                  ))}
                   {leg && <div className="stop-detail">
                     {mergeModeOpen && leg.mode !== 'transfer' && <label className="flex items-center gap-1 py-1 text-muted">
                       <input type="checkbox" checked={selectedLegIndices.includes(legIndex)}
@@ -987,8 +1002,11 @@ export const PlannerSidebar: React.FC = () => {
                   className="flex min-w-0 flex-1 items-center gap-1.5 py-1 text-left">
                   <span className="shrink-0 rounded bg-hover px-1.5 py-0.5">{meta.label}</span>
                   {cp.name.trim() && cp.name.trim() !== meta.label && <span className="text-left [overflow-wrap:anywhere]">{cp.name}</span>}
-                  <span className="shrink-0 tabular-nums text-muted">({(cp.distanceM / 1000).toFixed(1)} km)</span>
+                  <span className="shrink-0 tabular-nums text-muted">{cp.detached ? '待定位' : '(' + (cp.distanceM / 1000).toFixed(1) + ' km)'}</span>
                 </button>
+                {cp.detached && <button type="button" className="ui-tool text-xs" disabled={incomplete}
+                  title="当前提示暂不导出，点击后按当前路线重新定位"
+                  onClick={() => useAppStore.getState().updateCuePoint(cp.id, { lon: cp.lon, lat: cp.lat })}>重新关联</button>}
                 <div className="flex">
                   <button type="button"
                     onClick={() => {

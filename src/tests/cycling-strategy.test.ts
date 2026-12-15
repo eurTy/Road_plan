@@ -101,6 +101,8 @@ describe('Cycling strategy decisions relative to the shortest legal road', () =>
     expect(mainRoadSelection(shortest, [{ ...flatter, ascentM: 32 }]).index).toBe(1)
     expect(mainRoadSelection(shortest, [{ ...flatter, ascentM: 33 }]).index).toBe(0)
     expect(mainRoadSelection(shortest, [steeperMain, { ...flatter, elevationSource: 'online' }]))
+      .toEqual({ index: 0, elevationComparable: true })
+    expect(mainRoadSelection(shortest, [{ ...steeperMain, elevationSource: 'online' }]))
       .toEqual({ index: 1, elevationComparable: false })
   })
 

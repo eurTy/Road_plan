@@ -1,5 +1,5 @@
 import type { Coord } from './types'
-import { fastHaversineMeters } from './geodesic'
+import { fastHaversineMeters, longitudeAt } from './geodesic'
 
 export type GradeEdges = ReadonlySet<number> & { protectedEdges?: ReadonlySet<number> }
 
@@ -39,7 +39,7 @@ export function pointAtDistance(line: readonly Coord[], d: Float64Array, start: 
   }
   if (d[end] === at) return line[end]
   const a = line[start], b = line[end], t = (at - d[start]) / (d[end] - d[start])
-  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2]! + (b[2]! - a[2]!) * t]
+  return [longitudeAt(a[0], b[0], t), a[1] + (b[1] - a[1]) * t, a[2]! + (b[2]! - a[2]!) * t]
 }
 
 function extremeSlope(line: readonly Coord[], d: Float64Array, a: number, b: number) {

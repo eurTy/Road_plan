@@ -219,7 +219,7 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
   .brand { gap: 9px; }
   .brand-lockup { display: grid; gap: 2px; text-align: left; }
   .brand-lockup strong { color: var(--color-ink); font-size: 19px; font-weight: 650; letter-spacing: -.03em; line-height: 23px; }
-  .brand-lockup > span { color: var(--color-muted); font-size: 12px; font-weight: 400; letter-spacing: .2em; line-height: 16px; opacity: .88; }
+  .brand-lockup > span { color: var(--color-muted); font-size: 12px; font-weight: 400; letter-spacing: .2em; line-height: 16px; }
   html[data-theme="dark"] .brand-lockup > span { opacity: 1; color: color-mix(in srgb, var(--color-muted) 80%, var(--color-ink)); }
   .brand-icon {
     display: grid;
@@ -282,7 +282,7 @@ select option { color: var(--color-ink); background: var(--color-workspace); }
     text-shadow: 0 1px 2px rgb(2 44 34 / 25%);
     box-shadow: inset 0 1px rgb(255 255 255 / 12%), 0 2px 4px rgb(6 95 70 / 14%);
   }
-  html[data-theme="dark"] :is(.strategy, .export-fit) { --button-fill: #07835e; }
+  :is(.strategy, .ui-primary) { --button-fill: #07835e; }
   .ui-primary:enabled:hover { background: color-mix(in srgb, var(--button-fill, var(--color-accent)) 90%, black); }
   .strategy-scope { @apply mt-1.5 flex items-center gap-1.5 text-[11px] text-muted; }
   .strategy-scope::before { content: ""; @apply h-px flex-1 bg-line; }
@@ -608,4 +608,65 @@ html[data-theme="dark"] .routing-dialog input::placeholder { color: rgb(245 251 
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+.requested-stop {
+  background: var(--color-workspace) !important;
+  color: var(--color-ink);
+  border-color: currentColor;
+}
+.matched-stop {
+  width: 10px;
+  height: 10px;
+  border: 2px solid white;
+  border-radius: 50%;
+  background: #087957;
+  box-shadow: 0 1px 4px #0006;
+  pointer-events: none;
+}
+[data-theme=light] :is(.project-tools .project-action, .search-island > .ui-glass, .elevation-island) {
+  background-image: radial-gradient(ellipse at center, rgb(255 255 255 / 46%) 45%, transparent 100%);
+}
+[data-theme=dark] .mode-switch.ui-segmented { color: var(--color-ink); }
+[data-theme=dark] .mode-switch.ui-segmented > button[aria-pressed=false] { color: #c9d1dc; }
+[data-theme=dark] :is(.project-tools .project-action, .search-island > .ui-glass, .top-down-control, .routing-dialog, .layer-menu, .basemap-options, .elevation-island, .layer-tools > .ui-glass, .maplibregl-ctrl-group) {
+  background-image: radial-gradient(ellipse at center, rgb(8 15 22 / 50%) 38%, transparent 100%);
+  --color-muted: #edf2f6;
+}
+[data-theme=dark] :is(.search-island input, .project-action > span) {
+  color: #fff;
+}
+canvas[role=slider]:focus-visible { outline-offset: -2px; }
+@media (width < 1070px) {
+  .project-tools .project-action { width: var(--tool); padding-inline: 0; }
+  .project-tools :is(.routing-label, .basemap-tool > span) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+@media (width < 920px) {
+  .atlas { --map-left: 64px; }
+  .atlas .workbench { z-index: 28; max-width: calc(100vw - 24px); }
+  .atlas[data-collapsed=false]:not([data-map-fullscreen=true]) :is(.map-bar, .elevation-island) { visibility: hidden; }
+  .atlas .layer-menu { max-height: calc(100vh - var(--title-height) - 40px); }
+  .atlas .layer-tools:has(.layer-menu) { align-items: end; }
+  .atlas .layer-menu { position: absolute; right: calc(var(--tool) + 6px); bottom: -4px; }
+  .atlas .elevation-island { left: 12px; right: 60px; width: min(600px, calc(100% - 88px)); }
+  .atlas .elevation-island[data-open=false] { width: max-content; }
+}
+@media (max-height: 460px), (max-width: 560px) {
+  .atlas { --tool: 34px; --gap: 6px; }
+  .atlas:has(.window-grip) { --map-top: 38px; }
+  .atlas .workbench-head { min-height: 50px; }
+  .atlas .map-bar { gap: 6px; }
+  .atlas .elevation-island { bottom: 22px; }
+  .atlas:has(.search-island > .ui-glass + .ui-glass) .elevation-island { visibility: hidden; }
+  .atlas .elevation-body { height: 100px; }
+  .atlas .layer-menu { max-height: calc(100vh - 112px); }
+  .atlas .map-notices { z-index: 29; }
+  .atlas dialog { max-height: calc(100dvh - 16px); overflow-y: auto; }
 }

@@ -22,10 +22,13 @@ import { assessElevations as prepareTrack, elevationRuns, isValidElevation, poin
 import { ferryStatus } from './route-ferry'
 import { isCyclingMode, lacksRoutingCoverage, ROUTE_LEG_LIMIT_M } from './route-choices'
 
-import { EARTH_RADIUS_M, DEG_TO_RAD, fastHaversineMeters } from './geodesic'
+import { projectLine } from './route-projection'
+import { elevationGain } from './elevation-gain'
+import { EARTH_RADIUS_M, DEG_TO_RAD, fastHaversineMeters, longitudeAt } from './geodesic'
 const RAD_TO_DEG = 180 / Math.PI
 
 export { ROUTE_LEG_LIMIT_M }
+export const ROAD_JOIN_M = 2
 export const ROUTE_LEG_LIMIT_MESSAGE = '单段超过 250 km，建议设置更密集的途经点'
 
 /**
@@ -116,12 +119,13 @@ export function computeGeodesicLengthMeters(coords: Coord[]): number {
 }
 
 /** A marked edge is addressed by its ending point, i.e. i is the edge from i - 1 to i. */
-export function unknownGradeEdges(parts?: readonly RoutePart[]): GradeEdges | undefined {
+export function unknownGradeEdges(parts?: readonly RoutePart[], includeWater = true): GradeEdges | undefined {
   const gaps = new Set<number>(), corrected = new Set<number>()
   for (const part of parts ?? []) {
-    if (!(part.gradeUnknown || part.gradeCorrected) || !Number.isInteger(part.startIndex) || !Number.isInteger(part.endIndex) ||
+    const water = includeWater && part.ferry
+    if (!(part.gradeUnknown || part.gradeCorrected || water) || !Number.isInteger(part.startIndex) || !Number.isInteger(part.endIndex) ||
         part.startIndex < 0 || part.endIndex <= part.startIndex) continue
-    const edges = part.gradeUnknown ? gaps : corrected
+    const edges = part.gradeUnknown || water ? gaps : corrected
     for (let i = part.startIndex + 1; i <= part.endIndex; i++) edges.add(i)
   }
   if (corrected.size) return Object.assign(gaps, { protectedEdges: corrected })
@@ -135,31 +139,7 @@ export function computeElevationGain(coords: readonly Coord[], start = 0, end = 
 }
 
 function sumGain({ line, unknown }: Track, start: number, end: number, gains?: Float64Array) {
-  let ascentM = 0, descentM = 0, rise = 0, first = start
-  const finish = (last: number) => {
-    if (Math.abs(rise) > 1.5) {
-      if (rise > 0) ascentM += rise
-      else descentM -= rise
-      if (gains) {
-        for (let i = first + 1; i <= last; i++) gains[i] = line[i][2]! - line[i - 1][2]!
-      }
-    }
-    rise = 0
-    first = last
-  }
-  for (let i = start + 1; i <= end; i++) {
-    const from = line[i - 1][2], to = line[i][2]
-    if (unknown?.has(i) || from === undefined || to === undefined) {
-      finish(i - 1)
-      first = i
-      continue
-    }
-    const delta = to - from
-    if (rise * delta < 0) finish(i - 1)
-    rise += delta
-  }
-  finish(end)
-  return { ascentM, descentM }
+  return elevationGain(line, unknown, start, end, gains)
 }
 
 export function sampleElevationProfile(coords: readonly Coord[], unknown?: GradeEdges): ElevationSample[] {
@@ -188,8 +168,8 @@ export function computeElevationStats(coords: Coord[], unknown?: GradeEdges) {
   return { ascentM: Math.round(ascentM), descentM: Math.round(descentM), samples: sampleTrack(track) }
 }
 
-export function analyzeElevations(coords: Coord[], unknown?: GradeEdges) {
-  const track = prepareTrack(coords, unknown)
+export function analyzeElevations(coords: Coord[], unknown?: GradeEdges, distances?: Float64Array<ArrayBuffer>) {
+  const track = prepareTrack(coords, unknown, unknown?.protectedEdges, distances)
   const gains = new Float64Array(coords.length)
   const totals = sumGain(track, 0, coords.length - 1, gains)
   return { line: track.line, gradeGaps: track.gradeGaps, gains, ...totals, samples: sampleTrack(track), risks: steepIntervals(track) }
@@ -350,70 +330,17 @@ export function computeDistanceAlongRouteMeters(
   lon: number,
   lat: number
 ): { distanceM: number; snappedLon: number; snappedLat: number; segmentEndIndex: number; fraction: number } {
-  let hasPrev = false
-  let prevLon = 0
-  let prevLat = 0
-  let cumDist = 0
-  let bestDistSq = Infinity
-  let bestCumDistM = 0
-  let bestSnappedLon = lon
-  let bestSnappedLat = lat
-  let segmentEndIndex = 0
-  let fraction = 0
-
-  const cosLat = Math.max(0.1, Math.cos(lat * DEG_TO_RAD))
-
-  for (const leg of legs) {
-    const coords = leg.coordinates
-    for (let i = 0; i < coords.length; i++) {
-      const cLon = coords[i][0]
-      const cLat = coords[i][1]
-      if (!hasPrev) {
-        prevLon = cLon
-        prevLat = cLat
-        hasPrev = true
-        continue
-      }
-      if (prevLon === cLon && prevLat === cLat) continue
-
-      const segLenM = fastHaversineMeters(prevLon, prevLat, cLon, cLat)
-      const abx = (cLon - prevLon) * cosLat
-      const aby = cLat - prevLat
-      const apx = (lon - prevLon) * cosLat
-      const apy = lat - prevLat
-      const abLenSq = abx * abx + aby * aby
-      const t = abLenSq > 0 ? Math.max(0, Math.min(1, (apx * abx + apy * aby) / abLenSq)) : 0
-      const projLon = prevLon + t * (cLon - prevLon)
-      const projLat = prevLat + t * (cLat - prevLat)
-      const dx = (lon - projLon) * cosLat
-      const dy = lat - projLat
-      const dSq = dx * dx + dy * dy
-
-      if (dSq < bestDistSq) {
-        bestDistSq = dSq
-        bestCumDistM = cumDist + segLenM * t
-        bestSnappedLon = projLon
-        bestSnappedLat = projLat
-        segmentEndIndex = i
-        fraction = t
-      }
-
-      cumDist += segLenM
-      prevLon = cLon
-      prevLat = cLat
+  let startM = 0, best = Infinity
+  let hit = { distanceM: 0, snappedLon: lon, snappedLat: lat, segmentEndIndex: 0, fraction: 0 }
+  for (const [index, leg] of legs.entries()) {
+    const { gap, ...candidate } = projectLine(leg.coordinates, lon, lat)
+    if (gap < best) {
+      best = gap
+      hit = { ...candidate, distanceM: Math.round(startM + candidate.distanceM) }
     }
+    if (index + 1 < legs.length) startM += computeGeodesicLengthMeters(leg.coordinates)
   }
-
-  if (!hasPrev) {
-    return { distanceM: 0, snappedLon: lon, snappedLat: lat, segmentEndIndex: 0, fraction: 0 }
-  }
-  return {
-    distanceM: Math.max(0, Math.round(bestCumDistM)),
-    snappedLon: bestSnappedLon,
-    snappedLat: bestSnappedLat,
-    segmentEndIndex,
-    fraction
-  }
+  return hit
 }
 
 export function exceedsSegmentLimit(leg: RouteLeg): boolean {
@@ -486,13 +413,13 @@ export function navigationExportIssue(legs: RouteLeg[]): string | undefined {
     const end = previous.coordinates.at(-1), start = current.coordinates[0]
     if (!end || !start) return '骑行路线缺少路段，请重新算路'
     const distance = fastHaversineMeters(end[0], end[1], start[0], start[1])
-    if (distance > 2) return `第 ${i + 1} 个途经点两侧道路未接通（${Math.round(distance)} 米），请调整点位后重算`
+    if (distance > ROAD_JOIN_M) return `第 ${i + 1} 个途经点两侧道路未接通（${distance < 3 ? (Math.ceil(distance * 100) / 100).toFixed(2) : Math.round(distance)} 米），请调整点位后重算`
   }
   return undefined
 }
 
 export function interpolateRouteCoordinate(start: Coord, end: Coord, fraction: number): Coord {
-  const lon = start[0] + fraction * (end[0] - start[0])
+  const lon = longitudeAt(start[0], end[0], fraction)
   const lat = start[1] + fraction * (end[1] - start[1])
   const startEle = start[2]
   const endEle = end[2]
@@ -543,15 +470,26 @@ function steepIntervals({ line, d, gradeGaps }: Track): RouteRiskSegment[] {
     }
     // The grade varies linearly between events where either end of the window hits a vertex.
     // Intersect with the threshold continuously, without anchoring a sampling grid at the first stop.
-    const events = [d[start], d[end] - width]
-    for (let i = start + 1; i < end; i++) {
-      if (d[i] < d[end] - width) events.push(d[i])
-      if (d[i] > d[start] + width) events.push(d[i] - width)
+    const cursorHeight = () => {
+      let lo = start
+      return (t: number) => {
+        if (t <= d[start]) return line[start][2]!
+        if (t >= d[end]) return line[end][2]!
+        while (lo + 1 < end && d[lo + 1] < t) lo++
+        if (d[lo + 1] === t) return line[lo + 1][2]!
+        const z = line[lo][2]!
+        return z + (line[lo + 1][2]! - z) * ((t - d[lo]) / (d[lo + 1] - d[lo]))
+      }
     }
-    events.sort((a, b) => a - b)
-    const grade = (x: number) => (point(x + width)[2]! - point(x)[2]!) * 100 / width
-    let x = events[0], g = grade(x)
-    for (const y of events.slice(1)) {
+    const left = cursorHeight(), right = cursorHeight()
+    const grade = (t: number) => (right(t + width) - left(t)) * 100 / width
+    const limit = d[end] - width
+    let x = d[start], g = grade(x), u = start + 1, v = start + 1
+    while (v < end && d[v] <= d[start] + width) v++
+    while (x < limit) {
+      const y = Math.min(d[u], d[v] - width, limit)
+      if (u < end && d[u] <= y) u++
+      if (v < end && d[v] - width <= y) v++
       if (y <= x) continue
       const h = grade(y)
       if (Math.max(Math.abs(g), Math.abs(h)) > 35) {
@@ -600,15 +538,16 @@ export function computeRiskKey(
 export function resolveRiskDistanceSpan(
   legs: RouteLeg[],
   legIndex: number,
-  risk: RouteRiskSegment
+  risk: RouteRiskSegment,
+  precedingMeters?: number
 ): { startDistM: number; endDistM: number; midLon: number; midLat: number } {
   const coords = risk.coordinates
   const first = coords[0] ?? [0, 0]
   const last = coords[coords.length - 1] ?? first
   const mid = coords[Math.floor(coords.length / 2)] ?? first
 
-  let legOffsetM = 0
-  for (let i = 0; i < legIndex && i < legs.length; i++) {
+  let legOffsetM = precedingMeters ?? 0
+  for (let i = 0; precedingMeters === undefined && i < legIndex && i < legs.length; i++) {
     legOffsetM += computeGeodesicLengthMeters(legs[i].coordinates)
   }
 
