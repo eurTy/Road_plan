@@ -60,7 +60,7 @@ try {
   if (unpackaged) env.ROADPLAN_HIDDEN_FIXTURE = '1'
   const entry = unpackaged ? [path.resolve('out/main/index.js'), '--roadplan-hidden-fixture'] : []
   app = await electron.launch({ executablePath: path.resolve(exe), env,
-    args: [...entry, `--user-data-dir=${profile}`, '--proxy-server=http://127.0.0.1:1'] })
+    args: [...entry, `--user-data-dir=${profile}`, '--no-geoip', '--proxy-server=http://127.0.0.1:1'] })
   await app.evaluate(({ net, session }, { fakeKey, missingPoints }) => {
     const state = globalThis.integrationFixture = { calls: [], defaultFetches: 0, tiles: {}, line: [], gcjLine: [], publicStatus: 200 }
     const profiles = new Set()
