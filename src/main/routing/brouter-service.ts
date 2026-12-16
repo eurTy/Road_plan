@@ -344,6 +344,26 @@ function mapRouteRows(
   let cursor = 0
   let lost = false
   let complete = true
+  const blocks: [number, number, number, number][] = []
+  const blockSize = 64
+  const outside = (start: number, lon: number, lat: number) => {
+    const index = start / blockSize
+    if (!blocks[index]) {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+      for (let i = start; i < Math.min(start + blockSize, coords.length); i++) {
+        const [x, y] = coords[i]
+        minX = Math.min(minX, x)
+        minY = Math.min(minY, y)
+        maxX = Math.max(maxX, x)
+        maxY = Math.max(maxY, y)
+      }
+      blocks[index] = [minX, minY, maxX, maxY]
+    }
+    const [x0, y0, x1, y1] = blocks[index]
+    if (lat < y0 - .00004 || lat > y1 + .00004) return true
+    const dx = .00004 / Math.cos(lat * Math.PI / 180)
+    return Math.abs(lon) < 180 - dx && (lon < x0 - dx || lon > x1 + dx)
+  }
   for (let r = 1; r < rawMessages.length; r++) {
     const message = rawMessages[r]
     const [rawLon, rawLat, , rawDistance] = Array.isArray(message) ? message : []
@@ -354,8 +374,15 @@ function mapRouteRows(
     let end = -1
     if (Number.isFinite(endLon) && Number.isFinite(endLat)) {
       let closestM = 4
+      // Stay on the first visit. A later return along the same road may have a
+      // closer rounded vertex, but it belongs to a different audit row.
       for (let j = cursor + 1; j < coords.length; j++) {
+        if (end < 0 && j % blockSize === 0 && j - cursor > blockSize && outside(j, endLon, endLat)) {
+          j += blockSize - 1
+          continue
+        }
         const distanceM = fastHaversineMeters(coords[j][0], coords[j][1], endLon, endLat)
+        if (end >= 0 && distanceM > 4) break
         if (distanceM < closestM) {
           end = j
           closestM = distanceM
@@ -383,12 +410,13 @@ function mapRouteRows(
     lost = false
     cursor = end
   }
-  const auditedUntil = coords[cursor]
-  const last = coords.at(-1)!
+  let unaudited = 0
+  for (let i = cursor + 1; i < coords.length && unaudited <= 4; i++) {
+    unaudited += fastHaversineMeters(coords[i - 1][0], coords[i - 1][1], coords[i][0], coords[i][1])
+  }
   return {
     rows,
-    complete: complete && rows.length > 0 &&
-      fastHaversineMeters(auditedUntil[0], auditedUntil[1], last[0], last[1]) <= 4
+    complete: complete && rows.length > 0 && unaudited <= 4
   }
 }
 
@@ -439,7 +467,9 @@ function prepareRouteElevations(rows: (StructureAuditRow | null)[], raw: Coord[]
   }
 
   for (const [index, row] of rows.entries()) {
-    const end = row && row.slice.length >= 2 ? raw.indexOf(row.slice[row.slice.length - 1], cursor + 1) : -1
+    const expected = cursor + (row?.slice.length ?? 0) - 1
+    const tail = row && row.slice.length >= 2 ? row.slice.at(-1) : undefined
+    const end = !tail ? -1 : raw[expected] === tail ? expected : raw.indexOf(tail, cursor + 1)
     const start = end - (row?.slice.length ?? 0) + 1
     const first = row?.slice[0], matched = raw[start]
     const matchesStart = first && matched && (first === matched || start === cursor &&
@@ -620,6 +650,9 @@ function recordFailure(attempt: BRouterAttempt | undefined, error: unknown) {
   attempt.retryAt = retryAt
 }
 
+// A recorded track can cross a protected area between the sampled anchors.
+type RouteInput = RouteComputeOptions & { privateTrack?: true }
+
 interface RouteSearchOptions extends RouteComputeOptions {
   graphScope?: string
   preview?: boolean
@@ -777,7 +810,7 @@ export class BRouterService {
   private readonly uploadedProfiles: OnlineProfileCache
   private readonly transientFailures = new Map<string, number>()
   private lastRecoveryAt = 0
-  private readonly graphResponses = new Map<string, { json: string; expires: number }>()
+  private readonly graphResponses = new Map<string, { data: GeoJSON.FeatureCollection; bytes: number; expires: number }>()
   private graphResponseBytes = 0
   private readonly localMisses = new Map<string, number>()
   private readonly roadCandidates = new Map<string, { expires: number; route: RouteSpanResult }>()
@@ -822,17 +855,18 @@ export class BRouterService {
     this.graphResponses.delete(key)
     if (read && hit.expires > Date.now()) {
       this.graphResponses.set(key, hit)
-      return JSON.parse(hit.json)
+      // extractLineCoords always copies every tuple before a route can mutate it.
+      return hit.data
     }
-    this.graphResponseBytes -= hit.json.length * 2
+    this.graphResponseBytes -= hit.bytes
   }
 
-  private rememberGraph(key: string, data: GeoJSON.FeatureCollection): void {
-    const json = JSON.stringify(data)
-    if (json.length > 2 * 1024 * 1024) return
+  private rememberGraph(key: string, data: GeoJSON.FeatureCollection, chars: number): void {
+    if (!chars || chars > 2 * 1024 * 1024) return
+    const bytes = 4 * chars + 512
     this.graphReply(key, false)
-    this.graphResponses.set(key, { json, expires: Date.now() + 10 * 60_000 })
-    this.graphResponseBytes += json.length * 2
+    this.graphResponses.set(key, { data, bytes, expires: Date.now() + 10 * 60_000 })
+    this.graphResponseBytes += bytes
     while (this.graphResponseBytes > 20 * 1024 * 1024 || this.graphResponses.size > 64) {
       this.graphReply(this.graphResponses.keys().next().value!, false)
     }
@@ -1662,11 +1696,13 @@ export class BRouterService {
         nogos.some(n => fastHaversineMeters(...p, n.lon, n.lat) <= n.radiusM)
       const guides: CorridorGuide[] = []
       for (const window of splits.windows.slice(0, 2)) {
+        if (guides.length && options.onlineBase && (options.publicGraphs?.remaining ?? 0) < 4) break
         const probe = await solve(window.probe, 'cycle-shortest')
+        if (probe.transientFailure && guides.length) break
         if (probe.transientFailure) return { error: probe.warning || '路网探测超时，请稍后重试' }
         if (!auditedGraphRoute(probe)) continue
         const guide = graphGuide(target, window, probe.auditRows!, exclude)
-        if (guide) { guides.push(guide); break }
+        if (guide && guides.every(other => Math.abs(other.along - guide.along) >= 100)) guides.push(guide)
       }
       if (!guides.length) return { error: '未找到同向、连续且远离桥隧的地面路网引导点' }
       const stops = () => {
@@ -1696,7 +1732,7 @@ export class BRouterService {
             const guide = graphGuide(target, window, terrain.auditRows!, exclude)
             if (guide) guides.push(guide)
           }
-          if (guides.length > 1) {
+          if (guides.length + pins.length > points.length) {
             points = stops()
             raw = await solve(points, mode)
           }
@@ -1762,7 +1798,7 @@ export class BRouterService {
   async route(
     waypoints: [number, number][],
     mode: RoutingMode,
-    requestKeyOrOpts?: string | RouteComputeOptions,
+    requestKeyOrOpts?: string | RouteInput,
     _acceptedSegments?: FootprintSegment[],
     privacyZones?: PrivacyZone[] | null,
     onProgress?: (stage: RouteProgressStage, tile?: RoutingTileProgress) => void,
@@ -1792,7 +1828,7 @@ export class BRouterService {
   }
 
   private async solveLeg(
-    waypoints: [number, number][], mode: RoutingMode, input: RouteComputeOptions | undefined,
+    waypoints: [number, number][], mode: RoutingMode, input: RouteInput | undefined,
     privacyZones: PrivacyZone[] | null | undefined,
     onProgress: ((stage: RouteProgressStage, tile?: RoutingTileProgress) => void) | undefined,
     onReview: ((update: RouteReviewUpdate) => void) | undefined,
@@ -1826,9 +1862,10 @@ export class BRouterService {
     }
     const priority = input?.routingPriority ?? 'smart'
     const localOnly = opts.onlineFallback === 'never' || priority === 'local'
-    const privacy = retry?.retainPrivacy || privacyZones === null || waypoints.some((point) => isPrivateWaypoint(point, privacyZones))
+    const privacy = input?.privateTrack || retry?.retainPrivacy || privacyZones === null ||
+      waypoints.some((point) => isPrivateWaypoint(point, privacyZones))
     if (identity && !privacy) opts.graphScope = crypto.createHash('sha256').update(JSON.stringify([
-      identity.projectRevision, privacyZones, input?.nogos, priority
+      identity.projectRevision, identity.legId, privacyZones, input?.nogos, priority
     ])).digest('hex')
     const onlineAllowed = !this.offlineOnly && !privacy && onlineNetworkAvailable()
     const diagnostics: RouteDiagnostics = {
@@ -3753,7 +3790,7 @@ export class BRouterService {
         }
         const cacheKey = replyKey(url)
         const reuse = !!options?.strategyChange && !options.refreshGraph
-        const hit = cacheKey && this.graphReply(cacheKey, reuse)
+        const hit = cacheKey && this.graphReply(cacheKey, !options?.refreshGraph)
         // A definite local graph miss is scoped to this exact query, not to
         // the whole leg. Never suppress a fresh online attempt or a retry.
         const missKey = cacheKey && this.bundled && !options?.onlineAllowed ? cacheKey : undefined
@@ -3780,12 +3817,14 @@ export class BRouterService {
             const signal = AbortSignal.timeout(LOCAL_SOLVE_SECONDS * 1000 + 1500)
             const response = await (this.bundled ? localHttp(url, signal) : fetchWithProxy(url, { signal }))
             if (response.ok) {
-              const json = (await response.json()) as GeoJSON.FeatureCollection
+              const body = await response.text()
+              const json = JSON.parse(body) as GeoJSON.FeatureCollection
               const coords = extractLineCoords(json)
               const result = finishMatched(json, coords, 'local-brouter')
               if (result) {
-                if (cacheKey && !externalSignal?.aborted && this.isResolvedRoute(result) && !result.accessDataMissing) {
-                  this.rememberGraph(cacheKey, json)
+                if (cacheKey && !externalSignal?.aborted && this.isResolvedRoute(result) && !result.accessDataMissing &&
+                    !result.risks?.some(r => r.access === 'prohibited')) {
+                  this.rememberGraph(cacheKey, json, body.length)
                 }
                 if (!isPreview && !options?.preview) await this.tiles?.touch(brouterTileNames(coords.map(([lon, lat]) => [lon, lat])))
                 return result
@@ -3839,6 +3878,7 @@ export class BRouterService {
         const { key, getId } = this.onlineProfile(onlineBase, mode, options?.deadlines?.upload)
         const cachedId = this.uploadedProfiles.get(key)
         let cacheKey: string | undefined
+        let responseChars = 0
         const request = async () => {
           const budget = options?.publicGraphs
           const limitReached = () => {
@@ -3852,7 +3892,7 @@ export class BRouterService {
           const existing = budget?.replies.get(url)
           if (existing) return untilCancelled(existing, externalSignal)
           cacheKey = replyKey(url)
-          const hit = cacheKey && this.graphReply(cacheKey, !!options?.strategyChange && !options.refreshGraph)
+          const hit = cacheKey && this.graphReply(cacheKey, !options?.refreshGraph)
           if (hit) {
             budget?.replies.set(url, Promise.resolve(hit))
             cacheKey = undefined
@@ -3860,7 +3900,10 @@ export class BRouterService {
           }
           if (options?.reserveEndpoints && budget && budget.remaining <= 2) throw new PublicGraphLimit('保留公网接驳额度')
           if (budget && !budget.remaining) limitReached()
-          const reply = this.onlineRequest(onlineBase, url, (body) => JSON.parse(body) as GeoJSON.FeatureCollection,
+          const reply = this.onlineRequest(onlineBase, url, (body) => {
+            responseChars = body.length
+            return JSON.parse(body) as GeoJSON.FeatureCollection
+          },
             budget?.signal ?? externalSignal, undefined, options?.deadlines?.route)
           if (budget) {
             budget.remaining--
@@ -3891,8 +3934,9 @@ export class BRouterService {
           }
         }
         const result = finishMatched(json, coords, 'online-brouter', onlineBase === resolveOnlineBRouterUrl() ? undefined : '已使用备用 BRouter')
-        if (cacheKey && result && !externalSignal?.aborted && this.isResolvedRoute(result) && !result.accessDataMissing) {
-          this.rememberGraph(cacheKey, json)
+        if (cacheKey && result && !externalSignal?.aborted && this.isResolvedRoute(result) && !result.accessDataMissing &&
+            !result.risks?.some(r => r.access === 'prohibited')) {
+          this.rememberGraph(cacheKey, json, responseChars)
         }
         return result ?? unavailable('在线算路结果未覆盖全部途经点')
       }, background, review)

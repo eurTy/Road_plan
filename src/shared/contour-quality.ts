@@ -14,6 +14,7 @@ export function contourIntervalsFor(mode: 'auto' | 200 | 100 | 50) {
   const finest = mode === 'auto' ? 50 : mode
   return {
     10: [200, 200],
+    13: [Math.max(100, finest), 200],
     14: [Math.max(100, finest), 200],
     15: [finest, 200]
   }
@@ -98,16 +99,21 @@ function landforms(surface: Surface, extent: number, detail: boolean, interval?:
     return (path: readonly Vertex[]) => {
       const samples = Math.min(12, path.length)
       let supported = 0, crowded = 0
-      if (secondary) {
-        const mid = path[path.length >> 1]
-        const ix = cell(Math.round(2 * mid.x / extent) * extent / 2)
-        const iy = cell(Math.round(2 * mid.y / extent) * extent / 2)
-        let lo = Infinity, hi = -Infinity
-        for (let y = iy - 16; y <= iy + 16; y += 4) for (let x = ix - 16; x <= ix + 16; x += 4) {
-          const v = heights[y * side + x]
-          if (Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v) }
+      if (secondary && primary) {
+        const fitsRelief = (p: Vertex) => {
+          const ix = cell(Math.round(2 * p.x / extent) * extent / 2)
+          const iy = cell(Math.round(2 * p.y / extent) * extent / 2)
+          let lo = Infinity, hi = -Infinity
+          for (let y = iy - 16; y <= iy + 16; y += 4) for (let x = ix - 16; x <= ix + 16; x += 4) {
+            const v = heights[y * side + x]
+            if (Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v) }
+          }
+          return hi - lo >= 2 && hi - lo <= primary * .55
         }
-        if (primary && hi - lo > primary * .55) return false
+        // Adjacent tiles share the same world-aligned relief test at a clipped end.
+        const first = path[0], last = path[path.length - 1]
+        if ((edge(first, extent) && !fitsRelief(first)) || (edge(last, extent) && !fitsRelief(last)) ||
+            !fitsRelief(path[path.length >> 1])) return false
       }
       for (let n = 0; n < samples; n++) {
         const p = path[Math.floor((n + .5) * path.length / samples)]

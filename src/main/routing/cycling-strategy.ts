@@ -67,8 +67,8 @@ export function cyclingRouteMetrics(route: MeasuredRoute): CyclingRouteMetrics {
     const highway = tags.get('highway'), ferry = tags.get('route') === 'ferry'
     const length = computeGeodesicLengthMeters(row.slice)
     if (highway || ferry) classifiedM += length
-    if (!ferry && (highway === 'trunk' || highway === 'primary')) mainRoadM += length
-    else if (!ferry && highway === 'secondary') secondaryRoadM += length
+    if (!ferry && /^(trunk|primary)(_link)?$/.test(highway ?? '')) mainRoadM += length
+    else if (!ferry && /^secondary(_link)?$/.test(highway ?? '')) secondaryRoadM += length
     if (!ferry) {
       roadAdjustmentM += mainRoadAdjustment(tags, highway, length)
       if (row.nodeTags && /(?:^|\s)highway=traffic_signals(?:\s|$)/.test(row.nodeTags)) roadAdjustmentM += 55
@@ -236,20 +236,21 @@ export function mainRoadSelection(baseline: CyclingRouteMetrics, candidates: Cyc
   }
   const cap = detourBudget(baseline.distanceM)
   const eligible = candidates.flatMap((route, i) => route.distanceM > 0 && route.distanceM <= ROUTE_LEG_LIMIT_M &&
-    route.distanceM - baseline.distanceM <= cap + scoreEpsilon && route.classifiedM + 2 >= route.distanceM &&
-    baseline.classifiedM + 2 >= baseline.distanceM ? [i + 1] : [])
+    route.distanceM - baseline.distanceM <= cap + scoreEpsilon && route.classifiedM + 2 >= route.distanceM ? [i + 1] : [])
   const gains = [0, ...candidates.map((route) => comparableAscentSaving(baseline, route))]
   const known = eligible.filter(i => gains[i] !== undefined)
-  const better = (index: number, i: number, weight: number) => {
-    const costDiff = weightedRoadDistance(pool[i]) - weightedRoadDistance(pool[index]) -
-      weight * ((gains[i] ?? 0) - (gains[index] ?? 0))
+  // Keep one scoring basis for the entire comparison. A missing elevation
+  // must not erase the ascent advantage of an already compared route.
+  const ranked = known.length ? known : eligible
+  const score = (i: number) => weightedRoadDistance(pool[i]) - (known.length ? 8 * gains[i]! : 0)
+  const better = (index: number, i: number) => {
+    const costDiff = score(i) - score(index)
     const distanceDiff = pool[i].distanceM - pool[index].distanceM
     return costDiff < -scoreEpsilon || Math.abs(costDiff) <= scoreEpsilon &&
       (distanceDiff < -scoreEpsilon || Math.abs(distanceDiff) <= scoreEpsilon && pool[i].continuityM > pool[index].continuityM)
   }
-  let index = 0
-  for (const i of known) if (better(index, i, 8)) index = i
-  for (const i of eligible) if (gains[i] === undefined && better(index, i, 0)) index = i
+  let index = baseline.classifiedM + 2 >= baseline.distanceM ? 0 : ranked[0] ?? 0
+  for (const i of ranked) if (better(index, i)) index = i
   const elevationComparable = index === 0
     ? (eligible.length ? known.length > 0 : comparableAscentSaving(baseline, baseline) !== undefined)
     : gains[index] !== undefined

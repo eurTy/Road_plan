@@ -53,6 +53,35 @@ describe('online BRouter and bundled fallback', () => {
     await rm(directory, { recursive: true, force: true })
   })
 
+  it.each([true, false])('isolates private draft spans even with no private anchor and local coverage=%s', async covered => {
+    const anchors: [number, number][] = [[118, 24.45], [118.01, 24.45]]
+    const network = vi.spyOn(net, 'fetchWithProxy').mockRejectedValue(new Error('unexpected external request'))
+    vi.spyOn(net, 'onlineNetworkAvailable').mockReturnValue(true)
+    vi.spyOn(BRouterTileCache.prototype, 'has').mockResolvedValue(covered)
+    const download = vi.spyOn(BRouterTileCache.prototype, 'ensure').mockRejectedValue(new Error('unexpected download'))
+    const local = vi.spyOn(localRuntime, 'localHttp').mockImplementation(async url => {
+      expect(new URL(url).hostname).toBe('127.0.0.1')
+      const json = await road().json()
+      const feature = json.features[0]
+      feature.geometry.coordinates = anchors.map(p => [...p, 50])
+      feature.properties.messages[1].splice(0, 2, 118010000, 24450000)
+      return Response.json(json)
+    })
+    const result = await service.route(anchors, 'cycle-shortest', {
+      onlineFallback: 'never', privateTrack: true, amapReviewKey: 'test'
+    }, undefined, [])
+    expect(result.diagnostics).toMatchObject({ policy: 'privacy', attempts: [] })
+    expect(network).not.toHaveBeenCalled()
+    expect(download).not.toHaveBeenCalled()
+    if (covered) {
+      expect(local).toHaveBeenCalled()
+      expect(result.source).toBe('local-brouter')
+    } else {
+      expect(local).not.toHaveBeenCalled()
+      expect(result.routingIssue?.code).toBe('outside-coverage')
+    }
+  })
+
   it('re-solves a verified returning spur only for a drag pin, keeping deliberate stops and the shared online budget', async () => {
     const tip: [number, number] = [9.005, 49.602]
     const visits = [points[0], tip, points[1]]
@@ -163,7 +192,11 @@ describe('online BRouter and bundled fallback', () => {
     await route('cycle-low-climb', { ...change, reviewContext: { ...args.reviewContext, projectRevision: 3 } })
     expect(queries).toHaveLength(9)
     await route('cycle-main', args)
+    expect(queries).toHaveLength(9)
+    await route('cycle-main', { ...args, refreshGraph: true })
     expect(queries).toHaveLength(11)
+    await route('cycle-main', { ...args, reviewContext: { ...args.reviewContext, legId: 'other-leg' } })
+    expect(queries).toHaveLength(13)
     expect(graph.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(engine === 'online' ? 2 : 0)
   })
 

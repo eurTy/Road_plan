@@ -4,16 +4,24 @@ import { isCyclingMode } from '@shared/route-choices'
 import type { Coord, PrivacyZone, RouteLeg, RouteWaypoint } from '@shared/types'
 import { terrainTileAllowed } from './terrain-view'
 
-type Sample = { leg: number; index: number; x: number; y: number }
+type Sample = { leg: number; index: number; base?: number; delta: number; remaining: number }
+type Pixel = { sample: Sample; offset: number; weight: number }
 export type ReadHeights = (url: string, signal: AbortSignal) => Promise<Float32Array>
 
 // Terrarium pixels are cell centres. Z12 gives ~38 m at the equator.
-function height(tile: Float32Array, x: number, y: number) {
-  const u = Math.max(0, Math.min(255, x * 256 - .5)), v = Math.max(0, Math.min(255, y * 256 - .5))
-  const i = Math.min(254, Math.floor(u)), j = Math.min(254, Math.floor(v)), k = j * 256 + i
-  const a = tile[k], b = tile[k + 1], c = tile[k + 256], d = tile[k + 257]
-  if (![a, b, c, d].every(isValidElevation)) return
-  return (a + (b - a) * (u - i)) * (1 - v + j) + (c + (d - c) * (u - i)) * (v - j)
+function samplePixels(lon: number, lat: number) {
+  const size = 4096 * 256
+  const u = (lon + 180) / 360 * size - .5
+  const v = Math.min(size - 1, Math.max(0, (1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) * size / 2 - .5))
+  const left = Math.floor(u), top = Math.floor(v)
+  const pixels: { key: string; offset: number; weight: number }[] = []
+  for (let j = top; j <= top + 1; j++) for (let i = left; i <= left + 1; i++) {
+    const weight = (1 - Math.abs(u - i)) * (1 - Math.abs(v - j))
+    if (weight <= 0) continue
+    const x = (i + size) % size
+    pixels.push({ key: 'dem-shared://12/' + (x >> 8) + '/' + (j >> 8), offset: (j % 256) * 256 + x % 256, weight })
+  }
+  return pixels
 }
 
 const estimated = new WeakSet<Coord>()
@@ -63,18 +71,24 @@ export async function terrainProfile(
   read: ReadHeights, signal: AbortSignal
 ): Promise<RouteLeg[] | undefined> {
   if (!zones || signal.aborted || !legs.some(l => l.parts?.some(p => p.source === 'amap-cycling'))) return
-  if (zones.length && (stops.some(p => !canResolvePlace([p.lon, p.lat], zones)) ||
-    legs.some(l => l.viaCoords?.some(p => !canResolvePlace(p, zones))))) return
-  const requests = new Map<string, Sample[]>()
+  const requests = new Map<string, Pixel[]>()
+  const allowed = new Map<string, boolean>()
+  const permitted = (key: string) => {
+    if (!allowed.has(key)) allowed.set(key, terrainTileAllowed(key, zones, false))
+    return allowed.get(key)
+  }
+  const protectedLeg = (l: RouteLeg) => zones.length && (
+    [stops[l.fromIndex], stops[l.toIndex]].some(p => p && !canResolvePlace([p.lon, p.lat], zones)) ||
+    l.viaCoords?.some(p => !canResolvePlace(p, zones)))
   let remaining = 32768
   const views = legs.map(l => {
-    if (remaining <= 0 || !isCyclingMode(l.mode)) return l
+    if (remaining <= 0 || !isCyclingMode(l.mode) || protectedLeg(l)) return l
     const view = resample(l, Math.min(8192, remaining))
     remaining -= view.coordinates.length - l.coordinates.length
     return view
   })
   for (const [leg, l] of views.entries()) {
-    if (!isCyclingMode(l.mode)) continue
+    if (!isCyclingMode(l.mode) || protectedLeg(l)) continue
     const parts = completedRouteParts(l)
     const eligible = new Set<number>()
     for (const p of parts) {
@@ -91,16 +105,15 @@ export async function terrainProfile(
     }
     for (const index of eligible) {
       const [lon, lat] = l.coordinates[index]
-      if (!canResolvePlace([lon, lat], zones) || Math.abs(lat) > 85.05112878) return
-      const u = (lon + 180) / 360 * 4096, v = (1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) * 2048
-      const x = Math.min(4095, Math.floor(u)), y = Math.max(0, Math.min(4095, Math.floor(v)))
-      const key = 'dem-shared://12/' + x + '/' + y
-      let group = requests.get(key)
-      if (!group) {
-        if (!terrainTileAllowed(key, zones, false)) return
-        requests.set(key, group = [])
+      if (!canResolvePlace([lon, lat], zones) || Math.abs(lat) > 85.05112878) continue
+      const pixels = samplePixels(lon, lat)
+      if (!pixels.every(p => permitted(p.key))) continue
+      const sample: Sample = { leg, index, remaining: pixels.length, delta: 0 }
+      for (const { key, offset, weight } of pixels) {
+        let group = requests.get(key)
+        if (!group) requests.set(key, group = [])
+        group.push({ sample, offset, weight })
       }
-      group.push({ leg, index, x: u - x, y: v - y })
     }
   }
   if (!requests.size) return
@@ -111,12 +124,15 @@ export async function terrainProfile(
       let tile: Float32Array
       try { tile = await read(key, signal) } catch { continue }
       if (tile.length !== 256 * 256 || signal.aborted) continue
-      for (const { leg, index, x, y } of samples) {
-        const z = height(tile, x, y)
-        if (z === undefined) continue
+      for (const { sample, offset, weight } of samples) {
+        if (!isValidElevation(tile[offset])) continue
+        sample.base ??= tile[offset]
+        sample.delta += (tile[offset] - sample.base) * weight
+        if (--sample.remaining) continue
+        const { leg, index } = sample
         if (legs[leg] === result[leg]) result[leg] = { ...views[leg], coordinates: views[leg].coordinates.slice() }
         const line = result[leg].coordinates
-        line[index] = [line[index][0], line[index][1], z]
+        line[index] = [line[index][0], line[index][1], sample.base + sample.delta]
         estimated.add(line[index])
       }
     }

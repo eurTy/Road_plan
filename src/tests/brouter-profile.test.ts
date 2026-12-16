@@ -73,6 +73,15 @@ afterEach(() => {
   vi.unstubAllEnvs()
 })
 
+it('keeps a prohibited bridge on the outbound leg when a later return is a closer coordinate match', async () => {
+  const coords: Coord[] = [[9, 49, 0], [9.01, 49.00001, 0], [9.02, 49, 0], [9.01, 49, 0], [9, 49, 0]]
+  const gj = await routeResponse(coords, i => i === 1
+    ? 'highway=primary bridge=yes bicycle=no' : 'highway=secondary').json()
+  gj.features[0].properties.messages[1][1] = 49000000
+  const { risks } = auditRouteRisks(gj, coords)
+  expect(risks.some(r => r.access === 'prohibited' && r.kind === 'bridge')).toBe(true)
+})
+
 describe('BRouter China Cycling Profiles, Risk Auditor, Profile Migration & Nogo Blacklist', () => {
   const profilesDir = path.resolve(process.cwd(), 'resources', 'profiles')
 

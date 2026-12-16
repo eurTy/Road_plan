@@ -2,7 +2,7 @@ import type { Map as MapLibreMap } from 'maplibre-gl'
 import { afterEach, expect, it, vi } from 'vitest'
 import { mountTerrain, saveCamera, savedCamera, terrainRestriction, terrainTileAllowed } from '../renderer/src/components/terrain-view'
 import { cachedTerrainTile, reusableTile } from '../renderer/src/components/terrain-cache'
-import { requestTile, serveTile } from '../renderer/src/components/terrain-channel'
+import { requestTile, serveTile, shadeDependencies } from '../renderer/src/components/terrain-channel'
 import { attachMapProgress, tileProgress } from '../renderer/src/components/map-tile-progress'
 import type { PrivacyZone, RouteLeg } from '../shared/types'
 
@@ -236,6 +236,45 @@ it('propagates cancelled terrain requests to the worker and skips pre-cancelled 
   await vi.waitFor(() => expect(aborted).toHaveBeenCalledOnce())
   await expect(requestTile(post, 'dem', stop.signal)).rejects.toMatchObject({ name: 'AbortError' })
   expect(post).toHaveBeenCalledOnce()
+})
+
+it('invalidates only provisional shading waiting for the DEM that actually arrived', () => {
+  const pending = shadeDependencies()
+  const a = { z: 12, x: 1, y: 3 }, b = { z: 12, x: 3, y: 3 }
+  pending.record('left', a, ['center'])
+  pending.record('right', b, ['center', 'above'])
+  expect(pending.available('unrelated')).toEqual([])
+  expect(pending.available('center')).toEqual([a, b])
+  expect(pending.available('center')).toEqual([])
+  pending.record('right', b, ['above'])
+  pending.record('right', b, [])
+  expect(pending.available('above')).toEqual([])
+})
+
+it('coalesces shade refreshes after the first frame and removes the worker listener on exit', () => {
+  vi.useFakeTimers()
+  const { map, on, options } = fakeTerrainMap()
+  const worker = new EventTarget() as Worker
+  const ready = vi.fn(() => false), refreshTiles = vi.fn()
+  Object.assign(map, { isSourceLoaded: ready, refreshTiles })
+  const view = mountTerrain(map, { ...options, worker })
+  const idle = on.mock.calls.find(([event]) => event === 'idle')![1]
+  const tile = { z: 12, x: 1, y: 3 }
+  const notify = () => worker.dispatchEvent(new MessageEvent('message', { data: { refreshShades: [tile] } }))
+  worker.dispatchEvent(new MessageEvent('message', { data: 'dem-shared://12/1/3' }))
+  notify()
+  notify()
+  vi.advanceTimersByTime(150)
+  expect(refreshTiles).not.toHaveBeenCalled()
+  ready.mockReturnValue(true)
+  idle()
+  idle()
+  expect(refreshTiles).toHaveBeenCalledExactlyOnceWith('terrain-shade', [tile])
+  notify()
+  view.destroy()
+  notify()
+  vi.advanceTimersByTime(500)
+  expect(refreshTiles).toHaveBeenCalledTimes(1)
 })
 
 it('uses one terrain surface, suppresses duplicate isolines and restores the previous 2D settings', () => {

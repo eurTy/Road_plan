@@ -1,5 +1,6 @@
 import { VectorTile } from '@mapbox/vector-tile'
 import { PbfReader } from 'pbf'
+import { geojsonRbush, lineString } from '@turf/turf'
 import { bearingRadians, computeDistanceAlongRouteMeters, fastHaversineMeters, interpolateRouteCoordinate, pointToSegmentMeters } from '../../shared/geo'
 import type { Coord } from '../../shared/types'
 import { fetchWithProxy } from './net-fetch'
@@ -152,9 +153,30 @@ export class NationalRoadTiles implements NationalRoadSource {
   }
 }
 
+function buildRoadIndex(lines: NationalRoadLine[]) {
+  const tree = geojsonRbush<GeoJSON.LineString, { line: number; start: number }>()
+  const features = []
+  for (const [line, { coordinates }] of lines.entries()) {
+    for (let start = 0; start < coordinates.length - 1; start += 16) {
+      features.push(lineString(coordinates.slice(start, start + 17), { line, start }))
+    }
+  }
+  return tree.load(features)
+}
+
+const roadIndexes = new WeakMap<NationalRoadLine[], ReturnType<typeof buildRoadIndex>>()
+
 function isNearRoad(point: Coord, lines: NationalRoadLine[], toleranceM: number, heading?: number): boolean {
-  for (const { coordinates } of lines) {
-    for (let i = 1; i < coordinates.length; i++) {
+  let tree = roadIndexes.get(lines)
+  if (!tree) {
+    tree = buildRoadIndex(lines)
+    roadIndexes.set(lines, tree)
+  }
+  const [x, y] = point
+  const dy = toleranceM / 110000, dx = dy / Math.cos(y * Math.PI / 180)
+  for (const { properties: { line, start } } of tree.search([x - dx, y - dy, x + dx, y + dy]).features) {
+    const { coordinates } = lines[line]
+    for (let i = start + 1; i <= start + 16 && i < coordinates.length; i++) {
       const a = coordinates[i - 1]
       const b = coordinates[i]
       if (pointToSegmentMeters(point[0], point[1], a[0], a[1], b[0], b[1]) > toleranceM) continue

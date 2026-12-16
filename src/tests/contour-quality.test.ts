@@ -227,7 +227,7 @@ it.each([
     return { width: 128, height: 128, data }
   }
   const template = source.contourProtocolUrl({ thresholds: contourIntervalsFor(mode) })
-  for (const [z, step] of [[10, 200], [13, 200], [14, mid], [15, near]]) {
+  for (const [z, step] of [[10, 200], [11, 200], [12, 200], [13, mid], [14, mid], [15, near]]) {
     const url = template.replace('{z}/{x}/{y}', `${z}/1/1`)
     const { data } = await source.contourProtocolV4({ url }, new AbortController())
     const layer = new VectorTile(new PbfReader(new Uint8Array(filterContourTile(data)))).layers.contours

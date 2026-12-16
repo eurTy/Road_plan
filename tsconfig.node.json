@@ -33,6 +33,8 @@
     "src/renderer/src/components/terrain-channel.ts",
     "src/renderer/src/components/map-tile-progress.ts",
     "src/renderer/src/components/map-source-data.ts",
+    "src/renderer/src/components/footprint-layers.ts",
+    "src/renderer/src/components/map-viewport.ts",
     "src/renderer/src/components/preview-context.ts",
     "src/renderer/src/components/elevation-profile.ts",
     "src/tests/**/*"

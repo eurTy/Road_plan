@@ -27,10 +27,58 @@ interface AmapResponse {
 }
 type BicycleReply = { status: number; data: AmapResponse | null; code: string; limited: boolean }
 type Ends = ReturnType<typeof reviewEndpoints>
+type SharedQuery = { pair: string; reply: Promise<BicycleReply>; controller: AbortController; readers: number; done: boolean }
 export class CyclingQueryCache {
-  readonly exact = new Map<string, Promise<BicycleReply>>()
-  readonly corridors: { ends: Ends; window: ReviewWindow; reply: Promise<BicycleReply> }[] = []
+  private readonly exact = new Map<string, SharedQuery>()
+  private readonly corridors = new Map<SharedQuery, { ends: Ends; window: ReviewWindow }>()
   constructor(readonly timings?: RouteTimings) {}
+
+  async query(pair: string, ends: Ends, window: ReviewWindow | undefined, signal: AbortSignal,
+    request: (shared: AbortSignal) => Promise<BicycleReply>) {
+    signal.throwIfAborted()
+    let item = this.exact.get(pair)
+    if (!item && window?.crossing) {
+      for (const [candidate, nearby] of this.corridors) {
+        if (nearby.ends.every((p, i) => gap(p, ends[i]) <= 15) && sameReviewCorridor(nearby.window, window)) {
+          item = candidate
+          break
+        }
+      }
+    }
+    if (!item) {
+      const controller = new AbortController()
+      const query = { pair, controller, readers: 0, done: false, reply: request(controller.signal) }
+      this.exact.set(pair, query)
+      if (window?.crossing) this.corridors.set(query, { ends, window })
+      // This cache lives for one solve. Do not repeatedly hit a provider returning
+      // 429/503 for the same crossing. A rejected or cancelled promise is never reused.
+      void query.reply.then(() => { query.done = true }, () => this.drop(query))
+      item = query
+    } else if (this.timings) this.timings.amapReuses++
+    const entry = item
+    entry.readers++
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      if (--entry.readers === 0 && !entry.done) {
+        this.drop(entry)
+        entry.controller.abort()
+      }
+    }
+    signal.addEventListener('abort', release, { once: true })
+    try {
+      return await untilCancelled(entry.reply, signal)
+    } finally {
+      signal.removeEventListener('abort', release)
+      release()
+    }
+  }
+
+  private drop(query: SharedQuery) {
+    this.corridors.delete(query)
+    if (this.exact.get(query.pair) === query) this.exact.delete(query.pair)
+  }
 }
 
 // Sharing applies only to the raw response. The graph checks every connection again.
@@ -239,18 +287,12 @@ export async function queryAmapCyclingPaths(ends: ReturnType<typeof reviewEndpoi
     const { cache, window } = settings
     const pair = JSON.stringify([origin, destination, window?.reason, window?.kind, window?.roadEvidence, window?.waypointSpan])
     const priority = !window ? 2 : window.crossing && !settings.optional ? 1 : 0
-    let pending = cache?.exact.get(pair)
-    if (!pending && window?.crossing) {
-      pending = cache?.corridors.find(item => item.ends.every((p, i) => gap(p, ends[i]) <= 15) &&
-        sameReviewCorridor(item.window, window))?.reply
+    const query = async (shared: AbortSignal) => {
+      const request = () => requestBicycleRoute(params, shared, priority, cache?.timings)
+      const first = await request()
+      return first.limited ? request() : first
     }
-    if (!pending) {
-      const request = () => requestBicycleRoute(params, signal, priority, cache?.timings)
-      pending = request().then(reply => reply.limited ? request() : reply)
-      cache?.exact.set(pair, pending)
-      if (window?.crossing) cache?.corridors.push({ ends, window, reply: pending })
-    } else if (cache?.timings) cache.timings.amapReuses++
-    const reply = await untilCancelled(pending, signal)
+    const reply = await (cache ? cache.query(pair, ends, window, signal, query) : query(signal))
     signal.throwIfAborted()
     const { data, code, limited, status } = reply
     if (limited) return { failure: { status: 'rate-limited', detail: '高德请求频率受限，可稍后重新核对' } }

@@ -11,6 +11,19 @@ function road(distanceM: number, override: Partial<Metrics> = {}): Metrics {
 }
 
 describe('Cycling strategy decisions relative to the shortest legal road', () => {
+  it.each(['primary', 'secondary', 'trunk'])('counts %s ramps in the same class as their parent roads', type => {
+    const coordinates: Coord[] = [[36, 0, 1], [36, .01, 1]]
+    const metrics = (name: string) => cyclingRouteMetrics({ source: 'local-brouter', coordinates, ascentM: 0,
+      auditRows: [{ tags: 'highway=' + name, slice: coordinates, distM: 1112 }] })
+    const { mainRoadM, secondaryRoadM, roadAdjustmentM } = metrics(type)
+    expect(mainRoadM + secondaryRoadM).toBeGreaterThan(1100)
+    expect(metrics(type + '_link')).toMatchObject({ mainRoadM, secondaryRoadM, roadAdjustmentM })
+  })
+  it('can replace an incompletely classified baseline only with a complete legal option inside the budget', () => {
+    const baseline = road(10000, { classifiedM: 2000 })
+    expect(mainRoadSelection(baseline, [road(10010, { classifiedM: 9000 }), road(10200)]).index).toBe(2)
+    expect(mainRoadSelection(baseline, [road(18000)]).index).toBe(0)
+  })
   it('only prioritizes a distance-constrained comparison when the absolute leg limit binds', () => {
     for (const distance of [18000, 51000, 140000, 230000, 250000, 260000]) expect(mainRoadBudgetClipped(distance)).toBe(false)
     expect(mainRoadBudgetClipped(240000)).toBe(true)
@@ -104,6 +117,29 @@ describe('Cycling strategy decisions relative to the shortest legal road', () =>
       .toEqual({ index: 0, elevationComparable: true })
     expect(mainRoadSelection(shortest, [{ ...steeperMain, elevationSource: 'online' }]))
       .toEqual({ index: 1, elevationComparable: false })
+  })
+
+  it('never discards a comparable ascent saving in a second road-only comparison', () => {
+    const base = road(10000, { mainRoadM: 5000, ascentM: 500 })
+    const flat = road(10200, { mainRoadM: 6000, ascentM: 100 })
+    const missing = road(10150, { mainRoadM: 6000, ascentM: undefined })
+    expect([base, flat, missing].map(weightedRoadDistance)).toEqual([9500, 9600, 9550])
+    expect(mainRoadSelection(base, [flat])).toEqual({ index: 1, elevationComparable: true })
+    expect(mainRoadSelection(base, [missing])).toEqual({ index: 0, elevationComparable: false })
+    for (const candidates of [[flat, missing], [missing, flat]]) {
+      expect(mainRoadSelection(base, candidates)).toEqual({ index: candidates.indexOf(flat) + 1, elevationComparable: true })
+    }
+  })
+
+  it('uses road costs only when all eligible alternatives are incomparable, excluding over-budget evidence', () => {
+    const base = road(10000, { mainRoadM: 5000 })
+    const unknown = road(10100, { mainRoadM: 8000, ascentM: undefined })
+    const offGraph = road(10200, { mainRoadM: 8500, elevationSource: 'other' })
+    const tooFar = road(10801, { ascentM: 0 })
+    const known = road(10300, { mainRoadM: 3000, ascentM: 720 })
+    expect(mainRoadSelection(base, [unknown, offGraph, tooFar])).toEqual({ index: 1, elevationComparable: false })
+    expect(mainRoadSelection(base, [unknown, offGraph, known])).toEqual({ index: 0, elevationComparable: true })
+    expect(mainRoadSelection({ ...base, classifiedM: 10 }, [unknown, known])).toEqual({ index: 2, elevationComparable: true })
   })
 
   it('keeps earlier physical-road bonuses from overriding the updated on-road quality and signal weights', () => {

@@ -6,6 +6,17 @@ import type { Coord, RouteLeg } from '../shared/types'
 
 const at = (m: number, z: number): Coord => [m * 180 / (6371008.8 * Math.PI), 0, z]
 const series = (values: number[], step = 50) => values.map((z, i) => at(i * step, z))
+
+it('clips an extreme window at the crossing without losing the adjacent sustained slope in either direction', () => {
+  const line = [at(0, 0), at(185, 16.65), at(285, 56.65), at(385, 96.65)]
+  const up = detectSteepGradeRisks(line), down = detectSteepGradeRisks([...line].reverse())
+  expect(up).toHaveLength(1)
+  expect(up[0].distanceM).toBeGreaterThan(200)
+  expect(up[0].maxGradePct).toBe(35)
+  expect(down[0].distanceM).toBe(up[0].distanceM)
+  expect(down[0].averageGradePct).toBe(up[0].averageGradePct)
+  expect(detectSteepGradeRisks(series([0, 20, 40, 60, 80, 100]))).toEqual([])
+})
 const leg = (coordinates: Coord[], index = 0): RouteLeg => ({
   id: String(index), mode: 'cycle-main', fromIndex: index, toIndex: index + 1, coordinates,
   distanceM: Math.round(computeGeodesicLengthMeters(coordinates)), ascentM: 999, descentM: 999

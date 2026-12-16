@@ -102,9 +102,9 @@ describe('exported road elevations', () => {
     const { gpx, fit, lap } = readExports(plan)
     expect(gpx).toEqual([undefined, 42, 47, 46])
     expect(fit).toEqual(gpx)
-    expect(lap).toMatchObject({ totalAscent: 4, totalDescent: 0 })
+    expect(lap).toMatchObject({ totalAscent: 5, totalDescent: 0 })
     const reversed = route([...plan.legs[1].coordinates].reverse())
-    expect(readExports(reversed).lap).toMatchObject({ totalAscent: 0, totalDescent: 4 })
+    expect(readExports(reversed).lap).toMatchObject({ totalAscent: 0, totalDescent: 5 })
   })
 
   it('respects verified merged boundaries over 250 km without weakening the navigation limit', () => {

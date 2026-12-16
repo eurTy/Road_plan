@@ -29,6 +29,7 @@ import { wgs84ToGcj02Coord } from '@shared/coords'
 import { normalizeWaypointPlace } from '@shared/waypoint-place'
 import { canResolvePlace, exceedsSegmentLimit, hasProhibitedCrossing, navigationExportIssue, resolveRiskDistanceSpan, ROUTE_LEG_LIMIT_MESSAGE } from '@shared/geo'
 import { matchLabel, roadMatches, routedWaypoint } from '@shared/waypoint-snap'
+import { matchDetailsId, matchLevel, showRoadMatch } from './map-viewport'
 import { footprintDraftRuns, measureCompletedRoutes, measuredRiskSpan } from '@shared/route-measurements'
 import { ferryStatus } from '@shared/route-ferry'
 import { canPrepareRoutingCoverage, isCyclingMode, lacksRoutingCoverage } from '@shared/route-choices'
@@ -707,10 +708,15 @@ export const PlannerSidebar: React.FC = () => {
                     </div>
                   </div>
                   {roadMatches(legs, wp, idx).map(match => (
-                    <details key={match.leg} className="ml-6 text-xs text-muted" data-testid={'stop-road-match-' + idx}>
-                      <summary className="cursor-pointer py-1 hover:text-ink">接道偏移 {matchLabel(match.distanceM)}</summary>
+                    <details key={match.leg} id={matchDetailsId(idx, match.leg)} data-level={matchLevel(match.distanceM)}
+                      open={matchLevel(match.distanceM) === 'far'}
+                      className="road-match ml-6 text-xs text-muted" data-testid={'stop-road-match-' + idx}>
+                      <summary className="cursor-pointer py-1 hover:text-ink">接道偏移 {matchLabel(match.distanceM)}{matchLevel(match.distanceM) === 'far' && ' · 建议重选'}</summary>
                       <div className="flex gap-1 pb-1">
-                        <button type="button" className="ui-tool" onClick={() => flyToWaypoint(match)}>定位接道点</button>
+                        <button type="button" className="ui-tool" onClick={() => {
+                          const map = (window as Window & { __roadplanMap?: import('maplibre-gl').Map }).__roadplanMap
+                          if (map) showRoadMatch(map, getActiveBasemap().crs, wp, match)
+                        }}>定位接道点</button>
                         <button type="button" className="ui-tool" title="点位移到当前路线，可撤销"
                           onClick={() => void useAppStore.getState().moveWaypoint(idx, match.lon, match.lat)}>采用接道点</button>
                         <button type="button" className="ui-tool" title="定位后拖动编号重新选点"

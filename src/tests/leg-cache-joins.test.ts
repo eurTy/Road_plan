@@ -54,6 +54,24 @@ it('retains the previous connected cache entry when a different snap fails to jo
   expect(state().legs[0]).toMatchObject({ mode: 'cycle-low-climb', coordinates: [start, via] })
 })
 
+it('checks the live neighbour after awaiting a strategy solve and does not cache a stale join', async () => {
+  let finish!: (result: RouteResult) => void
+  solve.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  const pending = state().setLegMode(0, 'cycle-shortest')
+  await vi.waitFor(() => expect(solve).toHaveBeenCalledTimes(1))
+  const [first, second] = state().legs
+  useAppStore.setState({ legs: [first, { ...second, coordinates: [otherLane, end] }] })
+  finish(trace([start, via]))
+  await pending
+  expect(state().legs[0].mode).toBe('cycle-main')
+  expect(state().legs[0].strategyIssue).toContain('未接通')
+  expect(state().legs[1].coordinates[0]).toEqual(otherLane)
+  useAppStore.setState({ legs: [state().legs[0], second] })
+  await state().setLegMode(0, 'cycle-shortest')
+  expect(solve).toHaveBeenCalledTimes(2)
+  expect(state().legs[0].mode).toBe('cycle-shortest')
+})
+
 it('discards a transfer approach rejected by its outer riding neighbour', async () => {
   const gate: Point = [5.07, 45]
   const [first, second] = state().legs
@@ -67,6 +85,27 @@ it('discards a transfer approach rejected by its outer riding neighbour', async 
   expect(solve).toHaveBeenCalledTimes(2)
   expect(state().legs[0].coordinates).toEqual([via, gate])
   expect(state().legs[1].mode).toBe('transfer')
+})
+
+it('reuses a ready leg immediately while the uncached part of a strategy change is still pending', async () => {
+  await state().setLegMode(0, 'cycle-shortest')
+  await state().setLegMode(0, 'cycle-main')
+  let finish!: (result: RouteResult) => void
+  solve.mockClear()
+  solve.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  const transition = state().setCyclingStrategy('cycle-shortest')
+  expect(state().legs[0].mode).toBe('cycle-shortest')
+  expect(state().legs[0].requestedMode).toBeUndefined()
+  await vi.waitFor(() => expect(solve).toHaveBeenCalledTimes(1))
+  finish(trace([via, end]))
+  await transition
+  expect(state().legs.map(l => l.mode)).toEqual(['cycle-shortest', 'cycle-shortest'])
+  expect(solve).toHaveBeenCalledTimes(1)
+  await state().setCyclingStrategy('cycle-main')
+  await state().setCyclingStrategy('cycle-shortest')
+  expect(state().toasts.filter(t => t.group === 'strategy')).toHaveLength(1)
+  expect(state().toasts.at(-1)?.message).toContain('已复用')
+  expect(state().toasts.at(-1)?.message).not.toContain('爬升')
 })
 
 it('discards a completed strategy solve cancelled before the store applies it', async () => {

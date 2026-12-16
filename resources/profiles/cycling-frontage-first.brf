@@ -188,6 +188,7 @@ assign tunnel_discount =
 
 assign costfactor =
   if or is_non_road or is_unbuilt or is_private is_motorway then 10000
+  else if and not route=ferry and highway=footway|pedestrian not bicycle_allowed then 10000
   else if or equal road_cost 10000 equal oneway_extra 10000 then 10000
   else min 9999 ( add ( max 1 ( add road_cost add cycleway_discount tunnel_discount ) )
     add oneway_extra add surface_penalty add traffic_penalty structure_penalty )

@@ -31,9 +31,13 @@ ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Filler, 
 function chartPalette() {
   const style = getComputedStyle(document.documentElement)
   const token = (name: string) => style.getPropertyValue(name).trim()
+  const tint = (color: string, percent: number) => `color-mix(in srgb, ${color} ${percent}%, transparent)`
+  const profileColor = token('--profile'), estimate = token('--color-muted')
   return {
-    profileColor: token('--profile'), focusColor: token('--color-ink'), gradeColor: token('--warn'),
-    estimate: token('--color-muted'), text: token('--color-ink'), surface: token('--color-workspace'), grid: token('--key-edge')
+    profileColor, focusColor: token('--color-ink'), gradeColor: token('--warn'),
+    gradientTop: tint(profileColor, 60), gradientBottom: tint(profileColor, 2),
+    estimate, estimateFill: tint(estimate, 19), estimateShade: tint(estimate, 12.5),
+    text: token('--color-ink'), surface: token('--color-workspace'), grid: token('--key-edge')
   }
 }
 
@@ -263,7 +267,8 @@ type ChartPointer = React.PointerEvent<HTMLCanvasElement>
 export function elevationPointerControls(
   sampleAt: (event: ChartPointer) => ProfilePoint | null | undefined,
   locate: (coord: [number, number] | null) => void,
-  focusAt: (distanceM: number) => void
+  focusAt: (distanceM: number) => void,
+  follow: (coord: [number, number]) => void = locate
 ) {
   let press: { id: number; x: number; y: number; dragged: boolean } | undefined
   let cursor: ProfilePoint | undefined
@@ -278,7 +283,7 @@ export function elevationPointerControls(
   const track = (event: ChartPointer) => {
     const point = sampleAt(event)
     if (!point) return reset()
-    if (point !== cursor) locate([point.lon, point.lat])
+    if (point !== cursor || !press?.dragged) (press?.dragged ? follow : locate)([point.lon, point.lat])
     cursor = point
   }
   return {
@@ -293,7 +298,7 @@ export function elevationPointerControls(
         if (!press || event.pointerId !== press.id) return
         if (!(event.buttons & 1)) return reset()
         press.dragged ||= draggedPastThreshold(event.clientX - press.x, event.clientY - press.y)
-        track(event)
+        if (press.dragged) track(event)
       },
       onPointerUp(event: ChartPointer) {
         if (!press || event.pointerId !== press.id) return
@@ -317,7 +322,7 @@ export const ElevationChart: React.FC = () => {
   const { profileColor, focusColor, gradeColor } = palette
   const focus = useAppStore((s) => s.focusedRisk)
   const measurements = measureCompletedRoutes(legs)
-  const focusedRisk = focus && measuredRiskSpan(focus, measurements) || null
+  const focusedRisk = useMemo(() => focus && measuredRiskSpan(focus, measurements) || null, [focus, measurements])
   const setHoverCoord = useAppStore((s) => s.setHoverCoord)
   const focusRiskSegment = useAppStore((s) => s.focusRiskSegment)
 
@@ -341,7 +346,7 @@ export const ElevationChart: React.FC = () => {
   }, setHoverCoord, distance => {
     const hit = steepBands.find(b => distance >= b.startDistM - 150 && distance <= b.endDistM + 150)
     if (hit) focusRiskSegment(hit.legIndex, hit.risk)
-  }), [sampled, setHoverCoord, steepBands, focusRiskSegment])
+  }, coord => setHoverCoord(coord, true)), [sampled, setHoverCoord, steepBands, focusRiskSegment])
 
   useEffect(() => {
     window.addEventListener('blur', controls.reset)
@@ -377,7 +382,7 @@ export const ElevationChart: React.FC = () => {
         const rightEdge = points.at(-1)?.x ?? chartArea.right
         for (const [from, to] of [[chartArea.left, leftEdge], [rightEdge, chartArea.right]]) {
           if (to - from < 2) continue
-          ctx.fillStyle = overlayRef.current.palette.estimate + '20'
+          ctx.fillStyle = overlayRef.current.palette.estimateShade
           ctx.fillRect(from, chartArea.top, to - from, chartArea.height)
           if (to - from >= 60) {
             ctx.fillStyle = overlayRef.current.palette.text
@@ -546,167 +551,181 @@ export const ElevationChart: React.FC = () => {
       if (band) focusRiskSegment(band.legIndex, band.risk)
     }
   }
-  if (!domain || !sampled.length || !sampled.some((p, i) => p && i && sampled[i - 1] && p.distanceM > sampled[i - 1]!.distanceM)) {
+  const chart = useMemo(() => {
+    if (!domain || !sampled.length || !sampled.some((p, i) => p && i && sampled[i - 1] && p.distanceM > sampled[i - 1]!.distanceM)) return null
+    const maxDistKm = distanceM / 1000
+    const estimated = (i: number) => sampled[i]?.estimated || sampled[i]?.terrain
+    const estimatedEdge = ({ p0DataIndex, p1DataIndex }: ScriptableLineSegmentContext) =>
+      estimated(p0DataIndex) || estimated(p1DataIndex)
+
+    const hasEstimates = sampled.some((_, i) => estimated(i))
+    const hasIsland = sampled.some((p, i) => p && !sampled[i - 1] && !sampled[i + 1])
+    // A distance gradient gives exact risk boundaries in a single canvas stroke.
+    // Estimated traces retain per-edge styling and their separate fill.
+    const stroke = ({ chart }: { chart: Chart }) => {
+      const area = chart.chartArea
+      if (!area || (!steepBands.length && !focusedRisk)) return profileColor
+      const line = chart.ctx.createLinearGradient(area.left, 0, area.right, 0)
+      const edges = [0, distanceM]
+      for (const band of steepBands) edges.push(band.startDistM, band.endDistM)
+      if (focusedRisk) edges.push(focusedRisk.startDistM, focusedRisk.endDistM)
+      edges.sort((a, b) => a - b)
+      let j = 0
+      for (let i = 1; i < edges.length; i++) {
+        const a = Math.max(0, edges[i - 1]), b = Math.min(distanceM, edges[i])
+        if (a >= b) continue
+        const mid = (a + b) / 2
+        while (j < steepBands.length && steepBands[j].endDistM < mid) j++
+        const color = focusedRisk && mid >= focusedRisk.startDistM && mid <= focusedRisk.endDistM ? focusColor :
+          steepBands[j]?.startDistM <= mid ? gradeColor : profileColor
+        line.addColorStop(a / distanceM, color)
+        line.addColorStop(b / distanceM, color)
+      }
+      return line
+    }
+    const steepEdges = new Set<number>()
+    if (hasEstimates) {
+      for (let i = 1, band = 0; i < sampled.length; i++) {
+        const a = sampled[i - 1], b = sampled[i]
+        if (!a || !b) continue
+        const mid = (a.distanceM + b.distanceM) / 2
+        while (band < steepBands.length && steepBands[band].endDistM < mid) band++
+        if (steepBands[band]?.startDistM <= mid) steepEdges.add(i)
+      }
+    }
+    const data = {
+      datasets: [
+        {
+          label: '海拔 (m)',
+          data: sampled.map((s, i) => ({
+            x: (s?.distanceM ?? sampled[i - 1]?.distanceM ?? 0) / 1000,
+            y: s?.ele ?? Number.NaN
+          })),
+          fill: true,
+          borderColor: hasEstimates ? profileColor : stroke,
+          backgroundColor: ({ chart }: { chart: Chart }) => {
+            const area = chart.chartArea
+            if (!area) return 'transparent'
+            const gradient = chart.ctx.createLinearGradient(0, area.top, 0, area.bottom)
+            gradient.addColorStop(0, palette.gradientTop)
+            gradient.addColorStop(1, palette.gradientBottom)
+            return gradient
+          },
+          borderWidth: 2,
+          pointRadius: !hasIsland ? 0 : ({ dataIndex }: { dataIndex: number }) =>
+            sampled[dataIndex] && !sampled[dataIndex - 1] && !sampled[dataIndex + 1] ? 3 : 0,
+          pointHoverRadius: 4,
+          pointHoverBackgroundColor: !hasEstimates ? profileColor : ({ dataIndex }: { dataIndex: number }) =>
+            estimated(dataIndex) ? palette.estimate : profileColor,
+          cubicInterpolationMode: 'monotone' as const,
+          spanGaps: false,
+          segment: !hasEstimates ? undefined : {
+            backgroundColor: (ctx: ScriptableLineSegmentContext) => estimatedEdge(ctx) ? palette.estimateFill : undefined,
+            borderColor: (ctx: ScriptableLineSegmentContext) => {
+              if (estimatedEdge(ctx)) return palette.estimate
+              const a = sampled[ctx.p0DataIndex]
+              const b = sampled[ctx.p1DataIndex]
+              if (!a || !b) return profileColor
+              const midDistM = (a.distanceM + b.distanceM) / 2
+              if (
+                focusedRisk &&
+                midDistM >= focusedRisk.startDistM &&
+                midDistM <= focusedRisk.endDistM
+              ) {
+                return focusColor
+              }
+              if (steepEdges.has(ctx.p1DataIndex)) {
+                return gradeColor
+              }
+              return profileColor
+            }
+          }
+        }
+      ]
+    }
+
+    const options = {
+      responsive: true,
+      maintainAspectRatio: false,
+      layout: { padding: { bottom: 3 } },
+      animation: false as const,
+      parsing: false as const,
+      interaction: { mode: 'nearest' as const, axis: 'x' as const, intersect: false },
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          backgroundColor: palette.surface,
+          titleColor: focusColor,
+          bodyColor: palette.text,
+          borderColor: palette.grid,
+          borderWidth: 1,
+          displayColors: false,
+          padding: 8,
+          callbacks: {
+            title: (items: { dataIndex: number }[]) => {
+              const idx = items[0]?.dataIndex ?? 0
+              const s = sampled[idx]
+              return s ? `里程 ${(s.distanceM / 1000).toFixed(2)} km` : ''
+            },
+            label: (ctx: { dataIndex: number }) => {
+              const s = sampled[ctx.dataIndex]
+              if (!s) return ''
+              if (s.terrain) return `地形估算 ${Math.round(s.ele)} m · 道路坡度未知`
+              if (s.estimated) return `估算海拔 ${Math.round(s.ele)} m · 坡度未知`
+              const steepHit = steepBands.find(
+                (b) => s.distanceM >= b.startDistM && s.distanceM <= b.endDistM
+              )
+              const grade = s.gradePct === null ? '坡度未知' : `坡度 ${s.gradePct.toFixed(1)}%`
+              const base = `海拔 ${Math.round(s.ele)} m · ${grade}`
+              return steepHit ? [base, steepHit.risk.label, steepRiskDetails(steepHit.risk)].filter(Boolean) : base
+            }
+          }
+        }
+      },
+      scales: {
+        x: {
+          type: 'linear' as const,
+          min: 0,
+          max: maxDistKm > 0 ? maxDistKm : 1,
+          ticks: {
+            maxTicksLimit: 5,
+            maxRotation: 0,
+            align: 'inner' as const,
+            padding: 6,
+            callback: (val: string | number) => `${Number(val).toFixed(1)} km`,
+            color: palette.text,
+            font: { size: 10 }
+          },
+          grid: { color: palette.grid, drawTicks: false },
+          border: { dash: [3, 4] }
+        },
+        y: {
+          min: domain.min,
+          max: domain.max,
+          bounds: 'data' as const,
+          afterBuildTicks: (scale: Scale) => { scale.ticks = domain.ticks.map(value => ({ value })) },
+          ticks: {
+            maxTicksLimit: 5,
+            callback: (val: string | number) => `${val}m`,
+            color: palette.text,
+            font: { size: 10 }
+          },
+          grid: {
+            color: palette.grid, drawTicks: false
+          }
+        }
+      }
+    }
+    return { data, options }
+  }, [sampled, distanceM, domain, palette, focusedRisk, steepBands])
+  if (!chart) {
     return (
       <div data-testid="elevation-empty" className="flex h-full items-center justify-center text-xs text-muted">
         {legs.some((leg) => leg.isPending) ? '等待算路' : domain ? '有效海拔点不足' : legs.length ? '暂无可用海拔' : '添加途经点后显示海拔'}
       </div>
     )
   }
-
-  const maxDistKm = distanceM / 1000
-  const estimated = (i: number) => sampled[i]?.estimated || sampled[i]?.terrain
-  const estimatedEdge = ({ p0DataIndex, p1DataIndex }: ScriptableLineSegmentContext) =>
-    estimated(p0DataIndex) || estimated(p1DataIndex)
-
-  const hasEstimates = sampled.some((_, i) => estimated(i))
-  const hasIsland = sampled.some((p, i) => p && !sampled[i - 1] && !sampled[i + 1])
-  // A distance gradient gives exact risk boundaries in a single canvas stroke.
-  // Estimated traces retain per-edge styling and their separate fill.
-  const stroke = ({ chart }: { chart: Chart }) => {
-    const area = chart.chartArea
-    if (!area || (!steepBands.length && !focusedRisk)) return profileColor
-    const line = chart.ctx.createLinearGradient(area.left, 0, area.right, 0)
-    const edges = [0, distanceM]
-    for (const band of steepBands) edges.push(band.startDistM, band.endDistM)
-    if (focusedRisk) edges.push(focusedRisk.startDistM, focusedRisk.endDistM)
-    edges.sort((a, b) => a - b)
-    let j = 0
-    for (let i = 1; i < edges.length; i++) {
-      const a = Math.max(0, edges[i - 1]), b = Math.min(distanceM, edges[i])
-      if (a >= b) continue
-      const mid = (a + b) / 2
-      while (j < steepBands.length && steepBands[j].endDistM < mid) j++
-      const color = focusedRisk && mid >= focusedRisk.startDistM && mid <= focusedRisk.endDistM ? focusColor :
-        steepBands[j]?.startDistM <= mid ? gradeColor : profileColor
-      line.addColorStop(a / distanceM, color)
-      line.addColorStop(b / distanceM, color)
-    }
-    return line
-  }
-  const data = {
-    datasets: [
-      {
-        label: '海拔 (m)',
-        data: sampled.map((s, i) => ({
-          x: (s?.distanceM ?? sampled[i - 1]?.distanceM ?? 0) / 1000,
-          y: s?.ele ?? Number.NaN
-        })),
-        fill: true,
-        borderColor: hasEstimates ? profileColor : stroke,
-        backgroundColor: ({ chart }: { chart: Chart }) => {
-          const area = chart.chartArea
-          if (!area) return 'transparent'
-          const gradient = chart.ctx.createLinearGradient(0, area.top, 0, area.bottom)
-          gradient.addColorStop(0, profileColor + '99')
-          gradient.addColorStop(1, profileColor + '05')
-          return gradient
-        },
-        borderWidth: 2,
-        pointRadius: !hasIsland ? 0 : ({ dataIndex }: { dataIndex: number }) =>
-          sampled[dataIndex] && !sampled[dataIndex - 1] && !sampled[dataIndex + 1] ? 3 : 0,
-        pointHoverRadius: 4,
-        pointHoverBackgroundColor: !hasEstimates ? profileColor : ({ dataIndex }: { dataIndex: number }) =>
-          estimated(dataIndex) ? palette.estimate : profileColor,
-        cubicInterpolationMode: 'monotone' as const,
-        spanGaps: false,
-        segment: !hasEstimates ? undefined : {
-          backgroundColor: (ctx: ScriptableLineSegmentContext) => estimatedEdge(ctx) ? palette.estimate + '30' : undefined,
-          borderColor: (ctx: ScriptableLineSegmentContext) => {
-            if (estimatedEdge(ctx)) return palette.estimate
-            const a = sampled[ctx.p0DataIndex]
-            const b = sampled[ctx.p1DataIndex]
-            if (!a || !b) return profileColor
-            const midDistM = (a.distanceM + b.distanceM) / 2
-            if (
-              focusedRisk &&
-              midDistM >= focusedRisk.startDistM &&
-              midDistM <= focusedRisk.endDistM
-            ) {
-              return focusColor
-            }
-            if (steepBands.some((sb) => midDistM >= sb.startDistM && midDistM <= sb.endDistM)) {
-              return gradeColor
-            }
-            return profileColor
-          }
-        }
-      }
-    ]
-  }
-
-  const options = {
-    responsive: true,
-    maintainAspectRatio: false,
-    layout: { padding: { bottom: 3 } },
-    animation: false as const,
-    parsing: false as const,
-    interaction: { mode: 'nearest' as const, axis: 'x' as const, intersect: false },
-    plugins: {
-      legend: { display: false },
-      tooltip: {
-        backgroundColor: palette.surface,
-        titleColor: focusColor,
-        bodyColor: palette.text,
-        borderColor: palette.grid,
-        borderWidth: 1,
-        displayColors: false,
-        padding: 8,
-        callbacks: {
-          title: (items: { dataIndex: number }[]) => {
-            const idx = items[0]?.dataIndex ?? 0
-            const s = sampled[idx]
-            return s ? `里程 ${(s.distanceM / 1000).toFixed(2)} km` : ''
-          },
-          label: (ctx: { dataIndex: number }) => {
-            const s = sampled[ctx.dataIndex]
-            if (!s) return ''
-            if (s.terrain) return `地形估算 ${Math.round(s.ele)} m · 道路坡度未知`
-            if (s.estimated) return `估算海拔 ${Math.round(s.ele)} m · 坡度未知`
-            const steepHit = steepBands.find(
-              (b) => s.distanceM >= b.startDistM && s.distanceM <= b.endDistM
-            )
-            const grade = s.gradePct === null ? '坡度未知' : `坡度 ${s.gradePct.toFixed(1)}%`
-            const base = `海拔 ${Math.round(s.ele)} m · ${grade}`
-            return steepHit ? [base, steepHit.risk.label, steepRiskDetails(steepHit.risk)].filter(Boolean) : base
-          }
-        }
-      }
-    },
-    scales: {
-      x: {
-        type: 'linear' as const,
-        min: 0,
-        max: maxDistKm > 0 ? maxDistKm : 1,
-        ticks: {
-          maxTicksLimit: 5,
-          maxRotation: 0,
-          align: 'inner' as const,
-          padding: 6,
-          callback: (val: string | number) => `${Number(val).toFixed(1)} km`,
-          color: palette.text,
-          font: { size: 10 }
-        },
-        grid: { color: palette.grid, drawTicks: false },
-        border: { dash: [3, 4] }
-      },
-      y: {
-        min: domain.min,
-        max: domain.max,
-        bounds: 'data' as const,
-        afterBuildTicks: (scale: Scale) => { scale.ticks = domain.ticks.map(value => ({ value })) },
-        ticks: {
-          maxTicksLimit: 5,
-          callback: (val: string | number) => `${val}m`,
-          color: palette.text,
-          font: { size: 10 }
-        },
-        grid: {
-          color: palette.grid, drawTicks: false
-        }
-      }
-    }
-  }
+  const { data, options } = chart
 
   return (
     <div data-testid="elevation-chart-container" className="w-full h-full px-3 py-1">

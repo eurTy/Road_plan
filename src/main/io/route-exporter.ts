@@ -95,23 +95,14 @@ function prepareExport(plan: RoutePlan, mode: 'navigation' | 'draft') {
 
 type PreparedExport = ReturnType<typeof prepareExport>
 
-function sampleCoordAtDist(coords: Coord[], cumDist: number[], targetDist: number): [number, number] {
-  if (coords.length === 0) return [0, 0]
-  if (targetDist <= 0) return [coords[0][0], coords[0][1]]
-  const lastIdx = coords.length - 1
-  if (targetDist >= cumDist[lastIdx]) return [coords[lastIdx][0], coords[lastIdx][1]]
-  for (let i = 1; i < coords.length; i++) {
-    if (cumDist[i] >= targetDist) {
-      const span = cumDist[i] - cumDist[i - 1]
-      if (span <= 0) return [coords[i][0], coords[i][1]]
-      const t = (targetDist - cumDist[i - 1]) / span
-      return [
-        longitudeAt(coords[i - 1][0], coords[i][0], t),
-        coords[i - 1][1] + t * (coords[i][1] - coords[i - 1][1])
-      ]
-    }
+function forwardSampler(coords: Coord[], cumDist: number[]) {
+  let i = 1
+  return (target: number): [number, number] => {
+    while (i < coords.length - 1 && cumDist[i] < target) i++
+    const a = coords[i - 1], b = coords[i], span = cumDist[i] - cumDist[i - 1]
+    const t = span > 0 ? (target - cumDist[i - 1]) / span : 1
+    return [longitudeAt(a[0], b[0], t), a[1] + t * (b[1] - a[1])]
   }
-  return [coords[lastIdx][0], coords[lastIdx][1]]
 }
 
 /**
@@ -145,13 +136,14 @@ function autoNavigationCues(plan: PreparedExport): ExportNavCuePoint[] {
 
   // 1. Turn-by-Turn detection using 25m pre/post chord bearings
   let lastTurnDistM = -Infinity
+  const behind = forwardSampler(coords, cumDist), ahead = forwardSampler(coords, cumDist)
   for (let i = 1; i < coords.length - 1; i++) {
     const d = cumDist[i]
     if (d < 35 || totalLen - d < 35) continue
     if (d - lastTurnDistM < 180) continue
 
-    const backPt = sampleCoordAtDist(coords, cumDist, Math.max(0, d - 25))
-    const aheadPt = sampleCoordAtDist(coords, cumDist, Math.min(totalLen, d + 25))
+    const backPt = behind(d - 25)
+    const aheadPt = ahead(d + 25)
     const bIn = bearingRadians(backPt[0], backPt[1], coords[i][0], coords[i][1])
     const bOut = bearingRadians(coords[i][0], coords[i][1], aheadPt[0], aheadPt[1])
     let deltaDeg = ((bOut - bIn) * 180) / Math.PI
@@ -173,9 +165,9 @@ function autoNavigationCues(plan: PreparedExport): ExportNavCuePoint[] {
   }
 
   // 2. ClimbPro summit detection on sustained uphill segments
-  const ranges = measureCompletedRoutes(plan.legs).ranges
+  const origins = new Map(measureCompletedRoutes(plan.legs).ranges.map(r => [r.legIndex, r.startM]))
   const steepRisks = plan.legs.flatMap((leg, index) => (leg.risks ?? []).filter(r => r.kind === 'steep')
-    .map(r => ({ r, origin: ranges.find(range => range.legIndex === index)?.startM ?? 0 })))
+    .map(r => ({ r, origin: origins.get(index) ?? 0 })))
   for (let rIdx = 0; rIdx < steepRisks.length; rIdx++) {
     const { r, origin } = steepRisks[rIdx]
     if (r.coordinates.length < 2 || (r.elevationChangeM === undefined ? r.label.includes('下坡') : r.elevationChangeM <= 0)) continue
@@ -207,18 +199,23 @@ function autoNavigationCues(plan: PreparedExport): ExportNavCuePoint[] {
 
   // Deduplicate against manual cues (within 100m) and among auto cues of the same type
   const kept: ExportNavCuePoint[] = []
+  const manual = plan.cuePoints.map(m => m.distanceM).sort((a, b) => a - b)
+  let cursor = 0
+  const last = new Map<ExportNavCueType, number>()
   for (const cand of candidates.sort((a, b) => a.distanceM - b.distanceM)) {
-    const nearManual = plan.cuePoints.some((m) => Math.abs(m.distanceM - cand.distanceM) < 100)
-    if (nearManual) continue
-    const nearSameAuto = kept.some(
-      (k) => k.type === cand.type && Math.abs(k.distanceM - cand.distanceM) < 100
-    )
-    if (nearSameAuto) continue
+    while (cursor < manual.length && manual[cursor] <= cand.distanceM - 100) cursor++
+    if (manual[cursor] < cand.distanceM + 100 || cand.distanceM - (last.get(cand.type) ?? -Infinity) < 100) continue
     kept.push(cand)
-    if (kept.length >= 80) break
+    last.set(cand.type, cand.distanceM)
   }
-
-  return kept
+  if (kept.length <= 80) return kept
+  // Reserve summits and spread remaining turns over the whole course, including the final approach.
+  const summits = kept.filter(c => c.type === 'summit')
+  const turns = kept.filter(c => c.type !== 'summit')
+  const spread = (items: ExportNavCuePoint[], slots: number) => Array.from({ length: slots }, (_, i) =>
+    items[slots === 1 ? items.length - 1 : Math.round(i * (items.length - 1) / (slots - 1))])
+  const count = Math.min(summits.length, Math.max(40, 80 - turns.length))
+  return [...spread(summits, count), ...spread(turns, 80 - count)].sort((a, b) => a.distanceM - b.distanceM)
 }
 
 function getAllExportCuePoints(plan: PreparedExport): ExportNavCuePoint[] {

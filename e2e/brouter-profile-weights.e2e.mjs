@@ -72,6 +72,10 @@ const crossings = [
   ['ferry', 'way', 'route=ferry', 'bicycle=yes'],
   ['unknown-ferry', 'way', 'route=ferry'],
   ['blocked-ferry', 'way', 'route=ferry', 'bicycle=no'],
+  ['footway', 'way', 'highway=footway'],
+  ['pedestrian', 'way', 'highway=pedestrian'],
+  ['cycle-footway', 'way', 'highway=footway', 'bicycle=designated'],
+  ['cycle-pedestrian', 'way', 'highway=pedestrian', 'bicycle=yes'],
   ['tunnel', 'way', 'highway=primary', 'tunnel=yes', 'bicycle=yes'],
   ['exposed', 'way', 'highway=primary', 'tunnel=yes', 'lanes=3'],
   ['blocked-tunnel', 'way', 'highway=primary', 'tunnel=yes', 'bicycle=no'],
@@ -177,9 +181,10 @@ try {
   for (const name of [...profiles, 'cycling-distance']) {
     const probe = (river, mountain) => {
       const rows = measure(updated, name, crossings, [`roadplan_ferry_pref=${river}`, `roadplan_tunnel_pref=${mountain}`])
-      for (const id of ['blocked-ferry', 'blocked-tunnel', 'blocked-access', 'motorway', 'motorroad']) {
+      for (const id of ['blocked-ferry', 'blocked-tunnel', 'blocked-access', 'motorway', 'motorroad', 'footway', 'pedestrian']) {
         assert.equal(rows[id].cost, 10000, name + ' ' + id)
       }
+      for (const id of ['cycle-footway', 'cycle-pedestrian']) assert(rows[id].cost < 10000, name + ' ' + id)
       return rows
     }
     const defaults = probe(0, 0), prefer = probe(20, 100), pass = probe(10, 200)

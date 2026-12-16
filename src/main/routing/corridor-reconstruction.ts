@@ -1,7 +1,8 @@
 import { geojsonRbush, lineString } from '@turf/turf'
-import { computeDistanceAlongRouteMeters, computeGeodesicLengthMeters, fastHaversineMeters,
-  interpolateRouteCoordinate, pointToSegmentMeters } from '../../shared/geo'
+import { bearingRadians, computeDistanceAlongRouteMeters, computeGeodesicLengthMeters,
+  fastHaversineMeters, pointToSegmentMeters } from '../../shared/geo'
 import type { Coord } from '../../shared/types'
+import { alongTrack, pointAtDistance } from '../../shared/elevation-quality'
 import { distanceSamples } from './local-route-review'
 import { isTrueContraflowTags, parseTags, structureKind, taggedAccess, type StructureAuditRow } from './structure-access'
 
@@ -43,8 +44,45 @@ export function divergentRuns(target: Coord[], reference: Coord[]) {
   }
 }
 
-/** Use the middle of a straight graph edge with three same-direction matches
- * to the provider line. No road tags, no guide. Stay clear of nodes and ramps. */
+function guideClass(row: StructureAuditRow | null) {
+  if (!row || row.gradeUnknown || row.slice.length < 2 || row.nodeTags?.trim()) return
+  const tags = parseTags(row.tags)
+  const highway = tags.get('highway') ?? ''
+  const facility = ['cycleway', 'cycleway:both', 'cycleway:right', 'cycleway:left']
+    .some(key => /^(lane|track|protected_lane)$/.test(tags.get(key) ?? ''))
+  if (!/^(trunk|primary|secondary|tertiary|cycleway|residential|unclassified)$/.test(highway) ||
+      taggedAccess(tags) || isTrueContraflowTags(row.tags) || structureKind(tags) ||
+      tags.has('junction') || tags.get('route') === 'ferry' || tags.has('covered') ||
+      Number(tags.get('layer') ?? 0) !== 0 || (Number(tags.get('lanes')) >= 3 && !facility) ||
+      Number(tags.get('maxspeed')) >= 80) return
+  return { highway, ref: tags.get('ref'), name: tags.get('name'), tolerance: facility ? 15 : 9 }
+}
+
+function straightJoin(a: Coord[], b: Coord[]) {
+  const last = a.at(-1)!, first = b[0]
+  if (last[0] !== first[0] || last[1] !== first[1] || last[2] !== first[2]) return false
+  const p = a.at(-2)!, q = b[1]
+  if (gap(p, last) < 1 || gap(first, q) < 1) return false
+  return Math.cos(bearingRadians(...xy(p), ...xy(last)) - bearingRadians(...xy(first), ...xy(q))) >= Math.SQRT1_2
+}
+
+function* guideRuns(rows: readonly (StructureAuditRow | null)[]) {
+  let run: (NonNullable<ReturnType<typeof guideClass>> & { slice: Coord[] }) | undefined
+  for (const row of rows) {
+    const kind = guideClass(row)
+    if (run && row && kind && run.highway === kind.highway && run.tolerance === kind.tolerance &&
+        run.ref === kind.ref && run.name === kind.name && straightJoin(run.slice, row.slice)) {
+      for (let i = 1; i < row.slice.length; i++) run.slice.push(row.slice[i])
+      continue
+    }
+    if (run) yield run
+    run = kind && row ? { ...kind, slice: row.slice.slice() } : undefined
+  }
+  if (run) yield run
+}
+
+/** Require 60 m of continuous, same-direction evidence on one audited road.
+ * A change in vertex density must not turn that road into an unusable guide. */
 export function graphGuide(target: Coord[], window: { start: number; end: number },
   rows: readonly (StructureAuditRow | null)[], excluded: (point: Point) => boolean): CorridorGuide | undefined {
   let best: CorridorGuide | undefined, score = -Infinity
@@ -60,7 +98,7 @@ export function graphGuide(target: Coord[], window: { start: number; end: number
     edges.insert(lineString([target[i - 1], target[i]], { index: i, along: offsetM }))
   }
   const locate = ([x, y]: Point) => {
-    const dy = 10 / 110000, dx = dy / Math.max(0.001, Math.cos(y * Math.PI / 180))
+    const dy = 16 / 110000, dx = dy / Math.max(0.001, Math.cos(y * Math.PI / 180))
     let error = Infinity, along = 0
     for (const { properties } of edges.search([x - dx, y - dy, x + dx, y + dy]).features) {
       const i = properties.index
@@ -70,27 +108,27 @@ export function graphGuide(target: Coord[], window: { start: number; end: number
     }
     return { error, along }
   }
-  for (const row of rows) {
-    if (!row || row.gradeUnknown) continue
-    const tags = parseTags(row.tags)
-    if (!/^(trunk|primary|secondary|tertiary|cycleway)$/.test(tags.get('highway') ?? '') ||
-        taggedAccess(tags) || isTrueContraflowTags(row.tags) || structureKind(tags) ||
-        tags.has('junction') || tags.get('route') === 'ferry' || tags.has('covered') ||
-        Number(tags.get('layer') ?? 0) !== 0 || Number(tags.get('lanes')) >= 3 ||
-        Number(tags.get('maxspeed')) >= 80 || row.nodeTags?.trim()) continue
-    for (let i = 1; i < row.slice.length; i++) {
-      const a = row.slice[i - 1], b = row.slice[i], length = gap(a, b)
-      if (length < 60) continue
-      const at = (f: number) => xy(interpolateRouteCoordinate(a, b, f))
-      const point = at(0.5)
+  for (const { slice, tolerance } of guideRuns(rows)) {
+    const d = alongTrack(slice), end = d.length - 1
+    if (d[end] < 60) continue
+    const at = (m: number) => xy(pointAtDistance(slice, d, 0, end, m))
+    let previous = -1
+    for (let i = 1; i < slice.length; i++) {
+      const length = d[i] - d[i - 1]
+      if (length < 1) continue
+      const middle = Math.max(30, Math.min(d[end] - 30, (d[i - 1] + d[i]) / 2))
+      if (middle === previous) continue
+      previous = middle
+      const half = Math.min(middle, d[end] - middle)
+      const point = at(middle)
       if (excluded(point)) continue
       const { along, error } = locate(point)
-      if (along < window.start || along > window.end || error > 9) continue
-      const offset = Math.min(45, length / 3)
-      const left = locate(at(0.5 - offset / length)), right = locate(at(0.5 + offset / length))
+      if (along < window.start || along > window.end || error > tolerance) continue
+      const offset = Math.min(45, half)
+      const left = locate(at(middle - offset)), right = locate(at(middle + offset))
       const worst = Math.max(error, left.error, right.error)
-      if (worst > 9 || Math.abs(along - left.along - offset) > 5 || Math.abs(right.along - along - offset) > 5) continue
-      const quality = Math.min(160, length) - worst * 6 - 80 * Math.abs(along - center) / (window.end - window.start)
+      if (worst > tolerance || Math.abs(along - left.along - offset) > 5 || Math.abs(right.along - along - offset) > 5) continue
+      const quality = Math.min(160, 2 * half) - worst * 6 - 80 * Math.abs(along - center) / (window.end - window.start)
       if (quality > score) {
         score = quality
         best = { point, along }

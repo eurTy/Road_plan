@@ -31,9 +31,7 @@ import {
   CUE_TYPE_META,
   formatCueDisplayText,
   inferCueTypeFromText,
-  passesToOpacity,
-  CYCLING_ROUTE_PALETTE,
-  SEGMENT_COLORS
+  CYCLING_ROUTE_PALETTE
 } from '@shared/opacity'
 import type { BasemapId, Coord, CuePoint, PrivacyZone, RouteLeg } from '@shared/types'
 import { isCyclingMode } from '@shared/route-choices'
@@ -44,6 +42,8 @@ import { watchDoubleTap } from './map-taps'
 import { projectBends } from '@shared/route-bends'
 import { roadMatches, matchLabel, routedWaypoint } from '@shared/waypoint-snap'
 import { sourceNeedsUpdate, sameDisplayLine } from './map-source-data'
+import { syncFootprintLayers } from './footprint-layers'
+import { inProfileView, matchDetailsId, matchLevel, showRoadMatch } from './map-viewport'
 import { prepareLegBend, projectOnCompletedRoute } from '@shared/route-measurements'
 import { MapRouteChoices } from './MapRouteChoices'
 import { routeChoiceAt, draggedPastThreshold, DRAG_THRESHOLD_PX } from './route-hit'
@@ -104,7 +104,7 @@ interface LineDrag {
 
 const EMPTY_FC: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] }
 
-let workerInitialized = false
+let terrainWorker: Worker | undefined
 let contourTilesUrl: string | undefined
 let demTilesUrl: string | undefined
 let readHeights: ReadHeights | undefined
@@ -116,13 +116,13 @@ function checkTerrainRequest(url: string, neighbours: boolean) {
 }
 
 function ensureMapLibreWorker(): void {
-  if (workerInitialized) return
+  if (terrainWorker) return
   const blob = new Blob([maplibreWorkerCode], { type: 'text/javascript' })
   maplibregl.setWorkerUrl(URL.createObjectURL(blob))
-  workerInitialized = true
   const worker = new TerrainWorker()
+  terrainWorker = worker
   const send = (url: string, port: MessagePort) => worker.postMessage(url, [port])
-  worker.onmessage = serveTile(async (url, controller) => {
+  const serve = serveTile(async (url, controller) => {
     const tile = /^dem-shared:\/\/(\d+\/\d+\/\d+)$/.exec(url)
     if (!tile) throw new Error('地形瓦片地址错误')
     const result = await cachedTerrainTile(url, controller.signal, () => checkTerrainRequest(url, false), async signal => {
@@ -134,6 +134,7 @@ function ensureMapLibreWorker(): void {
     })
     return result.data
   })
+  worker.onmessage = event => { if (event.ports.length) void serve(event) }
   const load = async (url: string, signal: AbortSignal, neighbours: boolean) => {
     checkTerrainRequest(url, neighbours)
     const data = await requestTile(send, url, signal)
@@ -268,6 +269,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
   const searchResults = useAppStore((s) => s.searchResults)
   const selectedSearchId = useAppStore((s) => s.selectedSearchId)
   const hoverCoord = useAppStore((s) => s.hoverCoord)
+  const draggingProfile = useAppStore((s) => s.draggingProfile)
   const focusedRisk = useAppStore((s) => s.focusedRisk)
   const selectedSegmentId = useAppStore((s) => s.selectedSegmentId)
 
@@ -436,6 +438,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
       try {
         meshReady = false
         terrainRef.current = mountTerrain(map, {
+          worker: terrainWorker,
           dem: demTilesUrl, contours: contourTilesUrl, showContours: terrainContoursRef.current,
           basemap: useAppStore.getState().basemapId, onFailure: unavailable, restorePitch,
           onReady: () => { meshReady = true; rememberCamera() },
@@ -1064,155 +1067,10 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
   useEffect(() => {
     const map = mapRef.current
     if (!map || !styleLoadedRef.current) return
-    const crs = getActiveBasemap().crs
-
-    const setSourceData = (id: string, fc: GeoJSON.FeatureCollection) => {
-      const src = map.getSource(id) as maplibregl.GeoJSONSource | undefined
-      if (!src) return
-      src.setData(transformGeoJSONForDisplay(fc, crs))
-    }
-
-    // 1. Official accepted footprints
-    const segments = project?.segments ?? []
-    const officialFc: GeoJSON.FeatureCollection = showOfficialFootprints
-      ? {
-          type: 'FeatureCollection',
-          features: segments
-            .filter((s) => s.status === 'accepted' && s.coordinates.length >= 2)
-            .map((s) => ({
-              type: 'Feature',
-              properties: {
-                segmentId: s.segmentId,
-                kind: s.kind,
-                passes: s.passes,
-                color: SEGMENT_COLORS[s.kind],
-                opacity: passesToOpacity(s.passes)
-              },
-              geometry: {
-                type: 'LineString',
-                coordinates: s.coordinates.map((c) => [c[0], c[1]])
-              }
-            }))
-        }
-      : EMPTY_FC
-    setSourceData('official-footprints', officialFc)
-
-    // 2. Hold segments
-    const holdFc: GeoJSON.FeatureCollection = showDraftLayer
-      ? {
-          type: 'FeatureCollection',
-          features: segments
-            .filter((s) => s.status === 'hold' && s.coordinates.length >= 2)
-            .map((s) => ({
-              type: 'Feature',
-              properties: { segmentId: s.segmentId },
-              geometry: {
-                type: 'LineString',
-                coordinates: s.coordinates.map((c) => [c[0], c[1]])
-              }
-            }))
-        }
-      : EMPTY_FC
-    setSourceData('hold-segments', holdFc)
-
-    // 3. Draft segments
-    const draftFc: GeoJSON.FeatureCollection = showDraftLayer
-      ? {
-          type: 'FeatureCollection',
-          features: segments
-            .filter((s) => s.status === 'draft' && s.coordinates.length >= 2)
-            .map((s) => ({
-              type: 'Feature',
-              properties: {
-                segmentId: s.segmentId,
-                selected: s.segmentId === selectedSegmentId
-              },
-              geometry: {
-                type: 'LineString',
-                coordinates: s.coordinates.map((c) => [c[0], c[1]])
-              }
-            }))
-        }
-      : EMPTY_FC
-    setSourceData('draft-segments', draftFc)
-
-    // 4. Raw GPS reference tracks & pause markers
-    if (showRawTracks && importedRawTracks.length > 0) {
-      const trackFeats: GeoJSON.Feature[] = []
-      const pauseFeats: GeoJSON.Feature[] = []
-      for (const tr of importedRawTracks) {
-        for (const sub of tr.subTracks) {
-          if (sub.length >= 2) {
-            trackFeats.push({
-              type: 'Feature',
-              properties: { fileName: tr.fileName },
-              geometry: {
-                type: 'LineString',
-                coordinates: sub.map((p) => [p.lon, p.lat])
-              }
-            })
-          }
-        }
-        for (const anom of tr.anomalies) {
-          pauseFeats.push({
-            type: 'Feature',
-            properties: { message: anom.message },
-            geometry: {
-              type: 'Point',
-              coordinates: anom.startCoord
-            }
-          })
-        }
-      }
-      setSourceData('raw-tracks', { type: 'FeatureCollection', features: trackFeats })
-      setSourceData('raw-pauses', { type: 'FeatureCollection', features: pauseFeats })
-    } else {
-      setSourceData('raw-tracks', EMPTY_FC)
-      setSourceData('raw-pauses', EMPTY_FC)
-    }
-
-    // 5. Privacy zones
-    const zones = project?.privacyZones ?? []
-    if (showPrivacyZones && zones.length > 0) {
-      const zFeats: GeoJSON.Feature[] = []
-      for (const z of zones) {
-        if (!z.enabled) continue
-        if (z.shapeType === 'circle' && z.coordinates.length > 0) {
-          zFeats.push(createCirclePolygonFeature(z.coordinates[0], z.radiusM, 36))
-        } else if (z.shapeType === 'polygon' && z.coordinates.length >= 3) {
-          const ring = [...z.coordinates]
-          if (ring[0][0] !== ring[ring.length - 1][0] || ring[0][1] !== ring[ring.length - 1][1]) {
-            ring.push(ring[0])
-          }
-          zFeats.push({
-            type: 'Feature',
-            properties: {},
-            geometry: { type: 'Polygon', coordinates: [ring] }
-          })
-        }
-      }
-      setSourceData('privacy-zones', { type: 'FeatureCollection', features: zFeats })
-    } else {
-      setSourceData('privacy-zones', EMPTY_FC)
-    }
-
-    // 6. Overpass A/B parallel road candidates
-    const candFc: GeoJSON.FeatureCollection = {
-      type: 'FeatureCollection',
-      features: roadCandidates.map((c) => ({
-        type: 'Feature',
-        properties: {
-          osmId: c.osmId,
-          name: c.name,
-          color: c.role === 'cycleway' || c.role === 'frontage' ? '#22c55e' : '#ef4444'
-        },
-        geometry: {
-          type: 'LineString',
-          coordinates: c.coordinates
-        }
-      }))
-    }
-    setSourceData('road-candidates', candFc)
+    syncFootprintLayers(map, activeCrs, styleEpoch, {
+      project, importedRawTracks, roadCandidates, selectedSegmentId, showOfficialFootprints,
+      showDraftLayer, showRawTracks, showPrivacyZones
+    })
   }, [
     project,
     importedRawTracks,
@@ -1606,10 +1464,29 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
       if (!entry) return
       entry.badge.classList.toggle('requested-stop', !!matches.length)
       entry.wrapper.style.zIndex = matches.length ? '1' : ''
-      for (const { lon, lat, distanceM } of matches) {
-        const el = document.createElement('div')
+      for (const match of matches) {
+        const { lon, lat, distanceM } = match
+        const el = document.createElement('button')
+        el.type = 'button'
         el.className = 'matched-stop'
-        el.title = '接道点 · 偏移 ' + matchLabel(distanceM)
+        el.dataset.level = matchLevel(distanceM)
+        el.title = '查看接道点 · 偏移 ' + matchLabel(distanceM)
+        el.setAttribute('aria-label', el.title)
+        el.addEventListener('pointerdown', e => e.stopPropagation())
+        el.addEventListener('mousedown', e => e.stopPropagation())
+        el.addEventListener('dblclick', e => e.stopPropagation())
+        el.addEventListener('click', e => {
+          e.stopPropagation()
+          showRoadMatch(map, activeCrs, wp, match)
+          const panel = document.getElementById(matchDetailsId(idx, match.leg))
+          if (panel instanceof HTMLDetailsElement && !panel.closest('[inert]') && panel.getClientRects().length) {
+            panel.open = true
+            panel.scrollIntoView({ block: 'nearest' })
+            panel.querySelector('summary')?.focus({ preventScroll: true })
+          } else {
+            useAppStore.getState().pushToast('接道偏移 ' + matchLabel(distanceM) + ' · 可在侧栏采用接道点', 'info')
+          }
+        })
         const [x, y] = activeCrs === 'GCJ02' ? wgs84ToGcj02Coord([lon, lat]) : [lon, lat]
         const pin = new maplibregl.Marker({ element: el }).setLngLat([x, y]).addTo(map)
         pins.push({ pin, stop: entry.marker })
@@ -1787,8 +1664,10 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({ onInitialFrame, terrainCon
     } else {
       hoverMarkerRef.current.setLngLat([disp[0], disp[1]])
     }
-    map.easeTo({ center: [disp[0], disp[1]], duration: 60, essential: true })
-  }, [hoverCoord, activeCrs, styleEpoch])
+    if (!draggingProfile || !inProfileView(map, disp[0], disp[1])) {
+      map.easeTo({ center: [disp[0], disp[1]], duration: 60, essential: true })
+    }
+  }, [hoverCoord, draggingProfile, activeCrs, styleEpoch])
 
   // Sync Risk / Steep Focus Marker & Fly Camera when clicked in Elevation Chart or Sidebar
   useEffect(() => {

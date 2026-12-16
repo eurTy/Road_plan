@@ -49,7 +49,7 @@ final class BRouterStructureGrades implements AutoCloseable {
   private final BExpressionContextWay tags;
   private final boolean forceSecondaryData;
   private final int[] lookup;
-  private final int highway, route, bridge, tunnel, ferry, noTunnel, culvert;
+  private final int highway, route, bridge, tunnel, ferry, noBridge, noTunnel, culvert;
   private NodesCache reader;
   private final GeometryDecoder geometry = new GeometryDecoder();
   private final Map<byte[], Integer> mainKinds = new IdentityHashMap<>();
@@ -69,6 +69,7 @@ final class BRouterStructureGrades implements AutoCloseable {
       if (key >= 0) tags.markLookupIdxUsed(key);
     }
     ferry = lookupValue("route", route, "ferry");
+    noBridge = lookupValue("bridge", bridge, "no");
     noTunnel = lookupValue("tunnel", tunnel, "no");
     culvert = lookupValue("tunnel", tunnel, "culvert");
   }
@@ -144,7 +145,7 @@ final class BRouterStructureGrades implements AutoCloseable {
     tags.decode(lookup, false, description);
     if (route >= 0 && lookup[route] == ferry) return NON_ROAD;
     if (tunnel >= 0 && lookup[tunnel] > 1 && lookup[tunnel] != noTunnel && lookup[tunnel] != culvert) return TUNNEL;
-    if (bridge >= 0 && lookup[bridge] > 1) return BRIDGE;
+    if (bridge >= 0 && lookup[bridge] > 1 && lookup[bridge] != noBridge) return BRIDGE;
     return highway >= 0 && lookup[highway] > 0 ? ROAD : NON_ROAD;
   }
 

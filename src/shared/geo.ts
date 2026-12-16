@@ -146,17 +146,30 @@ export function sampleElevationProfile(coords: readonly Coord[], unknown?: Grade
   return sampleTrack(prepareTrack(coords, unknown))
 }
 
+function heightCursor(line: readonly Coord[], d: Float64Array, start: number, end: number) {
+  let lo = start
+  return (t: number) => {
+    if (t <= d[start]) return line[start][2]!
+    if (t >= d[end]) return line[end][2]!
+    while (lo + 1 < end && d[lo + 1] < t) lo++
+    if (d[lo + 1] === t) return line[lo + 1][2]!
+    const z = line[lo][2]!
+    return z + (line[lo + 1][2]! - z) * ((t - d[lo]) / (d[lo + 1] - d[lo]))
+  }
+}
+
 function sampleTrack({ line, d, gradeGaps }: Track): ElevationSample[] {
   const samples: ElevationSample[] = line.map(([lon, lat, ele], i) =>
     ({ distanceM: d[i], lon, lat, ele: ele ?? NaN, gradePct: null }))
   for (const { start, end } of elevationRuns(line, gradeGaps)) {
+    const width = Math.min(50, d[end] - d[start])
+    if (width < 3) continue
+    const from = heightCursor(line, d, start, end)
+    const initial = pointAtDistance(line, d, start, end, d[start] + width)[2]!
     for (let i = start + 1; i <= end; i++) {
-      const width = Math.min(50, d[end] - d[start])
-      if (width < 3) continue
       const x = Math.max(d[start], d[i] - width)
-      const from = pointAtDistance(line, d, start, i, x)
-      const to = d[i] - d[start] >= width ? line[i] : pointAtDistance(line, d, start, end, x + width)
-      samples[i].gradePct = (to[2]! - from[2]!) * 100 / width
+      const to = d[i] - d[start] >= width ? line[i][2]! : initial
+      samples[i].gradePct = (to - from(x)) * 100 / width
     }
   }
   return samples
@@ -470,21 +483,24 @@ function steepIntervals({ line, d, gradeGaps }: Track): RouteRiskSegment[] {
     }
     // The grade varies linearly between events where either end of the window hits a vertex.
     // Intersect with the threshold continuously, without anchoring a sampling grid at the first stop.
-    const cursorHeight = () => {
-      let lo = start
-      return (t: number) => {
-        if (t <= d[start]) return line[start][2]!
-        if (t >= d[end]) return line[end][2]!
-        while (lo + 1 < end && d[lo + 1] < t) lo++
-        if (d[lo + 1] === t) return line[lo + 1][2]!
-        const z = line[lo][2]!
-        return z + (line[lo + 1][2]! - z) * ((t - d[lo]) / (d[lo + 1] - d[lo]))
-      }
-    }
-    const left = cursorHeight(), right = cursorHeight()
+    const left = heightCursor(line, d, start, end), right = heightCursor(line, d, start, end)
     const grade = (t: number) => (right(t + width) - left(t)) * 100 / width
     const limit = d[end] - width
     let x = d[start], g = grade(x), u = start + 1, v = start + 1
+    const include = (dir: number, y: number, h: number) => {
+      const p = dir * g, q = dir * h
+      if (Math.max(p, q) < threshold - 1e-8 || Math.min(p, q) > 35) return
+      // Only the part of the linear interval inside [threshold, 35] is evidence.
+      const crossing = (at: number) => x + (y - x) * (at - p) / (q - p)
+      const a = p < threshold - 1e-8 ? crossing(threshold) : p > 35 ? crossing(35) : x
+      const b = q < threshold - 1e-8 ? crossing(threshold) : q > 35 ? crossing(35) : y
+      if (a > b) return
+      if (sign && (dir !== sign || a - last > 150)) flush()
+      if (!sign) first = a
+      sign = dir
+      last = b + width
+      peak = Math.max(peak, Math.min(35, Math.max(p, q)))
+    }
     while (v < end && d[v] <= d[start] + width) v++
     while (x < limit) {
       const y = Math.min(d[u], d[v] - width, limit)
@@ -492,21 +508,12 @@ function steepIntervals({ line, d, gradeGaps }: Track): RouteRiskSegment[] {
       if (v < end && d[v] - width <= y) v++
       if (y <= x) continue
       const h = grade(y)
-      if (Math.max(Math.abs(g), Math.abs(h)) > 35) {
-        flush()
-      } else {
-        const dir = Math.sign(Math.abs(g) > Math.abs(h) ? g : h)
-        if (Math.max(Math.abs(g), Math.abs(h)) >= threshold - 1e-8) {
-          const crossing = g === h ? x : x + (y - x) * (dir * threshold - g) / (h - g)
-          const a = dir * g >= threshold - 1e-8 ? x : crossing
-          const b = dir * h >= threshold - 1e-8 ? y : crossing
-          if (sign && (dir !== sign || a - last > 150)) flush()
-          if (!sign) first = a
-          sign = dir
-          last = b + width
-          peak = Math.max(peak, Math.abs(g), Math.abs(h))
-        }
+      if (Math.max(Math.abs(g), Math.abs(h)) >= threshold - 1e-8) {
+        const firstSign = g <= h ? -1 : 1
+        include(firstSign, y, h)
+        include(-firstSign, y, h)
       }
+      if (Math.abs(h) > 35) flush()
       x = y
       g = h
     }
@@ -618,4 +625,33 @@ export function canResolvePlace(p: [number, number], zones: PrivacyZone[] | null
     (z.shapeType === 'circle' ? z.coordinates.length > 0 && Number.isFinite(z.radiusM) && z.radiusM >= 0 :
       z.shapeType === 'polygon' && z.coordinates.length >= 3) &&
     !isPointInsidePrivacyZone(p, z) && !isPointInsidePrivacyZone(rounded, z)))
+}
+
+/** Conservative bounds for requests which disclose an entire rectangle, including the date line. */
+export function canRequestBounds([west, south, east, north]: [number, number, number, number],
+  zones: PrivacyZone[] | null | undefined) {
+  if (!Array.isArray(zones) || ![west, south, east, north].every(Number.isFinite) ||
+      east <= west || north <= south || north > 90 || south < -90) return false
+  const center: [number, number] = [(west + east) / 2, (south + north) / 2]
+  if (!canResolvePlace(center, zones)) return false
+  return zones.every(zone => {
+    if (!zone.enabled) return true
+    let left = 180, right = -180, top = -90, bottom = 90
+    for (const [lon, lat] of zone.coordinates) {
+      left = Math.min(lon, left)
+      right = Math.max(lon, right)
+      top = Math.max(lat, top)
+      bottom = Math.min(lat, bottom)
+    }
+    if (zone.shapeType === 'circle') {
+      const radius = zone.radiusM / 110000
+      top += radius
+      bottom -= radius
+      const phi = Math.max(Math.abs(top), Math.abs(bottom))
+      const dx = phi >= 90 ? 360 : radius / Math.cos(phi * Math.PI / 180)
+      left -= dx
+      right += dx
+    }
+    return top < south || bottom > north || [-360, 0, 360].every(offset => left + offset > east || right + offset < west)
+  })
 }

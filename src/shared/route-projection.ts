@@ -58,10 +58,13 @@ export function projectLine(line: Coord[], lon: number, lat: number, start = 0, 
     }
     return offset
   }
-  if (end - start <= BLOCK * 2 || start || end !== line.length - 1) {
+  if (end - start <= BLOCK * 2) {
     scan(start, end, 0)
   } else {
     const data = blocks(line)
+    const first = Math.floor(start / BLOCK) * 5, limit = Math.ceil(end / BLOCK) * 5
+    let origin = data[first + 4]
+    for (let i = first / 5 * BLOCK; i < start; i++) origin += length(line[i], line[i + 1])
     const gap = (i: number) => {
       const a = data[i], b = data[i + 2]
       const dx = b - a > 180 || (lon >= a && lon <= b) ? 0 :
@@ -69,17 +72,17 @@ export function projectLine(line: Coord[], lon: number, lat: number, start = 0, 
       const dy = Math.max(data[i + 1] - lat, 0, lat - data[i + 3])
       return dx * dx + dy * dy
     }
-    let near = Infinity, at = 0
-    for (let i = 0; i < data.length; i += 5) {
+    let near = Infinity, at = first
+    for (let i = first; i < limit; i += 5) {
       const d = gap(i)
       if (d < near) { near = d; at = i }
     }
     const visit = (i: number) => {
       const lo = i / 5 * BLOCK
-      scan(lo, Math.min(lo + BLOCK, end), data[i + 4])
+      scan(Math.max(start, lo), Math.min(lo + BLOCK, end), i === first ? 0 : data[i + 4] - origin)
     }
     visit(at)
-    for (let i = 0; i < data.length; i += 5) if (i !== at && gap(i) <= best + 1e-18) visit(i)
+    for (let i = first; i < limit; i += 5) if (i !== at && gap(i) <= best + 1e-18) visit(i)
   }
   return { distanceM, snappedLon, snappedLat, segmentEndIndex, fraction, gap: best }
 }

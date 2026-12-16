@@ -16,9 +16,22 @@ const leg = (coordinates: Coord[], id = 'a'): RouteLeg => ({
 describe('continuous route measurements', () => {
   it.each([.59, .61, .91, 1.49])('preserves a sustained rise under %s m alternating noise', noise => {
     const line = Array.from({ length: 201 }, (_, i) => at(10 * i, 100 + .6 * i + i % 2 * noise))
-    expect(computeElevationGain(line)).toEqual({ ascentM: 120, descentM: 0 })
-    expect(computeElevationGain([...line].reverse())).toEqual({ ascentM: 0, descentM: 120 })
-    expect(measureCompletedRoutes([leg(line.slice(0, 96)), leg(line.slice(95))])).toMatchObject({ ascentM: 120, descentM: 0 })
+    const rise = Math.max(...line.map(p => p[2]!)) - 100
+    expect(computeElevationGain(line)).toEqual({ ascentM: rise, descentM: 0 })
+    expect(computeElevationGain([...line].reverse())).toEqual({ ascentM: 0, descentM: rise })
+    expect(measureCompletedRoutes([leg(line.slice(0, 96)), leg(line.slice(95))])).toMatchObject({ ascentM: Math.round(rise), descentM: 0 })
+  })
+  it('commits extrema before an unknown edge and never subtracts a small reversal from the previous leg', () => {
+    const line = [0, 100, 98.6, 300, 250, 251].map((z, i) => at(i * 1000, z))
+    expect(computeElevationGain(line, 0, 5, new Set([3]))).toEqual({ ascentM: 100, descentM: 50 })
+    const measured = measureCompletedRoutes([leg(line.slice(0, 2)), leg(line.slice(1, 3), 'b')])
+    expect(measured.legs.map(l => l.ascentM)).toEqual([100, 0])
+    expect(measured.descentM).toBe(0)
+  })
+  it('starts a descent at the local high even when the initial rise is below the noise threshold', () => {
+    const line = [10, 11.4, 9.8, 11.2].map((z, i) => at(i * 50, z))
+    expect(computeElevationGain(line).descentM).toBeCloseTo(1.6)
+    expect(computeElevationGain(line).ascentM).toBe(0)
   })
   it.each([[0, .25], [.1, 0], [1.95, 0], [2.01, 0], [0, 5]])('checks both axes of a %s m / %s m seam', (dx, dz) => {
     const line = Array.from({ length: 17 }, (_, i) => at(i * 20, 100 + 2.4 * i))

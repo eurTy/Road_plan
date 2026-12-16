@@ -1,6 +1,31 @@
 type Send = (url: string, port: MessagePort) => void
 type Read = (url: string, controller: AbortController) => Promise<ArrayBuffer>
 
+export type ShadeTile = { z: number; x: number; y: number }
+
+// Only listen for DEMs that other consumers actually load. Re-rendering a
+// partial shade records a fresh dependency list for any remaining neighbours.
+export function shadeDependencies() {
+  const pending = new Map<string, { tile: ShadeTile; missing: string[] }>()
+  return {
+    record(key: string, tile: ShadeTile, missing: string[]) {
+      pending.delete(key)
+      if (!missing.length) return
+      pending.set(key, { tile, missing })
+      if (pending.size > 100) pending.delete(pending.keys().next().value!)
+    },
+    available(key: string) {
+      const tiles: ShadeTile[] = []
+      for (const [id, item] of pending) {
+        if (!item.missing.includes(key)) continue
+        pending.delete(id)
+        tiles.push(item.tile)
+      }
+      return tiles
+    }
+  }
+}
+
 // Each tile has its own reply port. Cancelling a tile also cancels its worker
 // job and downloads that are no longer needed by another consumer.
 export async function requestTile(send: Send, url: string, signal: AbortSignal): Promise<ArrayBuffer> {

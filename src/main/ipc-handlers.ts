@@ -158,8 +158,9 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
       const privacyZones = routingPrivacyZones()
       const { createdDrafts, skippedWithdrawnCount } = await generateDraftCandidates(
         store,
-        { route: (points, mode) => routing.route(points, mode, undefined, undefined, privacyZones) },
-        track
+        routing,
+        track,
+        privacyZones
       )
       await store.save()
       return {
@@ -363,6 +364,7 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
       !Array.isArray(bbox) ||
       bbox.length !== 4 ||
       bbox.some((n) => !Number.isFinite(n)) ||
+      bbox[0] < -180 || bbox[2] > 180 || bbox[1] < -90 || bbox[3] > 90 ||
       bbox[0] >= bbox[2] ||
       bbox[1] >= bbox[3] ||
       bbox[2] - bbox[0] > 1.5 ||
@@ -370,7 +372,7 @@ export function registerIpcHandlers(store: GeoPackageStore, routing: BRouterServ
     ) {
       throw new Error('视野范围无效或跨度过大（单次查询限制 1.5° 以内，请适当放大地图）')
     }
-    return fetchParallelRoadCandidates(bbox)
+    return fetchParallelRoadCandidates(bbox, routingPrivacyZones())
   })
 
   ipcMain.handle(IPC.AMAP_DEFAULT_AVAILABLE, () => !!resolveAmapKey())

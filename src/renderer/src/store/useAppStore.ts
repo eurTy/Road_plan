@@ -199,6 +199,7 @@ interface ToastItem {
   id: string
   message: string
   type: 'info' | 'success' | 'warning' | 'error'
+  group?: 'strategy'
 }
 
 interface PlannerSnapshot {
@@ -254,6 +255,7 @@ interface AppState {
   undoStack: PlannerSnapshot[]
   redoStack: PlannerSnapshot[]
   hoverCoord: [number, number] | null
+  draggingProfile: boolean
   focusedRisk: FocusedRiskHighlight | null
   dismissedRiskKeys: string[]
 
@@ -290,7 +292,7 @@ interface AppState {
   addImportedTracks: (tracks: ParsedTrack[]) => void
   setSelectedSegmentId: (id: string | null) => void
   setRoadCandidates: (cands: RoadCandidate[]) => void
-  setHoverCoord: (coord: [number, number] | null) => void
+  setHoverCoord: (coord: [number, number] | null, dragging?: boolean) => void
   focusRiskSegment: (legIndex: number, risk: RouteRiskSegment) => void
   clearFocusedRisk: () => void
   selectRouteAlternative: (legId: string, choiceId?: string, at?: ChoicePoint) => void
@@ -300,7 +302,7 @@ interface AppState {
   setLastAuditReport: (report: AuditReportSummary | null) => void
   setDrawingPrivacyPolygon: (v: boolean) => void
   setDrawingFreehand: (v: boolean) => void
-  pushToast: (message: string, type?: ToastItem['type']) => void
+  pushToast: (message: string, type?: ToastItem['type'], group?: ToastItem['group']) => void
   dismissToast: (id: string) => void
 
   // Search Actions
@@ -1360,13 +1362,13 @@ function checkTransferJoin(legs: RouteLeg[], i: number, result: ComputedLeg): Co
 type SetAppState = (partial: Partial<AppState> | ((curr: AppState) => Partial<AppState> | AppState)) => void
 
 function reuseStrategy(state: AppState, requested: RouteLeg[], jobs: number[], mode: CyclingStrategy) {
-  if (!jobs.length) return
   const legs = requested.slice()
+  const reused = new Set<number>()
   const started = performance.now()
   for (const i of jobs) {
     const leg = state.legs[i], from = state.waypoints[i], to = state.waypoints[i + 1]
     if (!from || !to || leg.isPending || leg.isDirectFallback || activeLegTokens.has(leg.id) ||
-        leg.mergedBreaks?.length || mergedStopIndices(leg)?.length || reviews.has(leg.id)) return
+        leg.mergedBreaks?.length || mergedStopIndices(leg)?.length || reviews.has(leg.id)) continue
     const start = routedAnchor(state.legs[i - 1], true), end = routedAnchor(state.legs[i + 1], false)
     const a = start ? { ...from, lon: start[0], lat: start[1] } : from
     const b = end ? { ...to, lon: end[0], lat: end[1] } : to
@@ -1374,23 +1376,27 @@ function reuseStrategy(state: AppState, requested: RouteLeg[], jobs: number[], m
     const read = (id: string) => getCachedLeg(a, b, i, i + 1, mode, leg.viaCoords, leg.id, id)
     const hit = read(key) ?? read(strategySnapshotKey(key, leg.id))
     if (!hit || hit.mode !== mode || hit.reviewPending || hit.isPending || hit.selectedAlternativeId ||
-        !keepsRoadEndpoints(leg.coordinates, hit.coordinates)) return
+        !keepsRoadEndpoints(leg.coordinates, hit.coordinates) || checkTransferJoin(legs, i, hit).isDirectFallback) continue
+    // Test against neighbours already accepted in this pass as well as the old geometry of pending legs.
+    if (!joinsRoadNeighbours(legs, i, hit)) continue
     legs[i] = hit
+    reused.add(i)
   }
-  for (const i of jobs) {
-    if (checkTransferJoin(legs, i, legs[i]).isDirectFallback) return
-    for (const [a, b] of [[i - 1, i], [i, i + 1]]) {
-      const start = routedAnchor(legs[a], true), end = routedAnchor(legs[b], false)
-      if (start && end && fastHaversineMeters(start[0], start[1], end[0], end[1]) > 2) return
-    }
-  }
-  legCache.reuseMeasurements(legs)
+  if (!reused.size) return
+  if (reused.size === jobs.length) legCache.reuseMeasurements(legs)
   let routingLogs = state.routingLogs
-  for (const i of jobs) routingLogs = appendLog(routingLogs,
+  for (const i of reused) routingLogs = appendLog(routingLogs,
     routeLog(routeJobKey(++legJobTokenSeq), legs[i], performance.now() - started, state.passagePreferences))
-  return { legs, routingLogs, cuePoints: syncCueDistances(state.cuePoints, legs) }
+  return { reused, update: { legs, routingLogs, cuePoints: syncCueDistances(state.cuePoints, legs) } }
 }
 
+function joinsRoadNeighbours(legs: RouteLeg[], i: number, hit: RouteLeg) {
+  const points = [[routedAnchor(legs[i - 1], true), routedAnchor(hit, false)],
+    [routedAnchor(hit, true), routedAnchor(legs[i + 1], false)]]
+  return points.every(([a, b]) => !a || !b || fastHaversineMeters(a[0], a[1], b[0], b[1]) <= 2)
+}
+
+let strategyRevision = 0
 async function changeCyclingStrategy(get: () => AppState, set: SetAppState, mode: CyclingStrategy, legIndex?: number): Promise<void> {
   const s = get()
   const indices = legIndex === undefined ? s.legs.flatMap((leg, i) => isCyclingMode(leg.mode) ? [i] : []) : [legIndex]
@@ -1415,11 +1421,22 @@ async function changeCyclingStrategy(get: () => AppState, set: SetAppState, mode
   }
   if (!changed) return
   legCache.rememberMeasurements(s.legs)
-  const reused = reuseStrategy(get(), legs, jobs, mode)
-  set({ legs, isRouting: activeLegTokens.size > 0, ...cyclingHistory(s, mode, legIndex), focusedRisk: null, ...reused })
-  if (reused) return
-  await recomputeLegsBatch(get, set, jobs, { strategyChange: true, refreshInPlace: true,
+  const revision = ++strategyRevision
+  const cache = reuseStrategy(s, legs, jobs, mode)
+  const pending = jobs.filter(i => !cache?.reused.has(i))
+  set({ legs, isRouting: activeLegTokens.size > 0, ...cyclingHistory(s, mode, legIndex), focusedRisk: null, ...cache?.update })
+  if (pending.length) await recomputeLegsBatch(get, set, pending, { strategyChange: true, refreshInPlace: true,
     keepSolvedOnFailure: true, surfaceWarningToast: false })
+  const current = get()
+  if (revision !== strategyRevision || !jobs.length || current.legs.length !== s.legs.length ||
+      current.waypoints.some((p, i) => p.lon !== s.waypoints[i]?.lon || p.lat !== s.waypoints[i]?.lat) ||
+      current.legs.some((l, i) => l.id !== s.legs[i].id || l.isPending || l.isDirectFallback || l.requestedMode ||
+        s.legs[i].isPending || s.legs[i].isDirectFallback) || jobs.some(i => current.legs[i].mode !== mode)) return
+  const before = measureCompletedRoutes(s.legs), after = measureCompletedRoutes(current.legs)
+  const delta = (n: number, digits = 0) => (n > 0 ? '+' : '') + n.toFixed(digits)
+  const summary = [pending.length ? '较上条路线' : '已复用路线', delta((after.distanceM - before.distanceM) / 1000, 2) + ' km']
+  if (!before.partialElevation && !after.partialElevation) summary.push('爬升 ' + delta(after.ascentM - before.ascentM) + ' m')
+  current.pushToast(summary.join(' · '), 'info', 'strategy')
 }
 
 async function recomputeLegsBatch(
@@ -1499,11 +1516,15 @@ async function recomputeLegsBatch(
           if (resolved.aborted || !isLegJobActive(legId, token)) {
             return
           }
-          resolved = checkTransferJoin(s.legs, i, resolved)
+          const currentLegs = get().legs
+          const liveIndex = currentLegs.findIndex(l => l.id === legId)
+          if (liveIndex < 0) return
+          resolved = checkTransferJoin(currentLegs, liveIndex, resolved)
           const matches = (expected: Coord | undefined, actual: Coord | undefined) =>
             !expected || (actual && fastHaversineMeters(expected[0], expected[1], actual[0], actual[1]) <= 2)
-          const connected = matches(resolved.accessRerouted ? previousEnd : start, resolved.coordinates[0]) &&
-            matches(resolved.accessRerouted ? followingStart : end, resolved.coordinates.at(-1))
+          const checkNeighbours = resolved.accessRerouted || strategyChange
+          const connected = matches(checkNeighbours ? routedAnchor(currentLegs[liveIndex - 1], true) : start, resolved.coordinates[0]) &&
+            matches(checkNeighbours ? routedAnchor(currentLegs[liveIndex + 1], false) : end, resolved.coordinates.at(-1))
           if (!connected && resolved.accessRerouted === 'prohibition' && (strategyChange || keepGeometry)) {
             resolved = { ...resolved, coordinates: [], distanceM: 0, ascentM: 0, descentM: 0,
               isDirectFallback: true, blockedByProhibition: true, parts: undefined, review: undefined,
@@ -1634,6 +1655,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   undoStack: [],
   redoStack: [],
   hoverCoord: null,
+  draggingProfile: false,
   focusedRisk: null,
   dismissedRiskKeys: currentDismissedRiskKeys,
 
@@ -1712,7 +1734,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => ({ importedRawTracks: [...s.importedRawTracks, ...tracks] })),
   setSelectedSegmentId: (selectedSegmentId) => set({ selectedSegmentId }),
   setRoadCandidates: (roadCandidates) => set({ roadCandidates }),
-  setHoverCoord: (hoverCoord) => set({ hoverCoord }),
+  setHoverCoord: (hoverCoord, draggingProfile = false) => set({ hoverCoord, draggingProfile }),
   reconstructCorridor: async (legId, choiceId) => {
     const s = get()
     const leg = s.legs.find(l => l.id === legId)
@@ -1912,12 +1934,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   setDrawingPrivacyPolygon: (isDrawingPrivacyPolygon) => set({ isDrawingPrivacyPolygon }),
   setDrawingFreehand: (isDrawingFreehand) => set({ isDrawingFreehand }),
 
-  pushToast: (message, type = 'info') => {
+  pushToast: (message, type = 'info', group) => {
     const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
     set((s) => {
       // Deduplicate identical active toast messages and keep at most 4 visible toasts
-      const filtered = s.toasts.filter((t) => t.message !== message)
-      return { toasts: [...filtered.slice(-3), { id, message, type }] }
+      const filtered = s.toasts.filter((t) => t.message !== message && (!group || t.group !== group))
+      return { toasts: [...filtered.slice(-3), { id, message, type, group }] }
     })
     setTimeout(() => {
       set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }))
@@ -2032,6 +2054,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     await recomputeLegsBatch(get, set, targetIndices, {
       onlyCycling: true,
+      bypassCache: true,
       toastOnErrorPrefix: '禁行绕行重算失败',
       mapViaCoords: (leg) =>
         leg.viaCoords?.filter((v) => fastHaversineMeters(v[0], v[1], lon, lat) > radiusM * 1.25)
@@ -2060,6 +2083,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     await recomputeLegsBatch(get, set, targetIndices, {
       onlyCycling: true,
+      bypassCache: true,
       skipLockedLongVia: true,
       surfaceWarningToast: false
     })
@@ -2075,6 +2099,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     await recomputeLegsBatch(get, set, 'all', {
       onlyCycling: true,
+      bypassCache: true,
       skipLockedLongVia: true,
       surfaceWarningToast: false
     })

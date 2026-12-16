@@ -1,6 +1,7 @@
 import type { LayerSpecification, Map as MapLibreMap, MapSourceDataEvent } from 'maplibre-gl'
-import { canResolvePlace } from '@shared/geo'
+import { canRequestBounds, canResolvePlace } from '@shared/geo'
 import type { BasemapId, PrivacyZone, RouteLeg, RouteWaypoint } from '@shared/types'
+import type { ShadeTile } from './terrain-channel'
 
 interface Camera {
   basemap: BasemapId
@@ -56,30 +57,11 @@ export function terrainTileAllowed(url: string, zones: PrivacyZone[] | undefined
   const latitude = (v: number) => Math.atan(Math.sinh(Math.PI * (1 - 2 * v / size))) * 180 / Math.PI
   const west = longitude(x - margin), east = longitude(x + 1 + margin)
   const north = latitude(y - margin), south = latitude(y + 1 + margin)
-  return zones.every(zone => {
-    if (zone?.enabled === false) return true
-    if (!canResolvePlace([longitude(x + .5), latitude(y + .5)], [zone])) return false
-    let left = 180, right = -180, top = -90, bottom = 90
-    for (const [lon, lat] of zone.coordinates) {
-      left = Math.min(lon, left)
-      right = Math.max(lon, right)
-      top = Math.max(lat, top)
-      bottom = Math.min(lat, bottom)
-    }
-    if (zone.shapeType === 'circle') {
-      const radius = zone.radiusM / 110000
-      top += radius
-      bottom -= radius
-      const phi = Math.max(Math.abs(top), Math.abs(bottom))
-      const dx = phi >= 90 ? 360 : radius / Math.cos(phi * Math.PI / 180)
-      left -= dx
-      right += dx
-    }
-    return top < south || bottom > north || [-360, 0, 360].every(offset => left + offset > east || right + offset < west)
-  })
+  return canRequestBounds([west, south, east, north], zones)
 }
 
 interface TerrainOptions {
+  worker?: Worker
   dem: string
   contours: string
   showContours: boolean
@@ -138,6 +120,25 @@ export function mountTerrain(map: MapLibreMap, options: TerrainOptions) {
     }
   ]
   let removed = false
+  const refresh = new Map<string, ShadeTile>()
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined
+  const flushShades = () => {
+    clearTimeout(refreshTimer)
+    refreshTimer = undefined
+    if (removed || !refresh.size || !map.getSource('terrain-shade') || !map.isSourceLoaded('terrain-shade')) return
+    const tiles = [...refresh.values()]
+    refresh.clear()
+    map.refreshTiles('terrain-shade', tiles)
+  }
+  const lateNeighbours = ({ data }: MessageEvent<{ refreshShades?: ShadeTile[] }>) => {
+    if (removed || !data.refreshShades) return
+    for (const tile of data.refreshShades) {
+      refresh.set([tile.z, tile.x, tile.y].join('/'), tile)
+      if (refresh.size > 100) refresh.delete(refresh.keys().next().value!)
+    }
+    // MapLibre ignores reloads on tiles that are still loading. Retry on idle.
+    refreshTimer ??= setTimeout(flushShades, 120)
+  }
   let initialTimeout: ReturnType<typeof setTimeout> | undefined
   let enabled = options.showContours, ready = false, reported = false, failed = false
   const resetStatus = () => {
@@ -171,6 +172,10 @@ export function mountTerrain(map: MapLibreMap, options: TerrainOptions) {
   const destroy = () => {
     if (removed) return
     removed = true
+    options.worker?.removeEventListener('message', lateNeighbours)
+    if (options.worker) map.off('idle', flushShades)
+    clearTimeout(refreshTimer)
+    refresh.clear()
     if (options.onStatus) {
       map.off('moveend', resetStatus)
       map.off('idle', onIdle)
@@ -192,6 +197,10 @@ export function mountTerrain(map: MapLibreMap, options: TerrainOptions) {
     map.addSource('terrain-contours', { type: 'vector', tiles: [options.contours], minzoom: 10, maxzoom: 15 })
     for (const layer of layers) map.addLayer(layer, before)
     map.on('sourcedata', onData)
+    if (options.worker) {
+      options.worker.addEventListener('message', lateNeighbours)
+      map.on('idle', flushShades)
+    }
     if (options.onStatus) {
       map.on('moveend', resetStatus)
       map.on('idle', onIdle)

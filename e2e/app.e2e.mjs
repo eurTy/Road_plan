@@ -181,7 +181,10 @@ async function main() {
         const parsed = new URL(reqUrl, 'http://127.0.0.1')
         const rawLonlats = parsed.searchParams.get('lonlats') || '116.39,39.9|116.41,39.91'
         const pairs = rawLonlats.split('|').map((p) => p.split(',').map(Number))
+        const farStops = process.argv.includes('--map-offset-far') ? pairs.map(p => [...p]) : undefined
+        if (farStops) pairs.at(-1)[1] += .011
         if (process.argv.includes('--map-input')) pairs.at(-1)[1] += .00025
+        if (process.argv.includes('--map-offset')) pairs.at(-1)[1] += .0008
         if (process.argv.includes('--port-transfer') && Math.abs(pairs[0][0] - 114.118) < .001 &&
             Math.abs(pairs.at(-1)[0] - 114.11906) < .001) {
           res.writeHead(400)
@@ -249,9 +252,12 @@ async function main() {
             features: [
               {
                 type: 'Feature',
-                properties: { messages },
+                properties: { messages, 'track-length': farStops && length({ type: 'LineString', coordinates: coords }, { units: 'meters' }) },
                 geometry: { type: 'LineString', coordinates: coords }
-              }
+              },
+              ...(farStops ?? []).map(coordinates => ({
+                type: 'Feature', properties: { type: 'via' }, geometry: { type: 'Point', coordinates }
+              }))
             ]
           })
         )
@@ -509,6 +515,47 @@ async function main() {
       assert.deepEqual(await win.evaluate(() => window.__roadplanMap.getCenter().toArray()), [115, 31])
       assert.deepEqual(runtimeErrors, [])
       console.log('E2E PASS: GeoIP centered a fresh project, late position did not override navigation')
+      return
+    }
+    if (process.argv.includes('--map-offset-far')) {
+      await clickReviewStops([[9, 49.6], [9.16, 49.6]])
+      const detail = win.getByTestId('stop-road-match-1')
+      await detail.getByText('采用接道点').waitFor({ state: 'visible', timeout: 12000 })
+      assert.equal(await detail.getAttribute('data-level'), 'far')
+      assert.match(await detail.locator('summary').innerText(), /建议重选/)
+      await detail.locator('summary').click()
+      assert.equal(await detail.evaluate(el => el.open), false)
+      assert.deepEqual(runtimeErrors, [])
+      console.log('E2E PASS: major offsets open by default and can be collapsed')
+      return
+    }
+    if (process.argv.includes('--map-offset')) {
+      await clickReviewStops([[9, 49.6], [9.16, 49.6]])
+      const detail = win.getByTestId('stop-road-match-1')
+      await detail.waitFor()
+      assert.equal(await detail.evaluate(el => el.open), false)
+      const pin = win.locator('button.matched-stop').first()
+      await pin.waitFor()
+      const original = win.locator('[data-stop-coordinates]').nth(1)
+      const xy = await original.getAttribute('data-stop-coordinates')
+      await win.evaluate(() => window.__roadplanMap.jumpTo({ center: [9.16, 49.6004], zoom: 16 }))
+      await pin.click()
+      await win.waitForFunction(() => document.querySelector('.road-match[open]') && !window.__roadplanMap.isMoving())
+      const visible = await win.evaluate(() => {
+        const stop = document.querySelector('[data-waypoint-index="1"]')
+        const pin = document.querySelector('.matched-stop')
+        const left = document.querySelector('#workbench').getBoundingClientRect().right
+        const bottom = document.querySelector('.elevation-island').getBoundingClientRect().top
+        return [stop, pin].every(el => {
+          const rect = el.getBoundingClientRect()
+          return rect.left > left && rect.right < innerWidth && rect.top > 0 && rect.bottom < bottom
+        })
+      })
+      assert(visible, 'Both the selected point and its matched road must remain visible')
+      assert.equal(await original.getAttribute('data-stop-coordinates'), xy)
+      assert.equal(await win.locator('[data-stop-coordinates]').count(), 2)
+      assert.deepEqual(runtimeErrors, [])
+      console.log('E2E PASS: offset pin opens details and fits both points without editing stops')
       return
     }
     if (process.argv.includes('--map-input')) {

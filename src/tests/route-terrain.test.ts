@@ -8,7 +8,7 @@ import type { Coord, PrivacyZone, ProjectStatePayload, RouteLeg } from '../share
 const signal = new AbortController().signal
 const tile = (z: number) => new Float32Array(256 * 256).fill(z)
 function mixed(): RouteLeg {
-  const coordinates: Coord[] = [[.001, 0, 7], [.002, 0, 10], [.003, 0], [.004, 0], [.005, 0, 9]]
+  const coordinates: Coord[] = [[.001, -.005, 7], [.002, -.005, 10], [.003, -.005], [.004, -.005], [.005, -.005, 9]]
   return { id: 'test', fromIndex: 0, toIndex: 1, mode: 'cycle-main', coordinates, distanceM: 445,
     ascentM: 3, descentM: 0, parts: [
       { source: 'local-brouter', startIndex: 0, endIndex: 1 },
@@ -42,9 +42,24 @@ describe('terrain profile after road edits', () => {
     l.coordinates = [[step, 0], [step * 2, 0]]
     l.parts = [{ source: 'amap-cycling', startIndex: 0, endIndex: 1 }]
     const data = tile(-12)
-    data[0] = -10
+    data[0] = data[255 * 256] = -10
     const view = await terrainProfile([l], [], [], async () => data, signal)
     expect(view![0].coordinates.map(c => c[2])).toEqual([-11, -12])
+  })
+
+  it('blends four neighbouring tiles at a seam and refuses incomplete samples', async () => {
+    const l = mixed()
+    l.coordinates = [[0, 0], [0.0001, 0, 20]]
+    l.parts = [{ source: 'amap-cycling', startIndex: 0, endIndex: 1 }]
+    const read = vi.fn(async (url: string) => {
+      const [x, y] = url.split('/').slice(-2).map(Number)
+      return tile((x - 2047) * 8 + (y - 2047) * 4)
+    })
+    const view = await terrainProfile([l], [], [], read, signal)
+    expect(read).toHaveBeenCalledTimes(4)
+    expect(view![0].coordinates[0][2]).toBeCloseTo(6)
+    read.mockRejectedValueOnce(new Error('tile unavailable'))
+    expect(await terrainProfile([l], [], [], read, signal)).toBeUndefined()
   })
 
   it('skips ferries, flagged structures, previews, incomplete legs and graph-only gaps', async () => {
@@ -68,6 +83,17 @@ describe('terrain profile after road edits', () => {
     await terrainProfile([mixed()], [], [zone], read, signal)
     await terrainProfile([{ ...mixed(), viaCoords: [[.05, -.05]] }], [], [zone], read, signal)
     expect(read).not.toHaveBeenCalled()
+  })
+
+  it('limits a private waypoint to affected legs without requesting the protected tile', async () => {
+    const zone = { enabled: true, shapeType: 'circle', coordinates: [[.5, -.05]], radiusM: 10 } as PrivacyZone
+    const read = vi.fn(async () => tile(15))
+    const privateLeg: RouteLeg = { ...mixed(), viaCoords: [[.5, -.05]] }
+    const view = await terrainProfile([privateLeg, mixed()], [], [zone], read, signal)
+    expect(view![0]).toBe(privateLeg)
+    expect(view![1].coordinates[2][2]).toBeCloseTo(15)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(read).toHaveBeenCalledWith('dem-shared://12/2048/2048', signal)
   })
 
   it('keeps the original gap on errors or no-data and ignores stale results after a new drag', async () => {

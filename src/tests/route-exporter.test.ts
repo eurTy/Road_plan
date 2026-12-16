@@ -197,6 +197,17 @@ it('refuses to invent a cycling connection at independently snapped via points',
 })
 
 describe('Route Exporter (GPX & Garmin FIT Course Round-Trip)', () => {
+  it('spreads the cue quota over the entire itinerary including the last turns', () => {
+    const coordinates = Array.from({ length: 121 }, (_, i): [number, number, number] =>
+      [Math.floor(i / 2) * .003, Math.ceil(i / 2) * .003, 100])
+    const distanceM = computeGeodesicLengthMeters(coordinates)
+    const cues = generateAutoNavigationCuePoints({ ...SAMPLE_PLAN, cuePoints: [], totalDistanceM: distanceM,
+      legs: [{ ...SAMPLE_PLAN.legs[0], coordinates, distanceM }] })
+    expect(cues).toHaveLength(80)
+    expect(cues[0].distanceM).toBeLessThan(.05 * distanceM)
+    expect(cues.at(-1)!.distanceM).toBeGreaterThan(.95 * distanceM)
+    expect(cues.every((c, i) => !i || c.distanceM > cues[i - 1].distanceM)).toBe(true)
+  })
   it('generates valid GPX 1.1 XML with trkpt and wpt', () => {
     const xml = buildRouteGpxXml(SAMPLE_PLAN)
     expect(xml).toContain('<gpx version="1.1"')

@@ -43,6 +43,39 @@ describe('manual corridor proof', () => {
     expect(graphGuide(target, window, [row], () => true)).toBeUndefined()
   })
 
+  it('uses continuous short edges but never treats a ramp, a blocked lane or the opposite direction as a guide', () => {
+    const window = divergentRuns(target, original).windows[0]
+    const dense = Array.from({ length: 17 }, (_, i): Coord => [10.019 + i * .000125, 48.00603, 51])
+    const pick = (tags: string, slice = dense) => graphGuide(target, window, [{ ...row, tags, slice }], () => false)
+    expect(pick('highway=residential')).toBeDefined()
+    expect(pick('highway=unclassified')).toBeDefined()
+    expect(pick('highway=unclassified', dense.slice(0, 4))).toBeUndefined()
+    expect(pick('highway=unclassified', [...dense].reverse())).toBeUndefined()
+    const offset = dense.map(([x]): Coord => [x, 48.00611, 51])
+    expect(pick('highway=primary lanes=4 cycleway=track', offset)).toBeDefined()
+    for (const tags of ['highway=primary lanes=4', 'highway=primary_link cycleway=track',
+      'highway=residential bicycle=no cycleway=lane', 'highway=primary lanes=4 cycleway=separate']) {
+      expect(pick(tags, offset)).toBeUndefined()
+    }
+  })
+
+  it('joins adjacent short audit rows only with continuous, same-road and same-direction evidence', () => {
+    const window = divergentRuns(target, original).windows[0]
+    const a: Coord = [10.0195, 48.00603, 51], b: Coord = [10.02, 48.00603, 51], c: Coord = [10.0205, 48.00603, 51]
+    const first = { ...row, slice: [a, b] }, second = { ...row, slice: [b, c] }
+    const pick = (rows: Parameters<typeof graphGuide>[2]) => graphGuide(target, window, rows, () => false)
+    expect(pick([first])).toBeUndefined()
+    expect(pick([first, second])?.point[1]).toBeCloseTo(48.00603)
+    expect(first.slice).toEqual([a, b])
+    expect(pick([first, null, second])).toBeUndefined()
+    for (const unsafe of [{ tags: 'highway=secondary' }, { tags: row.tags + ' tunnel=yes' },
+      { tags: row.tags + ' bicycle=no' }, { nodeTags: 'barrier=gate' }, { gradeUnknown: true as const },
+      { slice: [b, a] }, { slice: [[10.0201, 48.00603, 51] as Coord, c] },
+      { slice: [[b[0], b[1], 63] as Coord, c] }]) {
+      expect(pick([first, { ...second, ...unsafe }])).toBeUndefined()
+    }
+  })
+
   it('does not offer blocked, oversized or already audited lines', () => {
     const { choice } = request()
     expect(canReconstructCorridor(choice)).toBe(true)

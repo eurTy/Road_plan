@@ -147,13 +147,25 @@ async function test() {
           const fill = [...chart.ctx.getImageData(Math.round(x * dpr), Math.round((y + 9) * dpr), 1, 1).data]
           const bounds = chart.canvas.getBoundingClientRect()
           const xAt = fraction => bounds.left + chart.scales.x.getPixelForValue(fraction * chart.scales.x.max)
-          return { color, fill, background: segment.style.backgroundColor, startX: xAt(2.5 / 6), endX: xAt(4 / 6),
+          const ctx = document.createElement('canvas').getContext('2d')
+          const pixel = (value, alpha = 1) => {
+            ctx.clearRect(0, 0, 1, 1)
+            ctx.globalAlpha = alpha
+            ctx.fillStyle = value
+            ctx.fillRect(0, 0, 1, 1)
+            return [...ctx.getImageData(0, 0, 1, 1).data]
+          }
+          return { color, fill, background: pixel(segment.style.backgroundColor), expected: pixel(color, 0x30 / 255),
+            startX: xAt(2.5 / 6), endX: xAt(4 / 6),
             y: bounds.top + chart.chartArea.top + chart.chartArea.height / 2, continuous: data.every(p => Number.isFinite(p.y)),
             shoulders: [data[segment.start].y, data[segment.end].y] }
         })
         assert(gray?.continuous, 'The missing profile should be continuous and gray')
         assert.deepEqual(gray.shoulders, [30, 35])
-        assert.equal(gray.background, gray.color + '30')
+        const premultiplied = ([r, g, b, a]) => [r, g, b].map(v => Math.round(v * a / 255)).concat(a)
+        const expected = premultiplied(gray.expected)
+        assert(premultiplied(gray.background).every((v, i) => Math.abs(v - expected[i]) <= 1),
+          'The rendered background should match the muted theme color at 19% opacity: ' + JSON.stringify(gray))
         assert(gray.fill[3] > 20 && gray.fill[3] < 100, 'The gray segment should have a translucent fill')
         await page.mouse.move(gray.startX, gray.y)
         await page.waitForFunction(() => /估算海拔 .*坡度未知/.test(window.getChart().tooltip.body?.[0]?.lines[0]), null, { timeout: 3000 })

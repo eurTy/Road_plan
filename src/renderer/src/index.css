@@ -647,19 +647,33 @@ html[data-theme="dark"] .routing-dialog input::placeholder { color: rgb(245 251 
 }
 
 .requested-stop {
-  background: var(--color-workspace) !important;
-  color: var(--color-ink);
-  border-color: currentColor;
+  outline: 2px dashed var(--warn);
+  outline-offset: 2px;
 }
+.road-match[data-level=warning] summary { color: var(--warn); font-weight: 600; }
+.road-match[data-level=far] summary { color: var(--danger); font-weight: 600; }
+.matched-stop[data-level=warning] { --pin-color: var(--warn); }
+.matched-stop[data-level=far] { --pin-color: var(--danger); }
 .matched-stop {
-  width: 10px;
-  height: 10px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  cursor: pointer;
+  background: transparent;
+  border-radius: 50%;
+}
+.matched-stop::after {
+  content: "";
+  width: 12px;
+  height: 12px;
   border: 2px solid white;
   border-radius: 50%;
-  background: #087957;
+  background: var(--pin-color, #087957);
   box-shadow: 0 1px 4px #0006;
-  pointer-events: none;
 }
+.matched-stop:is(:hover, :focus-visible)::after { outline: 3px solid var(--pin-color, #087957); }
 [data-theme=light] :is(.project-tools .project-action, .search-island > .ui-glass, .elevation-island) {
   background-image: radial-gradient(ellipse at center, rgb(255 255 255 / 46%) 45%, transparent 100%);
 }

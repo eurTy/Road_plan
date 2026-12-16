@@ -179,7 +179,7 @@ export function MapRouteChoices({ map, legs, crs, enabled, interactive, styleEpo
       })
     }
     const close = () => setOpen(null)
-    const moving = () => { dirty = true; close(); setSlots(new Map()) }
+    const moving = () => { dirty = true; close() }
     const changed = () => { dirty = true; schedule() }
     const surface = map.getContainer().parentElement
     surface?.addEventListener(controlsMoved, changed)
