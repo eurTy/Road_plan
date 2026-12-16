@@ -147,7 +147,7 @@ export async function exportSanitizedFootprints(
   const sanitizedGpkgSha256 = sha256Buffer(sanitizedBytes)
 
   const reportPath = path.join(outputDir, 'audit-report.md')
-  const reportMd = `# RoadPlan Studio · 足迹重建与脱敏交付报告
+  const reportMd = `# Meridian · 子午线 · 足迹重建与脱敏交付报告
 
 - 生成时间：${new Date().toISOString()}
 - 私有主档：\`${store.getFilePath()}\`

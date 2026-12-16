@@ -1,5 +1,9 @@
 appId: com.roadplan.studio
-productName: RoadPlan Studio
+productName: Meridian
+publish:
+  provider: github
+  owner: eurTy
+  repo: Meridian
 directories:
   buildResources: build
   output: dist
@@ -34,9 +38,10 @@ win:
   icon: build/icon.ico
   signExecutable: false
 portable:
-  artifactName: "RoadPlan-Studio-${version}-Portable.${ext}"
+  artifactName: "Meridian-${version}-Portable.${ext}"
   unpackDirName: true
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
-  artifactName: "RoadPlan-Studio-Setup-${version}.${ext}"
+  shortcutName: "Meridian · 子午线"
+  artifactName: "Meridian-Setup-${version}.${ext}"

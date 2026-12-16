@@ -1,0 +1,38 @@
+name: 问题反馈
+description: 报告可复现的路线规划、地图显示、足迹或导出问题
+body:
+  - type: markdown
+    attributes:
+      value: 这里是公开页面。请用公共地点或模拟轨迹复现，勿上传高德 Key、私有服务地址、未经脱敏的路书或日志。
+  - type: input
+    id: build
+    attributes:
+      label: Meridian 版本与系统
+      placeholder: v1.2.0 便携版，Windows 11 x64
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 相关功能
+      options:
+        - 选线、里程或爬升
+        - 地图、地形与操作
+        - 离线路网与在线服务
+        - 历史足迹与项目恢复
+        - 路书导出
+        - 安装、升级或其他
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 如涉及路线，请注明可公开的测试地点、骑行策略、通行偏好和使用的引擎。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 实际结果与期望结果
+      description: 可以附脱敏后的截图。地图显示问题请注明底图、缩放比例和 2D 或 3D 模式。
+    validations:
+      required: true

@@ -256,7 +256,7 @@ export function buildRouteGpxXml(input: RoutePlan): string {
   })
 
   return `<?xml version="1.0" encoding="UTF-8"?>
-<gpx version="1.1" creator="RoadPlan Studio" xmlns="http://www.topografix.com/GPX/1/1">
+<gpx version="1.1" creator="Meridian" xmlns="http://www.topografix.com/GPX/1/1">
   <metadata>
     <name>${escapeXml(input.name)}</name>
     <time>${new Date().toISOString()}</time>
@@ -306,7 +306,7 @@ export function buildRouteFitBytes(input: RoutePlan, startTime = new Date()): Ui
   encoder.writeMesg({
     mesgNum: Profile.MesgNum.COURSE,
     sport: 'cycling',
-    name: truncateUtf8Bytes(plan.name || 'RoadPlan Route', 31)
+    name: truncateUtf8Bytes(plan.name || 'Meridian Route', 31)
   } as Parameters<Encoder['writeMesg']>[0])
 
   let cumDistM = 0

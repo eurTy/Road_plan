@@ -1,4 +1,4 @@
-# RoadPlan Studio（迹路工作台）高强度功能测试规划
+# Meridian · 子午线高强度功能测试规划
 
 > 版本：v1.0　｜　编制日期：2026-12-07　｜　被测对象：`roadplan-studio` v1.0.0（Electron 35 + React 19 + sql.js）
 > 编制依据：源码静态走查（`src/main`、`src/shared`、`src/renderer`、`src/tests` 共 42 个文件 / 约 10,000 行）+ 现有自动化基线实跑结果

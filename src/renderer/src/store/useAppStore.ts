@@ -87,7 +87,7 @@ function plannerApi() {
 function getRoadPlanApi(): RoadPlanAPI {
   const api = plannerApi()
   if (!api) {
-    throw new Error('RoadPlan IPC API is not initialized')
+    throw new Error('Meridian IPC API is not initialized')
   }
   return api
 }

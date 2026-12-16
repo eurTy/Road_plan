@@ -1,4 +1,4 @@
-# RoadPlan Studio 路线权重与回归复验
+# Meridian 路线权重与回归复验
 
 2026-12-10。基线为 `6232e0a`，对照引擎为 BRouter 1.7.10。
 

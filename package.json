@@ -1,9 +1,19 @@
 {
-  "name": "roadplan-studio",
-  "version": "1.1.6",
-  "description": "RoadPlan Studio (迹路工作台) - Windows 2-in-1 Route Planner & Personal Footprint Workbench",
+  "name": "meridian-desktop",
+  "productName": "Meridian",
+  "version": "1.2.0",
+  "description": "Meridian · 子午线，Windows 骑行路书规划与个人足迹管理工具",
   "main": "./out/main/index.js",
-  "author": "RoadPlan Studio",
+  "author": "eurTy",
+  "homepage": "https://github.com/eurTy/Meridian",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eurTy/Meridian.git"
+  },
+  "bugs": {
+    "url": "https://github.com/eurTy/Meridian/issues"
+  },
+  "keywords": ["cycling", "route-planner", "brouter", "maplibre", "gpx", "fit", "geopackage"],
   "license": "MIT",
   "scripts": {
     "dev": "electron-vite dev",

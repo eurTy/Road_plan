@@ -6,12 +6,22 @@
  */
 import path from 'path'
 import os from 'os'
+import { mkdirSync } from 'node:fs'
 import { app, BrowserWindow, shell } from 'electron'
 import { GeoPackageStore } from './db/geopackage'
 import { closeCompanionWindows, registerIpcHandlers } from './ipc-handlers'
 import { BRouterService } from './routing/brouter-service'
 import { NationalRoadTiles } from './routing/national-roads'
 import { IPC } from '../shared/ipc'
+
+// v1.1.x stored the project, Chromium profile and tile cache together.
+if (process.platform === 'win32' && !app.commandLine.hasSwitch('user-data-dir') &&
+    !process.argv.some(arg => arg.startsWith('--user-data-dir='))) {
+  const profile = path.join(app.getPath('appData'), 'roadplan-studio')
+  mkdirSync(profile, { recursive: true })
+  app.setPath('userData', profile)
+  app.setPath('sessionData', profile)
+}
 
 let mainWindow: BrowserWindow | null = null
 const store = new GeoPackageStore()

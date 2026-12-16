@@ -44,7 +44,7 @@ export function amapCyclingReviewUrl(points: [[number, number], [number, number]
     return `${lon.toFixed(6)},${lat.toFixed(6)},`
   }
   const params = new URLSearchParams({
-    from: format(points[0]), to: format(points[1]), type: 'ride', ride_type: 'bike', platform: 'pc', src: 'RoadPlanStudio'
+    from: format(points[0]), to: format(points[1]), type: 'ride', ride_type: 'bike', platform: 'pc', src: 'Meridian'
   })
   return `https://www.amap.com/ssr/embed/dir?${params}`
 }

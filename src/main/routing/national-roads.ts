@@ -3,7 +3,7 @@ import { PbfReader } from 'pbf'
 import { geojsonRbush, lineString } from '@turf/turf'
 import { bearingRadians, computeDistanceAlongRouteMeters, fastHaversineMeters, interpolateRouteCoordinate, pointToSegmentMeters } from '../../shared/geo'
 import type { Coord } from '../../shared/types'
-import { fetchWithProxy } from './net-fetch'
+import { desktopUserAgent, fetchWithProxy } from './net-fetch'
 
 const TILEJSON_URL = 'https://tiles.openfreemap.org/planet'
 const MAX_TILES = 16
@@ -119,7 +119,7 @@ export class NationalRoadTiles implements NationalRoadSource {
   async find(coordinates: Coord[], signal: AbortSignal, fetchTile: TileFetch = fetchWithProxy): Promise<NationalRoadData> {
     const extent = tileExtent(coordinates)
     if (extent.length === 0) return { roads: [], toleranceM: 0 }
-    const options = { signal, headers: { 'User-Agent': 'RoadPlanStudio/1.0 NationalRoads' } }
+    const options = { signal, headers: { 'User-Agent': desktopUserAgent } }
     if (!this.metadata || this.metadata.expires <= Date.now()) {
       const response = await fetchTile(TILEJSON_URL, options)
       if (!response.ok) return { roads: [], toleranceM: 0 }

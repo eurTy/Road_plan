@@ -2,7 +2,7 @@
  * @file src/main/db/migrations.ts
  * @description OGC GeoPackage (.gpkg) 数据库初始化 DDL 脚本。
  * 包含标准 OGC 空间元表（`gpkg_spatial_ref_sys`、`gpkg_contents`、`gpkg_geometry_columns`）
- * 以及 RoadPlan Studio 7 张核心审计台账表（`footprint_segments`、`journeys`、`sources`、
+ * 以及 Meridian 7 张核心审计台账表（`footprint_segments`、`journeys`、`sources`、
  * `records`、`visits`、`decisions`、`releases`）与 `privacy_zones` 隐私禁区表。
  */
 export const GPKG_SCHEMA_SQL = `
@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS footprint_segments (
 );
 
 INSERT OR IGNORE INTO gpkg_contents (table_name, data_type, identifier, description, srs_id) VALUES
-  ('footprint_segments', 'features', 'footprint_segments', 'RoadPlan Studio reconstructed footprint centerlines', 4326);
+  ('footprint_segments', 'features', 'footprint_segments', 'Meridian reconstructed footprint centerlines', 4326);
 
 INSERT OR IGNORE INTO gpkg_geometry_columns (table_name, column_name, geometry_type_name, srs_id, z, m) VALUES
   ('footprint_segments', 'geom', 'LINESTRING', 4326, 0, 0);

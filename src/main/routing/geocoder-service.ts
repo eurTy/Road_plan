@@ -7,7 +7,7 @@
 import { gcj02ToWgs84Coord } from '../../shared/coords'
 import { fastHaversineMeters } from '../../shared/geo'
 import type { SearchPlaceOptions, SearchPlaceResult } from '../../shared/types'
-import { fetchWithProxy } from './net-fetch'
+import { desktopUserAgent, fetchWithProxy } from './net-fetch'
 
 const NOMINATIM_URL = 'https://nominatim.openstreetmap.org/search'
 const PHOTON_URL = 'https://photon.komoot.io/api/'
@@ -152,7 +152,7 @@ async function searchNominatim(query: string, options?: SearchPlaceOptions): Pro
   }
   const res = await geocoderFetch(`${NOMINATIM_URL}?${params.toString()}`, {
     headers: {
-      'User-Agent': 'RoadPlanStudio/1.0 (desktop-route-planner)'
+      'User-Agent': desktopUserAgent
     },
     signal: AbortSignal.timeout(8000)
   })
@@ -209,7 +209,7 @@ async function searchPhoton(query: string, options?: SearchPlaceOptions): Promis
     params.set('lat', String(options.center[1]))
   }
   const res = await geocoderFetch(`${PHOTON_URL}?${params.toString()}`, {
-    headers: { 'User-Agent': 'RoadPlanStudio/1.0' },
+    headers: { 'User-Agent': desktopUserAgent },
     signal: AbortSignal.timeout(8000)
   })
   if (!res.ok) return []

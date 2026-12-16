@@ -1,4 +1,4 @@
-# RoadPlan: one bicycle network, three whole-route objectives (BRouter 1.7.10).
+# Meridian cycling network and route objectives (BRouter 1.7.10).
 ---context:global
 assign validForBikes = true
 assign considerTurnRestrictions = true

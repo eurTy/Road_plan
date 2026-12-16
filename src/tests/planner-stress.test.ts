@@ -1,4 +1,5 @@
 import { routeLog } from '../renderer/src/store/routing-log'
+import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -1105,7 +1106,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
   })
 
   it('aborts superseded rapid previews and resolves only the latest from the local server', async () => {
-    const svc = new BRouterService('C:/tmp/rp-test-ud', 'C:/Work/Projects/Road_plan/resources/profiles')
+    const svc = new BRouterService('C:/tmp/rp-test-ud', path.resolve('resources/profiles'))
     Object.assign(svc, { localRunning: true })
     let callSeq = 0
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
@@ -1363,7 +1364,7 @@ describe('High-Intensity Planner Stress Tests & BRouter Preview Cancellation', (
   })
 
   it('enforces BRouterService remote concurrency<=2, local-only preview, requestKey abort, and watchdog diagnostics', async () => {
-    const svc = new BRouterService('C:/tmp/rp-test-conc', 'C:/Work/Projects/Road_plan/resources/profiles')
+    const svc = new BRouterService('C:/tmp/rp-test-conc', path.resolve('resources/profiles'))
     let inFlight = 0
     let maxInFlight = 0
 

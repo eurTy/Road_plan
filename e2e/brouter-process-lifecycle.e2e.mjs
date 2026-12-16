@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 const [executable, reportFile] = process.argv.slice(2)
 assert.equal(process.platform, 'win32', 'This regression test checks Windows process and port lifetime')
-assert(executable, 'Pass the staged RoadPlan Studio executable')
+assert(executable, 'Pass the staged Meridian executable')
 const exePath = fs.realpathSync(executable)
 const javaPath = fs.realpathSync(path.join(path.dirname(exePath), 'resources', 'routing-core', 'jre', 'bin', 'java.exe'))
 const tempRoot = fs.realpathSync(os.tmpdir())

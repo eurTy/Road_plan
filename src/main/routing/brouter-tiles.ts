@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { crc32 } from 'node:zlib'
-import { fetchWithProxy, untilCancelled } from './net-fetch'
+import { desktopUserAgent, fetchWithProxy, untilCancelled } from './net-fetch'
 
 const segmentUrl = 'https://brouter.de/brouter/segments4/'
 const tileDegrees = 5
@@ -771,7 +771,7 @@ export class BRouterTileCache {
       const timer = setTimeout(() => idle.abort(new DOMException('瓦片下载长时间没有进展', 'TimeoutError')), idleTimeoutMs)
       try {
         const headers: Record<string, string> = {
-          'User-Agent': 'RoadPlanStudio (BRouter tile client)', 'Accept-Encoding': 'identity'
+          'User-Agent': desktopUserAgent, 'Accept-Encoding': 'identity'
         }
         if (resume) {
           headers.Range = `bytes=${resume.offset}-`

@@ -1,4 +1,4 @@
-# RoadPlan Studio - 辅路优先。优先有骑行设施的路段，并为低交通压力道路保留优势。
+# Meridian 兼容策略。优先有骑行设施的路段，并为低交通压力道路保留优势。
 # BRouter v1.7.10 lookups.dat. Every routable costfactor is at least 1.
 
 ---context:global

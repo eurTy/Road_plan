@@ -1,4 +1,7 @@
 import { createRequire } from 'module'
+import { homepage, version } from '../../../package.json'
+
+export const desktopUserAgent = `Meridian/${version} (cycling route planner; ${homepage})`
 
 const require = createRequire(import.meta.url)
 

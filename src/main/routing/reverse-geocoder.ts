@@ -6,7 +6,7 @@ import type { PrivacyZone, WaypointPlace } from '../../shared/types'
 import { normalizeWaypointPlace, placeFromLevels } from '../../shared/waypoint-place'
 import { geocoderFetch } from './geocoder-service'
 import { isMainlandPoint } from './local-route-review'
-import { onlineNetworkAvailable } from './net-fetch'
+import { desktopUserAgent, onlineNetworkAvailable } from './net-fetch'
 
 type Point = [number, number]
 type Address = Record<string, unknown>
@@ -43,7 +43,7 @@ async function lookup(point: Point, key: string, allowed: () => boolean, cancel:
     const signal = AbortSignal.any([cancel, AbortSignal.timeout(5000)])
     try {
       const res = await geocoderFetch(url + '?' + new URLSearchParams(params), {
-        signal, headers: { 'User-Agent': 'Meridian-RoadPlanStudio/1.1 (desktop route planner)' }
+        signal, headers: { 'User-Agent': desktopUserAgent }
       }, allowed)
       if (res.ok) return await res.json()
     } catch { /* Leave the point editable when a provider is unavailable. */ }

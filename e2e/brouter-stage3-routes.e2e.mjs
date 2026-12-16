@@ -17,7 +17,7 @@ const baselineFlagIndex = flags.indexOf('--against-baseline')
 const baselineRoutes = baselineFlagIndex > -1 ? JSON.parse(fs.readFileSync(flags[baselineFlagIndex + 1], 'utf8')).routes : []
 const slopeOnly = flags.includes('--slope-only')
 const root = fileURLToPath(new URL('../', import.meta.url))
-const testSpec = fs.readFileSync(path.join(root, 'docs', 'analysis', 'RoadPlan-Studio-跨城多途经点实网复测.md'), 'utf8')
+const testSpec = fs.readFileSync(path.join(root, 'docs', 'analysis', 'Meridian-跨城多途经点实网复测.md'), 'utf8')
 const coordinates = /## 复测坐标[\s\S]*?```text\r?\n([\s\S]*?)\r?\n```/.exec(testSpec)?.[1]
 assert(coordinates, 'Historical waypoint list is missing')
 const multi = coordinates.trim().split(/\r?\n\s*\r?\n/).map((test) => {
